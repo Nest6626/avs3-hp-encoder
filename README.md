@@ -1,5 +1,7 @@
 # AVS3 High Profile Clean-Room Video Encoder (Rust + AVX2)
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 > **Notice / Disclaimer**: This repository is an **experimental / testing-only** clean-room implementation of an AVS3 High Profile (`0x30` / `0x32`) encoder written for research, conformance testing, and performance evaluation. It is **not** intended for production deployment. External conformance validation tools (such as HPM-15.0-derived validators) are **not** included in this repository.
 
 A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) video encoder written in **Rust 2021** with **zero external crates** (`std`-only), derived exclusively from the normative specification **T/AI 109.2—2021**.
@@ -225,3 +227,17 @@ Measured via `python tests/bench_perf.py --suite scc` (MT+AVX2, `--threads 0 --s
 | Zerolatency `zl-ultrafast` (`--tune zerolatency` -> `--tune zl-scc`, 16f) | 20084.2 -> 8848.5 | **-55.94%** | 34.95 -> 35.15 | **+0.19 dB** | 29.8 -> 17.1 |
 | Zerolatency `zl-veryfast` (`--tune zerolatency` -> `--tune zl-scc`, 16f) | 6206.9 -> 1311.9 | **-78.86%** | 35.52 -> 37.60 | **+2.08 dB** | 7.0 -> 7.1 |
 | Zerolatency `zl-fast` (`--tune zerolatency` -> `--tune zl-scc`, 16f) | 3475.9 -> 601.2 | **-82.70%** | 41.24 -> 44.24 | **+2.99 dB** | 4.0 -> 3.6 |
+
+## AI Development Team (Swarm)
+
+This project was designed, implemented, and verified via multi-agent collaboration orchestrated by **Antigravity** (Google Deepmind):
+
+| Role | Responsibility | Model |
+|---|---|---|
+| `coordinator` | Overall architecture, T/AI 109.2—2021 spec breakdown, task scheduling, and final acceptance | Antigravity |
+| `architect` | Core types, HLS headers, presets, CLI, and documentation | Gemini 4 Hydrogen (High) |
+| `entropy` | Dual-window MAEC, SRCC, and normative CABAC syntax | Gemini 4 Neon (XHigh) |
+| `intra-tq` | EIPM intra prediction, integer transforms, quantization, and AVX2 SIMD kernels | Gemini 4 Hydrogen (High) |
+| `inter-loop` | Inter ME/MC, MVP/HMVP/UMVE, IBC, DBF, rate control, and main encoding pipeline | Gemini 4 Neon (High) |
+| `verifier` | Strict conformance E2E suite, SIMD/MT determinism checks, and performance benchmarks | Gemini 4 Hydrogen (Medium) |
+| `monitor` | Swarm progress tracking and stall detection | Gemini 4 Hydrogen (Low) |
