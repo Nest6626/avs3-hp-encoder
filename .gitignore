@@ -1,0 +1,7 @@
+/target/
+/tests/work/
+/tests/__pycache__/
+*.avs3
+*.yuv
+*.bin
+*.exe

@@ -1,0 +1,19 @@
+[package]
+name = "avs3-hp-encoder"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room AVS3 High Profile (0x30 8-bit & 0x32 10-bit) video encoder (T/AI 109.2-2021)"
+
+[lib]
+name = "avs3_hp_encoder"
+path = "src/lib.rs"
+
+[[bin]]
+name = "avs3enc"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

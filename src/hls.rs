@@ -1,0 +1,1119 @@
+//! High-Level Syntax (HLS) initialization and writers strictly following
+//! T/AI 109.2-2021 (Table 14 SQH, Table 15 RPL, Tables 29 & 30 PicHdr,
+//! Table 33 PatchHdr, Table 19 UserData, Appendix A & Appendix B).
+
+use crate::bitstream::Bitstream;
+use crate::tables::{
+    find_level_by_id, fps_to_frame_rate_code, frame_rate_code_to_fps, level_max_dpb,
+    select_level_id_with_bbv,
+};
+use crate::types::{
+    align_up, avs3_log2, clip3, Avs3Cfg, Avs3PatchHdr, Avs3PicHdr, Avs3Sqh, PicType, Rpl,
+    AVS3_MAX_DPB_SIZE, AVS3_MAX_HMVP_CAND, AVS3_MAX_INTRA_HMVP_CAND, AVS3_MAX_PATCHES,
+    AVS3_MINI_SIZE, AVS3_MIN_CU_SIZE, AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8, AVS3_SC_INTER_PIC,
+    AVS3_SC_INTRA_PIC, AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START, AVS3_SC_USER_DATA,
+};
+
+/* =========================================================================
+ * Header Initialization
+ * ========================================================================= */
+
+/// Computes `(patch_cols, patch_rows)` request values for multi-patch threading.
+/// Strictly obeys T/AI 109.2-2021 Appendix B (`patch_width >= min(2, pic_w_lcu)` and
+/// `num_patches <= min(128, max_patches)`), matching the exact uniform-grid division
+/// applied inside `sqh_init()`.
+pub fn compute_auto_patch_grid(
+    pic_w_lcu: usize,
+    pic_h_lcu: usize,
+    threads: usize,
+    max_patches: usize,
+) -> (usize, usize) {
+    if pic_w_lcu == 0 || pic_h_lcu == 0 || threads <= 1 {
+        return (1, 1);
+    }
+    let limit = max_patches.clamp(1, AVS3_MAX_PATCHES);
+    let min_pw = pic_w_lcu.min(2).max(1);
+    let max_req_cols = (pic_w_lcu / min_pw).max(1);
+    let max_req_rows = pic_h_lcu.max(1);
+
+    let mut max_achievable = 1usize;
+    let mut candidates = Vec::new();
+    for req_cols in 1..=max_req_cols {
+        let pw = (pic_w_lcu / req_cols).clamp(min_pw, pic_w_lcu);
+        let actual_cols = (pic_w_lcu / pw).max(1);
+        for req_rows in 1..=max_req_rows {
+            let ph = (pic_h_lcu / req_rows).clamp(1, pic_h_lcu);
+            let actual_rows = ((pic_h_lcu + ph - 1) / ph).max(1);
+            let actual_patches = actual_cols * actual_rows;
+            if actual_patches <= limit {
+                if actual_patches > max_achievable {
+                    max_achievable = actual_patches;
+                }
+                candidates.push((req_cols, req_rows, actual_cols, actual_rows, actual_patches));
+            }
+        }
+    }
+
+    let target = threads.clamp(1, max_achievable);
+    let mut best = (1usize, 1usize);
+    let mut best_key: Option<(bool, usize, usize, bool)> = None;
+
+    for (req_cols, req_rows, actual_cols, actual_rows, actual_patches) in candidates {
+        let meets = actual_patches >= target;
+        let dist = if meets {
+            actual_patches - target
+        } else {
+            target - actual_patches
+        };
+        let exact = actual_cols == req_cols && actual_rows == req_rows;
+        // Order: meets (true > false), smallest dist, fewest cols, exact match (true > false)
+        let key = (!meets, dist, actual_cols, !exact);
+        if best_key.map_or(true, |bk| key < bk) {
+            best_key = Some(key);
+            best = (req_cols, req_rows);
+        }
+    }
+
+    best
+}
+
+pub fn sqh_init(cfg: &Avs3Cfg) -> Result<Avs3Sqh, String> {
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err("width and height must be positive".to_string());
+    }
+    if (cfg.width & 1) != 0 || (cfg.height & 1) != 0 {
+        return Err("4:2:0 requires even width and height".to_string());
+    }
+    if cfg.bit_depth != 8 && cfg.bit_depth != 10 {
+        return Err(format!("unsupported bit_depth {}", cfg.bit_depth));
+    }
+
+    let sample_bd = if cfg.sample_precision != 0 {
+        cfg.sample_precision
+    } else {
+        cfg.bit_depth
+    };
+    if sample_bd != 8 && sample_bd != 10 {
+        return Err(format!("unsupported sample_precision {sample_bd}"));
+    }
+    if cfg.bit_depth < sample_bd {
+        return Err("encoding bit_depth must be >= sample_precision".to_string());
+    }
+
+    let profile = if cfg.profile_id != 0 {
+        cfg.profile_id
+    } else if cfg.bit_depth == 10 || sample_bd == 10 {
+        AVS3_PROFILE_HIGH_10
+    } else {
+        AVS3_PROFILE_HIGH_8
+    };
+    if profile != AVS3_PROFILE_HIGH_8 && profile != AVS3_PROFILE_HIGH_10 {
+        return Err(format!(
+            "unsupported profile_id 0x{profile:02x} (expected 0x30 or 0x32)"
+        ));
+    }
+    if profile == AVS3_PROFILE_HIGH_8 && (cfg.bit_depth != 8 || sample_bd != 8) {
+        return Err("High 8-bit profile (0x30) requires 8-bit precision".to_string());
+    }
+
+    let mut sqh = Avs3Sqh::default();
+    sqh.profile_id = profile;
+    sqh.progressive_sequence = 1;
+    sqh.field_coded_sequence = 0;
+    sqh.library_stream_flag = 0;
+    sqh.library_picture_enable_flag = 0;
+    sqh.horizontal_size = cfg.width as u16;
+    sqh.vertical_size = cfg.height as u16;
+    sqh.chroma_format = 1; // 4:2:0
+    sqh.sample_precision = if sample_bd == 10 { 2 } else { 1 };
+    sqh.encoding_precision = if cfg.bit_depth == 10 { 2 } else { 1 };
+    sqh.bit_depth = cfg.bit_depth;
+    sqh.sample_bit_depth = sample_bd;
+    sqh.aspect_ratio = 1; // SAR 1.0
+
+    let req_fps = if cfg.fps > 0 { cfg.fps } else { 30 };
+    sqh.frame_rate_code = if cfg.frame_rate_code > 0 {
+        cfg.frame_rate_code
+    } else {
+        fps_to_frame_rate_code(req_fps)
+    };
+    let fps = frame_rate_code_to_fps(sqh.frame_rate_code);
+
+    /* Partitioning parameters (Appendix B High Profile compliant) */
+    let lcu_size = match cfg.lcu_size {
+        32 | 64 | 128 => cfg.lcu_size,
+        _ => 128,
+    };
+    let lcu_log2 = avs3_log2(lcu_size);
+    sqh.log2_lcu_size_minus2 = (lcu_log2 - 2) as u8;
+    sqh.log2_min_cu_size_minus2 = 0; // 4
+    sqh.log2_max_part_ratio_minus2 = 1; // MaxPartRatio = 8
+    sqh.max_split_times_minus6 = 0; // MaxSplitTimes = 6
+    sqh.log2_min_qt_size_minus2 = 1; // MinQtSize = 8
+    sqh.log2_max_bt_size_minus2 = if lcu_size >= 128 { 5 } else { 4 };
+    sqh.log2_max_eqt_size_minus3 = 3; // MaxEqtSize = 64
+
+    sqh.lcu_size = lcu_size;
+    sqh.lcu_size_log2 = lcu_log2;
+    sqh.min_cu_size = 4;
+    sqh.min_qt_size = 1usize << (sqh.log2_min_qt_size_minus2 + 2);
+    sqh.max_bt_size = 1usize << (sqh.log2_max_bt_size_minus2 + 2);
+    sqh.max_eqt_size = 1usize << (sqh.log2_max_eqt_size_minus3 + 3);
+    sqh.max_split_times = 6;
+    sqh.max_part_ratio = 8;
+
+    sqh.pic_width_in_luma = align_up(cfg.width, AVS3_MINI_SIZE);
+    sqh.pic_height_in_luma = align_up(cfg.height, AVS3_MINI_SIZE);
+    sqh.pic_width_in_lcu = (cfg.width + lcu_size - 1) / lcu_size;
+    sqh.pic_height_in_lcu = (cfg.height + lcu_size - 1) / lcu_size;
+    sqh.pic_width_in_scu = sqh.pic_width_in_luma / AVS3_MIN_CU_SIZE;
+    sqh.pic_height_in_scu = sqh.pic_height_in_luma / AVS3_MIN_CU_SIZE;
+
+    /* Uniform Patch Layout (Section 7.2.2.2) */
+    sqh.cross_patch_loop_filter_enable_flag = if cfg.cross_patch_lf { 1 } else { 0 };
+    sqh.ref_colocated_patch_flag = 0; // Mandatory 0 in High Profile
+    sqh.stable_patch_flag = 1; // Mandatory 1 in High Profile
+    sqh.uniform_patch_flag = 1; // Mandatory 1 in High Profile
+
+    let req_cols = cfg.patch_cols.max(1);
+    let req_rows = cfg.patch_rows.max(1);
+    let min_pw = sqh.pic_width_in_lcu.min(2);
+    let mut pw = sqh.pic_width_in_lcu / req_cols;
+    if pw < min_pw {
+        pw = min_pw;
+    }
+    if pw > sqh.pic_width_in_lcu {
+        pw = sqh.pic_width_in_lcu;
+    }
+    let mut ph_lcu = sqh.pic_height_in_lcu / req_rows;
+    if ph_lcu < 1 {
+        ph_lcu = 1;
+    }
+    if ph_lcu > sqh.pic_height_in_lcu {
+        ph_lcu = sqh.pic_height_in_lcu;
+    }
+
+    sqh.patch_width_minus1 = (pw - 1) as u16;
+    sqh.patch_height_minus1 = (ph_lcu - 1) as u16;
+
+    /* Exact normative patch grid derivation (Section 7.2.2.2) */
+    let num_cols = sqh.pic_width_in_lcu / pw;
+    let num_rows = sqh.pic_height_in_lcu / ph_lcu;
+    let rem_h = sqh.pic_height_in_lcu % ph_lcu;
+    let rem_w = sqh.pic_width_in_lcu % pw;
+
+    let total_rows = num_rows + usize::from(rem_h > 0);
+    if num_cols * total_rows > AVS3_MAX_PATCHES {
+        return Err("patch count exceeds AVS3_MAX_PATCHES (128)".to_string());
+    }
+    sqh.num_patch_cols = num_cols;
+    sqh.num_patch_rows = total_rows;
+
+    for r in 0..num_rows {
+        for c in 0..num_cols {
+            let idx = r * num_cols + c;
+            sqh.patch_lcu_x[idx] = c * pw;
+            sqh.patch_lcu_y[idx] = r * ph_lcu;
+            sqh.patch_lcu_w[idx] = pw;
+            sqh.patch_lcu_h[idx] = ph_lcu;
+        }
+    }
+    if rem_h > 0 {
+        for c in 0..num_cols {
+            let idx = num_rows * num_cols + c;
+            sqh.patch_lcu_x[idx] = c * pw;
+            sqh.patch_lcu_y[idx] = num_rows * ph_lcu;
+            sqh.patch_lcu_w[idx] = pw;
+            sqh.patch_lcu_h[idx] = rem_h;
+        }
+    }
+    if rem_w > 0 {
+        for r in 0..total_rows {
+            let idx = r * num_cols + (num_cols - 1);
+            sqh.patch_lcu_w[idx] += rem_w;
+        }
+    }
+
+    let num_patches = sqh.num_patch_cols * sqh.num_patch_rows;
+
+    /* Level selection & BBV/bitrate/DPB parameters */
+    let target_bps = (u64::from(cfg.bitrate_kbps.max(cfg.vbv_maxrate_kbps))) * 1000;
+    let req_bbv_bits = cfg.vbv_bufsize_kbits.saturating_mul(1000);
+    let level_id = if cfg.level_id != 0 {
+        cfg.level_id
+    } else {
+        select_level_id_with_bbv(
+            cfg.width,
+            cfg.height,
+            fps,
+            num_patches,
+            target_bps,
+            req_bbv_bits,
+        )
+    };
+    let lvl = find_level_by_id(level_id)
+        .ok_or_else(|| format!("invalid level_id 0x{level_id:02x}"))?;
+    if num_patches > lvl.max_patches {
+        return Err(format!(
+            "patch count {} exceeds level 0x{:02x} ({}) max_patches ({})",
+            num_patches, lvl.level_id, lvl.name, lvl.max_patches
+        ));
+    }
+    sqh.level_id = lvl.level_id;
+
+    let max_br_units = (1u64 << 30) - 1;
+    let lvl_max_br_units = (lvl.max_bit_rate / 400).max(1).min(max_br_units);
+    let br_units = if target_bps > 0 {
+        ((target_bps + 399) / 400).clamp(1, lvl_max_br_units)
+    } else {
+        lvl_max_br_units
+    };
+    sqh.bit_rate = br_units as u32;
+
+    let max_bbv_units = (1u32 << 18) - 1;
+    let lvl_max_bbv_units = (lvl.bbv_buffer_bits / 16384).max(1).min(max_bbv_units);
+    let bbv_units = if cfg.vbv_bufsize_kbits > 0 {
+        let req_units = ((u64::from(cfg.vbv_bufsize_kbits) * 1000 + 16383) / 16384) as u32;
+        req_units.clamp(1, lvl_max_bbv_units)
+    } else {
+        lvl_max_bbv_units
+    };
+    sqh.bbv_buffer_size = bbv_units;
+
+    let lvl_max_dpb = level_max_dpb(lvl, sqh.pic_width_in_luma, sqh.pic_height_in_luma);
+    let mut req_dpb = if cfg.max_dpb_size > 0 {
+        cfg.max_dpb_size
+    } else {
+        lvl_max_dpb
+    };
+    req_dpb = req_dpb.min(lvl_max_dpb).min(AVS3_MAX_DPB_SIZE).max(2);
+    sqh.max_dpb_minus1 = (req_dpb - 1) as u8;
+    sqh.max_dpb_size = req_dpb;
+
+    /* Reorder / RPL defaults */
+    sqh.low_delay = if cfg.low_delay { 1 } else { 0 };
+    sqh.temporal_id_enable_flag = 0;
+    sqh.output_reorder_delay = if sqh.low_delay != 0 { 0 } else { 4 };
+    sqh.rpl1_index_exist_flag = if sqh.low_delay != 0 { 0 } else { 1 };
+    sqh.rpl1_same_as_rpl0_flag = if sqh.low_delay != 0 { 1 } else { 0 };
+    sqh.num_rpl_set = [0, 0];
+    sqh.num_ref_default_active_minus1 = [0, 0];
+
+    /* High Profile Mandatory Implicit Tools (Table 14) */
+    sqh.eipm_enable_flag = 1;
+    sqh.mipf_enable_flag = 1;
+    sqh.sbtmvp_enable_flag = 1;
+    sqh.srcc_enable_flag = 1;
+    sqh.maec_enable_flag = 1;
+
+    /* Optional Tools (configurable via Avs3Cfg; all 0 in M1 default) */
+    sqh.amvr_enable_flag = u8::from(cfg.amvr_enable);
+    sqh.num_of_hmvp_cand = cfg.num_hmvp_cand.min(AVS3_MAX_HMVP_CAND) as u8;
+    sqh.umve_enable_flag = u8::from(cfg.umve_enable);
+    sqh.umve_enhancement_enable_flag = sqh.umve_enable_flag; // Mandatory 1 in HP when UMVE enabled (Table 14)
+    sqh.emvr_enable_flag = 0;
+    sqh.tscpm_enable_flag = u8::from(cfg.tscpm_enable);
+    sqh.enhanced_tscpm_enable_flag = sqh.tscpm_enable_flag;
+    sqh.ist_enable_flag = u8::from(cfg.ist_enable);
+    sqh.sbt_enable_flag = u8::from(cfg.sbt_enable);
+    sqh.esao_enable_flag = u8::from(cfg.esao_enable);
+    sqh.sao_enable_flag = 0; // Mutually exclusive with ESAO
+    sqh.alf_enable_flag = u8::from(cfg.alf_enable);
+    sqh.ealf_enable_flag = u8::from(cfg.alf_enable && cfg.ealf_enable);
+    sqh.ibc_enable_flag = u8::from(cfg.ibc_enable);
+    sqh.num_of_intra_hmvp_cand = if cfg.ibc_enable {
+        cfg.num_intra_hmvp_cand.min(AVS3_MAX_INTRA_HMVP_CAND) as u8
+    } else {
+        0
+    };
+    sqh.nn_tools_set_hook = 0x00;
+
+    Ok(sqh)
+}
+
+pub fn pic_hdr_init(
+    sqh: &Avs3Sqh,
+    cfg: &Avs3Cfg,
+    pic_type: PicType,
+    doi: i32,
+    poi: i32,
+    qp: i32,
+) -> Avs3PicHdr {
+    let mut ph = Avs3PicHdr::default();
+    let max_qp = 63 + 8 * (sqh.bit_depth - 8);
+    let clamped_qp = clip3(0, max_qp, qp);
+
+    ph.pic_type = pic_type;
+    ph.random_access_decodable_flag = 1;
+    ph.bbv_delay = 0xFFFF_FFFF;
+    ph.time_code_flag = 0;
+    ph.doi = doi;
+    ph.poi = poi;
+    ph.decode_order_index = (doi & 0xFF) as u8;
+    ph.temporal_id = 0;
+    ph.bbv_check_times = 0;
+    if sqh.low_delay != 0 {
+        ph.picture_output_delay = 0;
+    } else {
+        let pod = poi + (sqh.output_reorder_delay as i32) - doi;
+        ph.picture_output_delay = if pod > 0 { pod as u32 } else { 0 };
+    }
+
+    ph.progressive_frame = 1;
+    ph.picture_structure = 1;
+    ph.top_field_first = 0;
+    ph.repeat_first_field = 0;
+
+    /* Inline RPL by default (ref_pic_list_set_flag = 0) */
+    ph.ref_pic_list_set_flag = [0, 0];
+
+    ph.fixed_picture_qp_flag = if cfg.cudqp_enable { 0 } else { 1 };
+    ph.picture_qp = clamped_qp as u8;
+    ph.cu_delta_qp_flag = u8::from(cfg.cudqp_enable);
+    let grp_log2 = clip3(3, 6, cfg.cu_qp_group_size_log2);
+    ph.cu_qp_group_size_log2_minus3 = (grp_log2 - 3) as u8;
+    ph.cu_qp_group_area = 1usize << ((grp_log2 * 2) as usize);
+
+    ph.deblocking_filter_disable_flag = if cfg.dbf_enable { 0 } else { 1 };
+    ph.deblocking_filter_type = if cfg.dbf_type != 0 { 1 } else { 0 };
+    ph.alpha_c_offset = clip3(-8, 8, cfg.alpha_c_offset) as i8;
+    ph.beta_offset = clip3(-8, 8, cfg.beta_offset) as i8;
+    ph.deblocking_filter_parameter_flag =
+        u8::from(ph.alpha_c_offset != 0 || ph.beta_offset != 0);
+
+    ph.chroma_quant_param_delta_cb = clip3(-16, 16, cfg.cb_qp_delta) as i8;
+    ph.chroma_quant_param_delta_cr = clip3(-16, 16, cfg.cr_qp_delta) as i8;
+    ph.chroma_quant_param_disable_flag =
+        u8::from(ph.chroma_quant_param_delta_cb == 0 && ph.chroma_quant_param_delta_cr == 0);
+
+    /* Note: PictureTsEnableFlag enables Transform Skip (Sec 9.6.3.5) and
+     * enhanced_ts_flag syntax (Table 35), NOT IST/SBT (which use IstEnableFlag
+     * / SbtEnableFlag directly). Keep 0 unless Transform Skip is used. */
+    ph.picture_ts_enable_flag = 0;
+    ph.picture_ibc_enable_flag = sqh.ibc_enable_flag;
+    ph.picture_umve_step_set_index = if sqh.umve_enhancement_enable_flag != 0 {
+        cfg.umve_step_set.min(1)
+    } else {
+        0
+    };
+
+    ph
+}
+
+pub fn patch_hdr_init(sqh: &Avs3Sqh, ph: &Avs3PicHdr, patch_idx: usize) -> Avs3PatchHdr {
+    Avs3PatchHdr {
+        patch_idx: patch_idx as u8,
+        lcu_x: sqh.patch_lcu_x[patch_idx],
+        lcu_y: sqh.patch_lcu_y[patch_idx],
+        lcu_w: sqh.patch_lcu_w[patch_idx],
+        lcu_h: sqh.patch_lcu_h[patch_idx],
+        fixed_patch_qp_flag: if ph.cu_delta_qp_flag != 0 { 0 } else { 1 },
+        patch_qp: ph.picture_qp,
+        patch_sao_enable_flag: [0; 3],
+    }
+}
+
+/* =========================================================================
+ * Internal Helper: Table 15 reference_picture_list_set()
+ * ========================================================================= */
+
+fn write_rpl(bs: &mut Bitstream, rpl: &Rpl, lib_pic_enable: bool) {
+    if lib_pic_enable {
+        bs.write1(u32::from(rpl.ref_to_lib_enable));
+    }
+    bs.write_ue(rpl.num_ref_pic as u32);
+    for i in 0..rpl.num_ref_pic {
+        if lib_pic_enable && rpl.ref_to_lib_enable {
+            bs.write1(u32::from(rpl.lib_idx_flag[i] != 0));
+        }
+        if lib_pic_enable && rpl.ref_to_lib_enable && rpl.lib_idx_flag[i] != 0 {
+            bs.write_ue(rpl.delta_doi[i] as u32);
+        } else {
+            let d = rpl.delta_doi[i];
+            let abs_d = d.unsigned_abs();
+            bs.write_ue(abs_d);
+            if abs_d > 0 {
+                /* sign_delta_doi: 0 -> +abs_d, 1 -> -abs_d */
+                bs.write1(u32::from(d < 0));
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * Sequence Header Writer (Table 14) — NO anti-emulation per Appendix A
+ * ========================================================================= */
+
+pub fn write_sqh(bs: &mut Bitstream, sqh: &Avs3Sqh) {
+    bs.write_start_code(AVS3_SC_SEQ_START);
+    bs.set_emul_prevent(false);
+
+    bs.write_bits(sqh.profile_id as u32, 8);
+    bs.write_bits(sqh.level_id as u32, 8);
+    bs.write1(sqh.progressive_sequence as u32);
+    bs.write1(sqh.field_coded_sequence as u32);
+    bs.write1(sqh.library_stream_flag as u32);
+    if sqh.library_stream_flag == 0 {
+        bs.write1(sqh.library_picture_enable_flag as u32);
+        if sqh.library_picture_enable_flag != 0 {
+            bs.write1(sqh.duplicate_sequence_header_flag as u32);
+        }
+    }
+
+    bs.write1(1); // marker_bit
+    bs.write_bits(sqh.horizontal_size as u32, 14);
+    bs.write1(1); // marker_bit
+    bs.write_bits(sqh.vertical_size as u32, 14);
+
+    bs.write_bits(sqh.chroma_format as u32, 2);
+    bs.write_bits(sqh.sample_precision as u32, 3);
+    if sqh.profile_id == 0x22 || sqh.profile_id == AVS3_PROFILE_HIGH_10 {
+        bs.write_bits(sqh.encoding_precision as u32, 3);
+    }
+
+    bs.write1(1); // marker_bit
+    bs.write_bits(sqh.aspect_ratio as u32, 4);
+    bs.write_bits(sqh.frame_rate_code as u32, 4);
+    bs.write1(1); // marker_bit
+    bs.write_bits(sqh.bit_rate & 0x3_FFFF, 18);
+    bs.write1(1); // marker_bit
+    bs.write_bits((sqh.bit_rate >> 18) & 0xFFF, 12);
+
+    bs.write1(sqh.low_delay as u32);
+    bs.write1(sqh.temporal_id_enable_flag as u32);
+    bs.write1(1); // marker_bit
+    bs.write_bits(sqh.bbv_buffer_size & 0x3_FFFF, 18);
+    bs.write1(1); // marker_bit
+    bs.write_bits((sqh.max_dpb_minus1 & 0xF) as u32, 4);
+
+    bs.write1(sqh.rpl1_index_exist_flag as u32);
+    bs.write1(sqh.rpl1_same_as_rpl0_flag as u32);
+    bs.write1(1); // marker_bit
+
+    let lib_en = sqh.library_picture_enable_flag != 0;
+    bs.write_ue(sqh.num_rpl_set[0] as u32);
+    for j in 0..sqh.num_rpl_set[0] {
+        write_rpl(bs, &sqh.rpl_set[0][j], lib_en);
+    }
+    if sqh.rpl1_same_as_rpl0_flag == 0 {
+        bs.write_ue(sqh.num_rpl_set[1] as u32);
+        for j in 0..sqh.num_rpl_set[1] {
+            write_rpl(bs, &sqh.rpl_set[1][j], lib_en);
+        }
+    }
+
+    bs.write_ue(sqh.num_ref_default_active_minus1[0] as u32);
+    bs.write_ue(sqh.num_ref_default_active_minus1[1] as u32);
+
+    bs.write_bits(sqh.log2_lcu_size_minus2 as u32, 3);
+    bs.write_bits(sqh.log2_min_cu_size_minus2 as u32, 2);
+    bs.write_bits(sqh.log2_max_part_ratio_minus2 as u32, 2);
+    bs.write_bits(sqh.max_split_times_minus6 as u32, 3);
+    bs.write_bits(sqh.log2_min_qt_size_minus2 as u32, 3);
+    bs.write_bits(sqh.log2_max_bt_size_minus2 as u32, 3);
+    bs.write_bits(sqh.log2_max_eqt_size_minus3 as u32, 2);
+
+    bs.write1(1); // marker_bit
+    bs.write1(sqh.weight_quant_enable_flag as u32);
+    if sqh.weight_quant_enable_flag != 0 {
+        bs.write1(sqh.load_seq_weight_quant_data_flag as u32);
+    }
+
+    bs.write1(sqh.st_enable_flag as u32);
+    bs.write1(sqh.sao_enable_flag as u32);
+    bs.write1(sqh.alf_enable_flag as u32);
+    bs.write1(sqh.affine_enable_flag as u32);
+    bs.write1(sqh.smvd_enable_flag as u32);
+    bs.write1(sqh.ipcm_enable_flag as u32);
+    bs.write1(sqh.amvr_enable_flag as u32);
+    bs.write_bits((sqh.num_of_hmvp_cand & 0xF) as u32, 4);
+    bs.write1(sqh.umve_enable_flag as u32);
+    if sqh.num_of_hmvp_cand != 0 && sqh.amvr_enable_flag != 0 {
+        bs.write1(sqh.emvr_enable_flag as u32);
+    }
+    bs.write1(sqh.intra_pf_enable_flag as u32);
+    bs.write1(sqh.tscpm_enable_flag as u32);
+
+    bs.write1(1); // marker_bit
+    bs.write1(sqh.dt_enable_flag as u32);
+    if sqh.dt_enable_flag != 0 {
+        bs.write_bits(sqh.log2_max_dt_size_minus4 as u32, 2);
+    }
+    bs.write1(sqh.pbt_enable_flag as u32);
+
+    if sqh.profile_id == AVS3_PROFILE_HIGH_8 || sqh.profile_id == AVS3_PROFILE_HIGH_10 {
+        bs.write1(sqh.pmc_enable_flag as u32);
+        bs.write1(sqh.iip_enable_flag as u32);
+        bs.write1(sqh.sawp_enable_flag as u32);
+        if sqh.affine_enable_flag != 0 {
+            bs.write1(sqh.asr_enable_flag as u32);
+        }
+        bs.write1(sqh.awp_enable_flag as u32);
+        bs.write1(sqh.etmvp_mvap_enable_flag as u32);
+        bs.write1(sqh.dmvr_enable_flag as u32);
+        bs.write1(sqh.bio_enable_flag as u32);
+        bs.write1(sqh.bgc_enable_flag as u32);
+        bs.write1(sqh.inter_pf_enable_flag as u32);
+        bs.write1(sqh.inter_pc_enable_flag as u32);
+        bs.write1(sqh.obmc_enable_flag as u32);
+        bs.write1(sqh.sbt_enable_flag as u32);
+        bs.write1(sqh.ist_enable_flag as u32);
+        bs.write1(sqh.esao_enable_flag as u32);
+        bs.write1(sqh.ccsao_enable_flag as u32);
+        if sqh.alf_enable_flag != 0 {
+            bs.write1(sqh.ealf_enable_flag as u32);
+        }
+        bs.write1(sqh.ibc_enable_flag as u32);
+        bs.write1(1); // marker_bit
+        bs.write1(sqh.isc_enable_flag as u32);
+        if sqh.ibc_enable_flag != 0 || sqh.isc_enable_flag != 0 {
+            bs.write_bits((sqh.num_of_intra_hmvp_cand & 0xF) as u32, 4);
+        }
+        bs.write1(sqh.fimc_enable_flag as u32);
+        bs.write_bits(sqh.nn_tools_set_hook as u32, 8);
+        if (sqh.nn_tools_set_hook & 0x01) != 0 {
+            bs.write_ue(sqh.num_of_nn_filter_minus1 as u32);
+        }
+        bs.write1(1); // marker_bit
+    }
+
+    if sqh.low_delay == 0 {
+        bs.write_bits((sqh.output_reorder_delay & 0x1F) as u32, 5);
+    }
+
+    bs.write1(sqh.cross_patch_loop_filter_enable_flag as u32);
+    bs.write1(sqh.ref_colocated_patch_flag as u32);
+    bs.write1(sqh.stable_patch_flag as u32);
+    if sqh.stable_patch_flag != 0 {
+        bs.write1(sqh.uniform_patch_flag as u32);
+        if sqh.uniform_patch_flag != 0 {
+            bs.write1(1); // marker_bit
+            bs.write_ue(sqh.patch_width_minus1 as u32);
+            bs.write_ue(sqh.patch_height_minus1 as u32);
+        }
+    }
+
+    bs.write_bits(0, 2); // reserved_bits r(2)
+    bs.write_next_start_code();
+}
+
+/* =========================================================================
+ * Common Picture Header Helpers (RPL, DBF, Chroma QP, Loop Filters)
+ * ========================================================================= */
+
+fn write_pic_rpl(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    let lib_en = sqh.library_picture_enable_flag != 0;
+    let num_rpl1 = if sqh.rpl1_same_as_rpl0_flag != 0 {
+        sqh.num_rpl_set[0]
+    } else {
+        sqh.num_rpl_set[1]
+    };
+
+    bs.write1(ph.ref_pic_list_set_flag[0] as u32);
+    if ph.ref_pic_list_set_flag[0] != 0 {
+        if sqh.num_rpl_set[0] > 1 {
+            bs.write_ue(ph.ref_pic_list_set_index[0] as u32);
+        }
+    } else {
+        write_rpl(bs, &ph.rpl[0], lib_en);
+    }
+
+    if sqh.rpl1_index_exist_flag != 0 {
+        bs.write1(ph.ref_pic_list_set_flag[1] as u32);
+    }
+    let rpl1_flag = if sqh.rpl1_index_exist_flag != 0 {
+        ph.ref_pic_list_set_flag[1]
+    } else {
+        ph.ref_pic_list_set_flag[0]
+    };
+    if rpl1_flag != 0 {
+        if sqh.rpl1_index_exist_flag != 0 && num_rpl1 > 1 {
+            bs.write_ue(ph.ref_pic_list_set_index[1] as u32);
+        }
+    } else {
+        write_rpl(bs, &ph.rpl[1], lib_en);
+    }
+}
+
+fn write_pic_dbf_and_chroma_qp(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    let is_hp = sqh.profile_id == AVS3_PROFILE_HIGH_8 || sqh.profile_id == AVS3_PROFILE_HIGH_10;
+
+    bs.write1(ph.deblocking_filter_disable_flag as u32);
+    if ph.deblocking_filter_disable_flag == 0 {
+        if is_hp {
+            bs.write1(ph.deblocking_filter_type as u32);
+        }
+        bs.write1(ph.deblocking_filter_parameter_flag as u32);
+        if ph.deblocking_filter_parameter_flag != 0 {
+            bs.write_se(ph.alpha_c_offset as i32);
+            bs.write_se(ph.beta_offset as i32);
+        }
+        if is_hp {
+            bs.write1(ph.picture_dbr_v_enable_flag as u32);
+            bs.write1(ph.picture_alt_dbr_v_enable_flag as u32);
+            bs.write1(ph.picture_dbr_h_enable_flag as u32);
+            bs.write1(ph.picture_alt_dbr_h_enable_flag as u32);
+        }
+    }
+
+    bs.write1(ph.chroma_quant_param_disable_flag as u32);
+    if ph.chroma_quant_param_disable_flag == 0 {
+        bs.write_se(ph.chroma_quant_param_delta_cb as i32);
+        bs.write_se(ph.chroma_quant_param_delta_cr as i32);
+    }
+
+    if sqh.weight_quant_enable_flag != 0 {
+        bs.write1(ph.picture_weight_quant_enable_flag as u32);
+    }
+    if sqh.esao_enable_flag != 0 {
+        bs.write1(0);
+        bs.write1(0);
+        bs.write1(0);
+    }
+    if sqh.ccsao_enable_flag != 0 {
+        bs.write1(0);
+        bs.write1(0);
+    }
+    if sqh.alf_enable_flag != 0 {
+        for c in 0..3 {
+            bs.write1(ph.picture_alf_enable_flag[c] as u32);
+        }
+    }
+}
+
+/* =========================================================================
+ * I-Picture Header Writer (Table 29) — WITH Appendix A anti-emulation
+ * ========================================================================= */
+
+pub fn write_intra_pic_hdr(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    let is_hp = sqh.profile_id == AVS3_PROFILE_HIGH_8 || sqh.profile_id == AVS3_PROFILE_HIGH_10;
+
+    bs.write_start_code(AVS3_SC_INTRA_PIC);
+    bs.set_emul_prevent(true);
+
+    bs.write_bits(ph.bbv_delay, 32);
+    bs.write1(ph.time_code_flag as u32);
+    if ph.time_code_flag != 0 {
+        bs.write_bits(ph.time_code, 24);
+    }
+    bs.write_bits(ph.decode_order_index as u32, 8);
+    if sqh.library_stream_flag != 0 {
+        bs.write_ue(0);
+    }
+    if sqh.temporal_id_enable_flag != 0 {
+        bs.write_bits((ph.temporal_id & 0x7) as u32, 3);
+    }
+    if sqh.low_delay == 0 {
+        bs.write_ue(ph.picture_output_delay);
+    }
+    if sqh.low_delay == 1 {
+        bs.write_ue(ph.bbv_check_times);
+    }
+
+    bs.write1(ph.progressive_frame as u32);
+    if ph.progressive_frame == 0 {
+        bs.write1(ph.picture_structure as u32);
+    }
+    bs.write1(ph.top_field_first as u32);
+    bs.write1(ph.repeat_first_field as u32);
+    if sqh.field_coded_sequence != 0 {
+        bs.write1(ph.top_field_picture_flag as u32);
+        bs.write1(0); // reserved_bits r(1)
+    }
+
+    write_pic_rpl(bs, sqh, ph);
+
+    bs.write1(ph.fixed_picture_qp_flag as u32);
+    bs.write_bits((ph.picture_qp & 0x7F) as u32, 7);
+    if ph.fixed_picture_qp_flag == 0 && is_hp {
+        bs.write1(ph.cu_delta_qp_flag as u32);
+        if ph.cu_delta_qp_flag != 0 {
+            bs.write_bits((ph.cu_qp_group_size_log2_minus3 & 0x3) as u32, 2);
+        }
+    }
+
+    write_pic_dbf_and_chroma_qp(bs, sqh, ph);
+
+    if sqh.pmc_enable_flag != 0 {
+        bs.write1(ph.picture_pmc_param_index as u32);
+    }
+    if sqh.sawp_enable_flag != 0 {
+        bs.write1(ph.picture_awp_refine_index as u32);
+    }
+    if sqh.ibc_enable_flag != 0 {
+        bs.write1(ph.picture_ibc_enable_flag as u32);
+    }
+    if sqh.isc_enable_flag != 0 {
+        bs.write1(ph.picture_isc_os_enable_flag as u32);
+        bs.write1(ph.picture_isc_evs_ubvs_enable_flag as u32);
+    }
+    if sqh.fimc_enable_flag != 0 {
+        bs.write1(ph.picture_fimc_enable_flag as u32);
+    }
+    if sqh.ist_enable_flag != 0 {
+        bs.write1(ph.picture_ts_enable_flag as u32);
+    }
+
+    bs.write_next_start_code();
+    bs.set_emul_prevent(false);
+}
+
+/* =========================================================================
+ * Inter-Picture Header Writer (Table 30) — WITH Appendix A anti-emulation
+ * ========================================================================= */
+
+pub fn write_inter_pic_hdr(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    let is_hp = sqh.profile_id == AVS3_PROFILE_HIGH_8 || sqh.profile_id == AVS3_PROFILE_HIGH_10;
+    let coding_type: u32 = if ph.pic_type == PicType::B { 2 } else { 1 };
+    let pic_struct = if ph.progressive_frame != 0 {
+        1
+    } else {
+        ph.picture_structure
+    };
+
+    bs.write_start_code(AVS3_SC_INTER_PIC);
+    bs.set_emul_prevent(true);
+
+    bs.write1(ph.random_access_decodable_flag as u32);
+    bs.write_bits(ph.bbv_delay, 32);
+    bs.write_bits(coding_type, 2);
+    bs.write_bits(ph.decode_order_index as u32, 8);
+    if sqh.temporal_id_enable_flag != 0 {
+        bs.write_bits((ph.temporal_id & 0x7) as u32, 3);
+    }
+    if sqh.low_delay == 0 {
+        bs.write_ue(ph.picture_output_delay);
+    }
+    if sqh.low_delay == 1 {
+        bs.write_ue(ph.bbv_check_times);
+    }
+
+    bs.write1(ph.progressive_frame as u32);
+    if ph.progressive_frame == 0 {
+        bs.write1(ph.picture_structure as u32);
+    }
+    bs.write1(ph.top_field_first as u32);
+    bs.write1(ph.repeat_first_field as u32);
+    if sqh.field_coded_sequence != 0 {
+        bs.write1(ph.top_field_picture_flag as u32);
+        bs.write1(0); // reserved_bits r(1)
+    }
+
+    write_pic_rpl(bs, sqh, ph);
+
+    bs.write1(ph.num_ref_active_override_flag as u32);
+    if ph.num_ref_active_override_flag != 0 {
+        bs.write_ue(ph.num_ref_active_minus1[0] as u32);
+        if coding_type == 2 {
+            bs.write_ue(ph.num_ref_active_minus1[1] as u32);
+        }
+    }
+
+    bs.write1(ph.fixed_picture_qp_flag as u32);
+    bs.write_bits((ph.picture_qp & 0x7F) as u32, 7);
+    if ph.fixed_picture_qp_flag == 0 && is_hp {
+        bs.write1(ph.cu_delta_qp_flag as u32);
+        if ph.cu_delta_qp_flag != 0 {
+            bs.write_bits((ph.cu_qp_group_size_log2_minus3 & 0x3) as u32, 2);
+        }
+    }
+
+    /* Table 30: if (!((picture_coding_type == '10') && (PictureStructure == 1))) */
+    if !(coding_type == 2 && pic_struct == 1) {
+        bs.write1(0); // reserved_bits r(1)
+    }
+
+    write_pic_dbf_and_chroma_qp(bs, sqh, ph);
+
+    if sqh.affine_enable_flag != 0 {
+        bs.write1(ph.affine_subblock_size_flag as u32);
+    }
+    if sqh.pmc_enable_flag != 0 {
+        bs.write1(ph.picture_pmc_param_index as u32);
+    }
+    if (sqh.awp_enable_flag != 0 && ph.pic_type == PicType::B) || sqh.sawp_enable_flag != 0 {
+        bs.write1(ph.picture_awp_refine_index as u32);
+    }
+    if sqh.umve_enhancement_enable_flag != 0 {
+        bs.write1(ph.picture_umve_step_set_index as u32);
+    }
+    if sqh.obmc_enable_flag != 0 && ph.pic_type == PicType::B {
+        bs.write1(ph.picture_obmc_blending_set_index as u32);
+    }
+    if sqh.inter_pc_enable_flag != 0 {
+        bs.write1(ph.picture_inter_pc_skip_flag as u32);
+    }
+    if sqh.ibc_enable_flag != 0 {
+        bs.write1(ph.picture_ibc_enable_flag as u32);
+    }
+    if sqh.isc_enable_flag != 0 {
+        bs.write1(ph.picture_isc_os_enable_flag as u32);
+        bs.write1(ph.picture_isc_evs_ubvs_enable_flag as u32);
+    }
+    if sqh.fimc_enable_flag != 0 {
+        bs.write1(ph.picture_fimc_enable_flag as u32);
+    }
+    if sqh.ist_enable_flag != 0 || sqh.sbt_enable_flag != 0 {
+        bs.write1(ph.picture_ts_enable_flag as u32);
+    }
+
+    bs.write_next_start_code();
+    bs.set_emul_prevent(false);
+}
+
+/* =========================================================================
+ * Patch Header (Table 33), Patch End, Sequence End, User Data
+ * ========================================================================= */
+
+pub fn write_patch_hdr(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr, pht: &Avs3PatchHdr) {
+    bs.write_start_code(pht.patch_idx);
+    bs.set_emul_prevent(true);
+
+    if ph.fixed_picture_qp_flag == 0 {
+        bs.write1(pht.fixed_patch_qp_flag as u32);
+        bs.write_bits((pht.patch_qp & 0x7F) as u32, 7);
+    }
+    if sqh.sao_enable_flag != 0 {
+        for c in 0..3 {
+            bs.write1(pht.patch_sao_enable_flag[c] as u32);
+        }
+    }
+    bs.byte_align_ones();
+}
+
+pub fn write_patch_end(bs: &mut Bitstream) {
+    bs.set_emul_prevent(false);
+    bs.write_start_code(AVS3_SC_PATCH_END);
+}
+
+pub fn write_seq_end(bs: &mut Bitstream) {
+    bs.set_emul_prevent(false);
+    bs.write_start_code(AVS3_SC_SEQ_END);
+}
+
+pub fn write_user_data(bs: &mut Bitstream, payload: &[u8]) {
+    /* Table 19 & Appendix A: NO anti-emulation on user_data */
+    bs.write_start_code(AVS3_SC_USER_DATA);
+    bs.set_emul_prevent(false);
+    bs.write_raw_bytes(payload);
+}
+
+/// Emit normative picture MD5 signature user_data (`00 00 01 B2`, type `0x10`):
+/// - `0x10` (8 bits)
+/// - 8 × (`u16` big-endian digest chunk + `marker_bit` `'1'`) = 136 bits
+/// - `0xFF` (8 bits)
+/// Marker bits every 16 bits prevent pseudo start codes without Appendix A stuffing.
+pub fn write_pic_md5_user_data(bs: &mut Bitstream, digest: &[u8; 16]) {
+    bs.write_start_code(AVS3_SC_USER_DATA);
+    bs.set_emul_prevent(false);
+    bs.write_bits(0x10, 8);
+    for i in 0..8 {
+        let word = ((digest[2 * i] as u32) << 8) | (digest[2 * i + 1] as u32);
+        bs.write_bits(word, 16);
+        bs.write1(1);
+    }
+    bs.write_bits(0xFF, 8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::derive_chroma_qp;
+
+    #[test]
+    fn test_sqh_and_headers_m1() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.bit_depth = 8;
+        cfg.sample_precision = 8;
+        let sqh = sqh_init(&cfg).expect("sqh_init 8-bit");
+        assert_eq!(sqh.profile_id, 0x30);
+        assert_eq!(sqh.level_id, 0x12);
+        assert_eq!(sqh.num_patch_cols, 1);
+        assert_eq!(sqh.num_patch_rows, 1);
+
+        let mut bs = Bitstream::new();
+        write_sqh(&mut bs, &sqh);
+        assert_eq!(&bs.as_slice()[0..6], &[0x00, 0x00, 0x01, 0xB0, 0x30, 0x12]);
+        assert_eq!(bs.byte_count(), 30);
+
+        let mut cfg10 = Avs3Cfg::default();
+        cfg10.width = 256;
+        cfg10.height = 128;
+        cfg10.bit_depth = 10;
+        cfg10.sample_precision = 10;
+        cfg10.dbf_enable = false;
+        let sqh10 = sqh_init(&cfg10).expect("sqh_init 10-bit");
+        assert_eq!(sqh10.profile_id, 0x32);
+        assert_eq!(sqh10.sample_precision, 2);
+        assert_eq!(sqh10.encoding_precision, 2);
+
+        let ph = pic_hdr_init(&sqh10, &cfg10, PicType::I, 0, 0, 28);
+        let pht = patch_hdr_init(&sqh10, &ph, 0);
+
+        bs.reset();
+        write_sqh(&mut bs, &sqh10);
+        let p1 = bs.byte_count();
+        assert_eq!(p1, 30);
+        write_intra_pic_hdr(&mut bs, &sqh10, &ph);
+        let p2 = bs.byte_count();
+        assert_eq!(p2 - p1, 12);
+        assert_eq!(&bs.as_slice()[p1..p1 + 4], &[0x00, 0x00, 0x01, 0xB3]);
+        write_patch_hdr(&mut bs, &sqh10, &ph, &pht);
+        assert!(bs.is_byte_aligned());
+        write_patch_end(&mut bs);
+        write_seq_end(&mut bs);
+        assert_eq!(bs.byte_count(), 54);
+    }
+
+    #[test]
+    fn test_multipatch_and_chroma_qp() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 512;
+        cfg.height = 256;
+        cfg.patch_cols = 2;
+        let sqh = sqh_init(&cfg).expect("sqh_init 512x256");
+        assert_eq!(sqh.level_id, 0x20); // 4.0.30
+        assert_eq!(sqh.num_patch_cols, 2);
+        assert_eq!(sqh.num_patch_rows, 1);
+        assert_eq!(sqh.patch_lcu_x[0], 0);
+        assert_eq!(sqh.patch_lcu_w[0], 2);
+        assert_eq!(sqh.patch_lcu_x[1], 2);
+        assert_eq!(sqh.patch_lcu_w[1], 2);
+
+        assert_eq!(derive_chroma_qp(32, 0, 8), 32);
+        assert_eq!(derive_chroma_qp(43, 0, 8), 42);
+        assert_eq!(derive_chroma_qp(63, 0, 8), 51);
+        assert_eq!(derive_chroma_qp(63 + 16, 0, 10), 51 + 16);
+    }
+
+    #[test]
+    fn test_pic_md5_user_data_layout() {
+        let mut bs = Bitstream::new();
+        let digest = [0u8; 16];
+        write_pic_md5_user_data(&mut bs, &digest);
+        let bytes = bs.as_slice();
+        assert_eq!(bytes.len(), 23);
+        assert_eq!(&bytes[0..5], &[0x00, 0x00, 0x01, 0xB2, 0x10]);
+        assert_eq!(bytes[22], 0xFF);
+        assert!(bs.is_byte_aligned());
+        assert!(!bytes[4..].windows(3).any(|w| w == [0x00, 0x00, 0x01]));
+    }
+
+    #[test]
+    fn test_auto_patch_grid_and_cbr_bbv() {
+        // 720p (10x6 LCUs), 4 threads -> 4+ patches, patch_width >= 2
+        let (cols4, rows4) = compute_auto_patch_grid(10, 6, 4, 64);
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.patch_cols = cols4;
+        cfg.patch_rows = rows4;
+        cfg.bitrate_kbps = 2500;
+        cfg.vbv_bufsize_kbits = 2500;
+        let sqh = sqh_init(&cfg).expect("sqh_init 720p auto patch + CBR/BBV");
+        assert!(sqh.num_patch_cols * sqh.num_patch_rows >= 4);
+        assert!(sqh.patch_width_minus1 + 1 >= 2);
+        assert_eq!(sqh.bit_rate, (2_500_000 + 399) / 400);
+        assert_eq!(sqh.bbv_buffer_size, ((2_500_000 + 16383) / 16384) as u32);
+
+        // Small width (3x3 LCUs = CIF) with 8 threads -> max_cols=1 (min_pw=2), rows=3
+        let (cols_sm, rows_sm) = compute_auto_patch_grid(3, 3, 8, 16);
+        let mut cfg_sm = Avs3Cfg::default();
+        cfg_sm.width = 352;
+        cfg_sm.height = 288;
+        cfg_sm.patch_cols = cols_sm;
+        cfg_sm.patch_rows = rows_sm;
+        let sqh_sm = sqh_init(&cfg_sm).expect("sqh_init CIF auto patch");
+        assert_eq!(sqh_sm.num_patch_cols, 1);
+        assert!(sqh_sm.patch_width_minus1 + 1 >= 2);
+        assert!(sqh_sm.num_patch_cols * sqh_sm.num_patch_rows <= 16);
+    }
+
+    #[test]
+    fn test_m5_ibc_amvr_umve_hls_flags() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.amvr_enable = true;
+        cfg.umve_enable = true;
+        cfg.umve_step_set = 1;
+        cfg.ibc_enable = true;
+        cfg.num_intra_hmvp_cand = 12;
+        cfg.num_hmvp_cand = 8;
+
+        let sqh = sqh_init(&cfg).expect("sqh_init M5 flags");
+        assert_eq!(sqh.amvr_enable_flag, 1);
+        assert_eq!(sqh.umve_enable_flag, 1);
+        assert_eq!(sqh.umve_enhancement_enable_flag, 1);
+        assert_eq!(sqh.emvr_enable_flag, 0);
+        assert_eq!(sqh.ibc_enable_flag, 1);
+        assert_eq!(sqh.num_of_intra_hmvp_cand, 12);
+
+        let ph_i = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 28);
+        assert_eq!(ph_i.picture_ibc_enable_flag, 1);
+        assert_eq!(ph_i.picture_umve_step_set_index, 1);
+
+        let ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+        assert_eq!(ph_p.picture_ibc_enable_flag, 1);
+        assert_eq!(ph_p.picture_umve_step_set_index, 1);
+
+        let mut bs = Bitstream::new();
+        write_sqh(&mut bs, &sqh);
+        let sqh_len = bs.byte_count();
+        assert_eq!(&bs.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB0]);
+        write_intra_pic_hdr(&mut bs, &sqh, &ph_i);
+        assert_eq!(&bs.as_slice()[sqh_len..sqh_len + 4], &[0x00, 0x00, 0x01, 0xB3]);
+        let p_off = bs.byte_count();
+        write_inter_pic_hdr(&mut bs, &sqh, &ph_p);
+        assert_eq!(&bs.as_slice()[p_off..p_off + 4], &[0x00, 0x00, 0x01, 0xB6]);
+    }
+
+    #[test]
+    fn test_m6_vbv_capped_sqh_and_bbv_delay_hdr() {
+        // VBV-capped CRF SQH (bitrate_kbps == 0, vbv_maxrate_kbps > 0, vbv_bufsize_kbits > 0)
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.crf = Some(26.0);
+        cfg.bitrate_kbps = 0;
+        cfg.vbv_maxrate_kbps = 2000;
+        cfg.vbv_bufsize_kbits = 1000;
+        cfg.bbv_delay_enable = true;
+
+        let sqh = sqh_init(&cfg).expect("sqh_init VBV-capped CRF");
+        assert_eq!(sqh.bit_rate, (2_000_000 + 399) / 400);
+        assert_eq!(sqh.bbv_buffer_size, ((1_000_000 + 16383) / 16384) as u32);
+        assert_eq!(sqh.temporal_id_enable_flag, 0);
+
+        let mut ph_i = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 26);
+        assert_eq!(ph_i.bbv_delay, 0xFFFF_FFFF);
+        let test_delay_i = 0x0000_AFC8u32; // 45000 (0.5s at 90kHz)
+        ph_i.bbv_delay = test_delay_i;
+
+        let mut bs = Bitstream::new();
+        write_intra_pic_hdr(&mut bs, &sqh, &ph_i);
+        let bytes_i = bs.as_slice();
+        assert_eq!(&bytes_i[0..4], &[0x00, 0x00, 0x01, 0xB3]);
+        // In 0xB3 Intra PicHdr, bbv_delay is the first 32 bits after start code (anti-emulation safe here)
+        let parsed_delay_i = u32::from_be_bytes([bytes_i[4], bytes_i[5], bytes_i[6], bytes_i[7]]);
+        assert_eq!(parsed_delay_i, test_delay_i);
+
+        let mut ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 26);
+        let test_delay_p = 0x0001_5F90u32; // 90000 (1.0s at 90kHz)
+        ph_p.bbv_delay = test_delay_p;
+
+        bs.reset();
+        write_inter_pic_hdr(&mut bs, &sqh, &ph_p);
+        let bytes_p = bs.as_slice();
+        assert_eq!(&bytes_p[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+        // In 0xB6 Inter PicHdr, random_access_decodable_flag (1 bit, =1) precedes 32-bit bbv_delay
+        let w = u64::from_be_bytes([
+            bytes_p[4], bytes_p[5], bytes_p[6], bytes_p[7], bytes_p[8], 0, 0, 0,
+        ]);
+        let parsed_delay_p = ((w >> 31) & 0xFFFF_FFFF) as u32;
+        assert_eq!((w >> 63) & 1, 1);
+        assert_eq!(parsed_delay_p, test_delay_p);
+    }
+}

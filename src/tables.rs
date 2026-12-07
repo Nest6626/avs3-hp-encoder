@@ -1,0 +1,190 @@
+//! Normative lookup tables for AVS3 High Profile (T/AI 109.2-2021):
+//! - Appendix B Level Limits (Tables B.2 - B.23)
+//! - Table 48 Frame Rate Codes
+//! - Table 86 Chroma QP Mapping (Section 9.5.2)
+
+use crate::types::{align_up, clip3, AVS3_MINI_SIZE};
+
+/* =========================================================================
+ * Appendix B High Profile Level Limits (Tables B.2 - B.23)
+ * ========================================================================= */
+
+#[derive(Debug, Clone, Copy)]
+pub struct LevelLimit {
+    pub level_id: u8,
+    pub name: &'static str,
+    pub max_width: usize,
+    pub max_height: usize,
+    pub max_fps: i32,
+    pub max_patches: usize,
+    pub max_luma_sample_rate: u64,
+    pub max_bit_rate: u64,      // bits per second
+    pub max_bits_per_frame: u32,
+    pub bbv_buffer_bits: u32,   // multiple of 16384 bits
+    pub dpb_sample_budget: u64, // 0 means fixed 16 frames
+}
+
+pub static AVS3_LEVEL_LIMITS: &[LevelLimit] = &[
+    LevelLimit { level_id: 0x10, name: "2.0.15",   max_width: 352,  max_height: 288,  max_fps: 15,  max_patches: 16,  max_luma_sample_rate: 1_520_640,     max_bit_rate: 1_500_000,   max_bits_per_frame: 1_500_000,  bbv_buffer_bits: 1_507_328,   dpb_sample_budget: 0 },
+    LevelLimit { level_id: 0x12, name: "2.0.30",   max_width: 352,  max_height: 288,  max_fps: 30,  max_patches: 16,  max_luma_sample_rate: 3_041_280,     max_bit_rate: 2_000_000,   max_bits_per_frame: 2_000_000,  bbv_buffer_bits: 2_015_232,   dpb_sample_budget: 0 },
+    LevelLimit { level_id: 0x14, name: "2.0.60",   max_width: 352,  max_height: 288,  max_fps: 60,  max_patches: 16,  max_luma_sample_rate: 6_082_560,     max_bit_rate: 2_500_000,   max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 2_506_752,   dpb_sample_budget: 0 },
+
+    LevelLimit { level_id: 0x20, name: "4.0.30",   max_width: 720,  max_height: 576,  max_fps: 30,  max_patches: 32,  max_luma_sample_rate: 12_441_600,    max_bit_rate: 6_000_000,   max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 6_012_928,   dpb_sample_budget: 0 },
+    LevelLimit { level_id: 0x22, name: "4.0.60",   max_width: 720,  max_height: 576,  max_fps: 60,  max_patches: 32,  max_luma_sample_rate: 24_883_200,    max_bit_rate: 10_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 10_010_624,  dpb_sample_budget: 0 },
+
+    LevelLimit { level_id: 0x40, name: "6.0.30",   max_width: 2048, max_height: 1152, max_fps: 30,  max_patches: 64,  max_luma_sample_rate: 66_846_720,    max_bit_rate: 12_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 12_009_472,  dpb_sample_budget: 14_622_720 },
+    LevelLimit { level_id: 0x42, name: "6.2.30",   max_width: 2048, max_height: 1152, max_fps: 30,  max_patches: 64,  max_luma_sample_rate: 66_846_720,    max_bit_rate: 30_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 30_015_488,  dpb_sample_budget: 14_622_720 },
+    LevelLimit { level_id: 0x41, name: "6.4.30",   max_width: 2048, max_height: 1152, max_fps: 30,  max_patches: 64,  max_luma_sample_rate: 66_846_720,    max_bit_rate: 12_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 12_009_472,  dpb_sample_budget: 16_711_680 },
+    LevelLimit { level_id: 0x43, name: "6.6.30",   max_width: 2048, max_height: 1152, max_fps: 30,  max_patches: 64,  max_luma_sample_rate: 66_846_720,    max_bit_rate: 30_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 30_015_488,  dpb_sample_budget: 16_711_680 },
+    LevelLimit { level_id: 0x44, name: "6.0.60",   max_width: 2048, max_height: 1152, max_fps: 60,  max_patches: 64,  max_luma_sample_rate: 133_693_440,   max_bit_rate: 20_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 20_004_864,  dpb_sample_budget: 14_622_720 },
+    LevelLimit { level_id: 0x46, name: "6.2.60",   max_width: 2048, max_height: 1152, max_fps: 60,  max_patches: 64,  max_luma_sample_rate: 133_693_440,   max_bit_rate: 50_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 50_003_968,  dpb_sample_budget: 14_622_720 },
+    LevelLimit { level_id: 0x45, name: "6.4.60",   max_width: 2048, max_height: 1152, max_fps: 60,  max_patches: 64,  max_luma_sample_rate: 133_693_440,   max_bit_rate: 20_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 20_004_864,  dpb_sample_budget: 16_711_680 },
+    LevelLimit { level_id: 0x47, name: "6.6.60",   max_width: 2048, max_height: 1152, max_fps: 60,  max_patches: 64,  max_luma_sample_rate: 133_693_440,   max_bit_rate: 50_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 50_003_968,  dpb_sample_budget: 16_711_680 },
+    LevelLimit { level_id: 0x48, name: "6.0.120",  max_width: 2048, max_height: 1152, max_fps: 120, max_patches: 64,  max_luma_sample_rate: 267_386_880,   max_bit_rate: 25_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 25_001_984,  dpb_sample_budget: 14_622_720 },
+    LevelLimit { level_id: 0x4A, name: "6.2.120",  max_width: 2048, max_height: 1152, max_fps: 120, max_patches: 64,  max_luma_sample_rate: 267_386_880,   max_bit_rate: 100_000_000, max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 100_007_936, dpb_sample_budget: 14_622_720 },
+    LevelLimit { level_id: 0x49, name: "6.4.120",  max_width: 2048, max_height: 1152, max_fps: 120, max_patches: 64,  max_luma_sample_rate: 267_386_880,   max_bit_rate: 25_000_000,  max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 25_001_984,  dpb_sample_budget: 16_711_680 },
+    LevelLimit { level_id: 0x4B, name: "6.6.120",  max_width: 2048, max_height: 1152, max_fps: 120, max_patches: 64,  max_luma_sample_rate: 267_386_880,   max_bit_rate: 100_000_000, max_bits_per_frame: 2_500_000,  bbv_buffer_bits: 100_007_936, dpb_sample_budget: 16_711_680 },
+
+    LevelLimit { level_id: 0x50, name: "8.0.30",   max_width: 4096, max_height: 2304, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 283_115_520,   max_bit_rate: 25_000_000,  max_bits_per_frame: 10_000_000, bbv_buffer_bits: 25_001_984,  dpb_sample_budget: 58_490_880 },
+    LevelLimit { level_id: 0x52, name: "8.2.30",   max_width: 4096, max_height: 2304, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 283_115_520,   max_bit_rate: 100_000_000, max_bits_per_frame: 10_000_000, bbv_buffer_bits: 100_007_936, dpb_sample_budget: 58_490_880 },
+    LevelLimit { level_id: 0x51, name: "8.4.30",   max_width: 4096, max_height: 2304, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 283_115_520,   max_bit_rate: 25_000_000,  max_bits_per_frame: 10_000_000, bbv_buffer_bits: 25_001_984,  dpb_sample_budget: 66_846_720 },
+    LevelLimit { level_id: 0x53, name: "8.6.30",   max_width: 4096, max_height: 2304, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 283_115_520,   max_bit_rate: 100_000_000, max_bits_per_frame: 10_000_000, bbv_buffer_bits: 100_007_936, dpb_sample_budget: 66_846_720 },
+    LevelLimit { level_id: 0x54, name: "8.0.60",   max_width: 4096, max_height: 2304, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 566_231_040,   max_bit_rate: 40_000_000,  max_bits_per_frame: 10_000_000, bbv_buffer_bits: 40_009_728,  dpb_sample_budget: 58_490_880 },
+    LevelLimit { level_id: 0x56, name: "8.2.60",   max_width: 4096, max_height: 2304, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 566_231_040,   max_bit_rate: 160_000_000, max_bits_per_frame: 10_000_000, bbv_buffer_bits: 160_006_144, dpb_sample_budget: 58_490_880 },
+    LevelLimit { level_id: 0x55, name: "8.4.60",   max_width: 4096, max_height: 2304, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 566_231_040,   max_bit_rate: 40_000_000,  max_bits_per_frame: 10_000_000, bbv_buffer_bits: 40_009_728,  dpb_sample_budget: 66_846_720 },
+    LevelLimit { level_id: 0x57, name: "8.6.60",   max_width: 4096, max_height: 2304, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 566_231_040,   max_bit_rate: 160_000_000, max_bits_per_frame: 10_000_000, bbv_buffer_bits: 160_006_144, dpb_sample_budget: 66_846_720 },
+    LevelLimit { level_id: 0x58, name: "8.0.120",  max_width: 4096, max_height: 2304, max_fps: 120, max_patches: 128, max_luma_sample_rate: 1_132_462_080, max_bit_rate: 60_000_000,  max_bits_per_frame: 10_000_000, bbv_buffer_bits: 60_014_592,  dpb_sample_budget: 58_490_880 },
+    LevelLimit { level_id: 0x5A, name: "8.2.120",  max_width: 4096, max_height: 2304, max_fps: 120, max_patches: 128, max_luma_sample_rate: 1_132_462_080, max_bit_rate: 240_000_000, max_bits_per_frame: 10_000_000, bbv_buffer_bits: 240_009_216, dpb_sample_budget: 58_490_880 },
+    LevelLimit { level_id: 0x59, name: "8.4.120",  max_width: 4096, max_height: 2304, max_fps: 120, max_patches: 128, max_luma_sample_rate: 1_132_462_080, max_bit_rate: 60_000_000,  max_bits_per_frame: 10_000_000, bbv_buffer_bits: 60_014_592,  dpb_sample_budget: 66_846_720 },
+    LevelLimit { level_id: 0x5B, name: "8.6.120",  max_width: 4096, max_height: 2304, max_fps: 120, max_patches: 128, max_luma_sample_rate: 1_132_462_080, max_bit_rate: 240_000_000, max_bits_per_frame: 10_000_000, bbv_buffer_bits: 240_009_216, dpb_sample_budget: 66_846_720 },
+
+    LevelLimit { level_id: 0x60, name: "10.0.30",  max_width: 8192, max_height: 4608, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 1_069_547_520, max_bit_rate: 60_000_000,  max_bits_per_frame: 30_000_000, bbv_buffer_bits: 60_014_592,  dpb_sample_budget: 226_492_416 },
+    LevelLimit { level_id: 0x62, name: "10.2.30",  max_width: 8192, max_height: 4608, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 1_069_547_520, max_bit_rate: 240_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 240_009_216, dpb_sample_budget: 226_492_416 },
+    LevelLimit { level_id: 0x61, name: "10.4.30",  max_width: 8192, max_height: 4608, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 1_069_547_520, max_bit_rate: 60_000_000,  max_bits_per_frame: 30_000_000, bbv_buffer_bits: 60_014_592,  dpb_sample_budget: 301_989_888 },
+    LevelLimit { level_id: 0x63, name: "10.6.30",  max_width: 8192, max_height: 4608, max_fps: 30,  max_patches: 128, max_luma_sample_rate: 1_069_547_520, max_bit_rate: 240_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 240_009_216, dpb_sample_budget: 301_989_888 },
+    LevelLimit { level_id: 0x64, name: "10.0.60",  max_width: 8192, max_height: 4608, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 2_139_095_040, max_bit_rate: 120_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 120_012_800, dpb_sample_budget: 226_492_416 },
+    LevelLimit { level_id: 0x66, name: "10.2.60",  max_width: 8192, max_height: 4608, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 2_139_095_040, max_bit_rate: 480_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 480_002_048, dpb_sample_budget: 226_492_416 },
+    LevelLimit { level_id: 0x65, name: "10.4.60",  max_width: 8192, max_height: 4608, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 2_139_095_040, max_bit_rate: 120_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 120_012_800, dpb_sample_budget: 301_989_888 },
+    LevelLimit { level_id: 0x67, name: "10.6.60",  max_width: 8192, max_height: 4608, max_fps: 60,  max_patches: 128, max_luma_sample_rate: 2_139_095_040, max_bit_rate: 480_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 480_002_048, dpb_sample_budget: 301_989_888 },
+    LevelLimit { level_id: 0x68, name: "10.0.120", max_width: 8192, max_height: 4608, max_fps: 120, max_patches: 128, max_luma_sample_rate: 4_278_190_080, max_bit_rate: 240_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 240_009_216, dpb_sample_budget: 226_492_416 },
+    LevelLimit { level_id: 0x6A, name: "10.2.120", max_width: 8192, max_height: 4608, max_fps: 120, max_patches: 128, max_luma_sample_rate: 4_278_190_080, max_bit_rate: 800_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 800_014_336, dpb_sample_budget: 226_492_416 },
+    LevelLimit { level_id: 0x69, name: "10.4.120", max_width: 8192, max_height: 4608, max_fps: 120, max_patches: 128, max_luma_sample_rate: 4_278_190_080, max_bit_rate: 240_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 240_009_216, dpb_sample_budget: 301_989_888 },
+    LevelLimit { level_id: 0x6B, name: "10.6.120", max_width: 8192, max_height: 4608, max_fps: 120, max_patches: 128, max_luma_sample_rate: 4_278_190_080, max_bit_rate: 800_000_000, max_bits_per_frame: 30_000_000, bbv_buffer_bits: 800_014_336, dpb_sample_budget: 301_989_888 },
+];
+
+pub fn find_level_by_id(level_id: u8) -> Option<&'static LevelLimit> {
+    AVS3_LEVEL_LIMITS.iter().find(|l| l.level_id == level_id)
+}
+
+pub fn level_max_dpb(lvl: &LevelLimit, coded_w: usize, coded_h: usize) -> usize {
+    if lvl.dpb_sample_budget == 0 {
+        return 16;
+    }
+    let frame_samples = (coded_w as u64) * (coded_h as u64);
+    if frame_samples == 0 {
+        return 16;
+    }
+    let dpb = lvl.dpb_sample_budget / frame_samples;
+    if dpb > 16 {
+        16
+    } else {
+        dpb as usize
+    }
+}
+
+pub fn select_level_id(
+    width: usize,
+    height: usize,
+    fps: i32,
+    num_patches: usize,
+    bitrate_bps: u64,
+) -> u8 {
+    select_level_id_with_bbv(width, height, fps, num_patches, bitrate_bps, 0)
+}
+
+pub fn select_level_id_with_bbv(
+    width: usize,
+    height: usize,
+    fps: i32,
+    num_patches: usize,
+    bitrate_bps: u64,
+    bbv_bits: u32,
+) -> u8 {
+    let coded_w = align_up(width, AVS3_MINI_SIZE);
+    let coded_h = align_up(height, AVS3_MINI_SIZE);
+    let sample_rate = (coded_w as u64) * (coded_h as u64) * (fps.max(1) as u64);
+
+    for l in AVS3_LEVEL_LIMITS {
+        if coded_w <= l.max_width
+            && coded_h <= l.max_height
+            && fps <= l.max_fps
+            && num_patches <= l.max_patches
+            && sample_rate <= l.max_luma_sample_rate
+            && bitrate_bps <= l.max_bit_rate
+            && bbv_bits <= l.bbv_buffer_bits
+            && level_max_dpb(l, coded_w, coded_h) >= 2
+        {
+            return l.level_id;
+        }
+    }
+    0x6B // 10.6.120 fallback
+}
+
+/* =========================================================================
+ * Table 48 Frame Rate Code Helpers
+ * ========================================================================= */
+
+pub fn frame_rate_code_to_fps(code: u8) -> i32 {
+    match code {
+        1 | 2 => 24,
+        3 => 25,
+        4 | 5 => 30,
+        6 => 50,
+        7 | 8 => 60,
+        9 => 100,
+        10 | 14 => 120,
+        11 => 200,
+        12 => 240,
+        13 => 300,
+        _ => 30,
+    }
+}
+
+pub fn fps_to_frame_rate_code(fps: i32) -> u8 {
+    if fps <= 24 {
+        2
+    } else if fps <= 25 {
+        3
+    } else if fps <= 30 {
+        5
+    } else if fps <= 50 {
+        6
+    } else if fps <= 60 {
+        8
+    } else if fps <= 100 {
+        9
+    } else {
+        10
+    }
+}
+
+/* =========================================================================
+ * Table 86 Chroma QP Mapping (Section 9.5.2)
+ * ========================================================================= */
+
+pub static AVS3_CHROMA_QP_MAP: [i8; 21] = [
+    42, 43, 43, 44, 44, 45, 45, 46, 46, 47, 47, 48, 48, 48, 49, 49, 49, 50, 50, 50, 51,
+];
+
+#[inline]
+pub fn derive_chroma_qp(qp_y: i32, chroma_delta: i32, bit_depth: i32) -> i32 {
+    let qp_bd_offset = 8 * (bit_depth - 8);
+    let max_qp = 63 + qp_bd_offset;
+    let x = clip3(-16, 63, qp_y - qp_bd_offset + chroma_delta);
+    let qpc_prime = if x < 43 {
+        x
+    } else {
+        AVS3_CHROMA_QP_MAP[(x - 43) as usize] as i32
+    };
+    clip3(0, max_qp, qpc_prime + qp_bd_offset)
+}
