@@ -309,6 +309,42 @@ impl MaecEncoder {
         (self.frac_bits_q8 as f64) * (1.0 / 256.0)
     }
 
+    /// Read-only exact Q8 bit cost (`1.0 bit = 256`) of coding `bin_val` (`0` or `1`)
+    /// under context `ctx_idx` without mutating MAEC state (for SRCC-coupled RDOQ).
+    #[inline]
+    pub fn est_bin_cost_q8(&self, bin_val: u32, ctx_idx: usize) -> u32 {
+        debug_assert!(ctx_idx < NUM_CTX);
+        let b = if bin_val != 0 { 1u8 } else { 0u8 };
+        let ctx = self.ctx[ctx_idx];
+        let mut lg_pmps = ((ctx.lg_pmps0 as u32) + (ctx.lg_pmps1 as u32) + 1) >> 3;
+        if lg_pmps == 0 {
+            lg_pmps = 1;
+        }
+        if b == ctx.mps {
+            lg_pmps
+        } else {
+            LPS_BITS_Q8[lg_pmps as usize] as u32
+        }
+    }
+
+    /// Read-only exact Q8 bit cost pair `(cost0_q8, cost1_q8)` for context `ctx_idx`
+    /// without mutating MAEC state (for SRCC-coupled RDOQ).
+    #[inline]
+    pub fn est_bin_pair_cost_q8(&self, ctx_idx: usize) -> (u32, u32) {
+        debug_assert!(ctx_idx < NUM_CTX);
+        let ctx = self.ctx[ctx_idx];
+        let mut lg_pmps = ((ctx.lg_pmps0 as u32) + (ctx.lg_pmps1 as u32) + 1) >> 3;
+        if lg_pmps == 0 {
+            lg_pmps = 1;
+        }
+        let lps = LPS_BITS_Q8[lg_pmps as usize] as u32;
+        if ctx.mps == 0 {
+            (lg_pmps, lps)
+        } else {
+            (lps, lg_pmps)
+        }
+    }
+
     /* =====================================================================
      * Core MAEC Primitives (Section 8.3.3.3)
      * ===================================================================== */
@@ -856,5 +892,23 @@ mod tests {
         rdo.load_rdo(&snap);
         assert_eq!(rdo.bits_q8(), 0);
         assert_eq!(rdo.ctx[CTX_QT_SPLIT], MaecCtx::INIT);
+
+        // Verify read-only est_bin_cost_q8 / est_bin_pair_cost_q8 match encode_bin delta exactly
+        let mut probe = MaecEncoder::new_rdo(PicType::B);
+        for step in 0..40u32 {
+            let ctx_idx = CTX_SIG_FLAG + (step as usize % 60);
+            let before_ctx = probe.ctx[ctx_idx];
+            let before_bits = probe.bits_q8();
+            let (c0, c1) = probe.est_bin_pair_cost_q8(ctx_idx);
+            assert_eq!(c0, probe.est_bin_cost_q8(0, ctx_idx));
+            assert_eq!(c1, probe.est_bin_cost_q8(1, ctx_idx));
+            assert_eq!(probe.ctx[ctx_idx], before_ctx, "est_bin must not mutate ctx");
+            assert_eq!(probe.bits_q8(), before_bits, "est_bin must not mutate bits");
+
+            let bit = (step ^ (step >> 2)) & 1;
+            let expected = if bit == 0 { c0 } else { c1 };
+            probe.encode_bin(bit, ctx_idx);
+            assert_eq!(probe.bits_q8() - before_bits, expected);
+        }
     }
 }

@@ -194,6 +194,13 @@ pub struct PresetParams {
     pub single_pass_commit: bool,
     pub hierarchical_me: bool,
     pub default_lookahead: usize,
+    pub rdoq_enable: bool,
+    pub smvd_enable: bool,
+    pub esao_enable: bool,
+    pub alf_enable: bool,
+    pub ealf_enable: bool,
+    pub awp_enable: bool,
+    pub affine_enable: bool,
 }
 
 impl PresetParams {
@@ -240,6 +247,13 @@ impl PresetParams {
                 single_pass_commit: true,
                 hierarchical_me: false,
                 default_lookahead: 8,
+                rdoq_enable: false,
+                smvd_enable: false,
+                esao_enable: false,
+                alf_enable: false,
+                ealf_enable: false,
+                awp_enable: false,
+                affine_enable: false,
             },
             Preset::Superfast => Self {
                 max_rdo_depth: 3,
@@ -277,6 +291,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: false,
                 default_lookahead: 8,
+                rdoq_enable: false,
+                smvd_enable: false,
+                esao_enable: false,
+                alf_enable: false,
+                ealf_enable: false,
+                awp_enable: false,
+                affine_enable: false,
             },
             Preset::Veryfast => Self {
                 max_rdo_depth: 3,
@@ -314,6 +335,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: false,
                 default_lookahead: 8,
+                rdoq_enable: false,
+                smvd_enable: false,
+                esao_enable: false,
+                alf_enable: false,
+                ealf_enable: false,
+                awp_enable: false,
+                affine_enable: false,
             },
             Preset::Fast => Self {
                 max_rdo_depth: 4,
@@ -351,6 +379,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 8,
+                rdoq_enable: false,
+                smvd_enable: true,
+                esao_enable: false,
+                alf_enable: false,
+                ealf_enable: false,
+                awp_enable: false,
+                affine_enable: false,
             },
             Preset::Medium => Self {
                 max_rdo_depth: 5,
@@ -388,6 +423,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 16,
+                rdoq_enable: true,
+                smvd_enable: true,
+                esao_enable: true,
+                alf_enable: true,
+                ealf_enable: false,
+                awp_enable: false,
+                affine_enable: false,
             },
             Preset::Slow => Self {
                 max_rdo_depth: 6,
@@ -425,6 +467,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 16,
+                rdoq_enable: true,
+                smvd_enable: true,
+                esao_enable: true,
+                alf_enable: true,
+                ealf_enable: true,
+                awp_enable: true,
+                affine_enable: true,
             },
             Preset::Veryslow => Self {
                 max_rdo_depth: 6,
@@ -462,6 +511,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 16,
+                rdoq_enable: true,
+                smvd_enable: true,
+                esao_enable: true,
+                alf_enable: true,
+                ealf_enable: true,
+                awp_enable: true,
+                affine_enable: true,
             },
             Preset::Placebo => Self {
                 max_rdo_depth: 6,
@@ -499,6 +555,13 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 16,
+                rdoq_enable: true,
+                smvd_enable: true,
+                esao_enable: true,
+                alf_enable: true,
+                ealf_enable: true,
+                awp_enable: true,
+                affine_enable: true,
             },
             _ => unreachable!(),
         };
@@ -510,6 +573,12 @@ impl PresetParams {
             p.try_sbt = p.default_sbt;
             p.auto_patch_for_mt = true;
             p.default_lookahead = 0;
+            p.smvd_enable = false;
+            p.esao_enable = false;
+            p.alf_enable = false;
+            p.ealf_enable = false;
+            p.awp_enable = false;
+            p.affine_enable = false;
             if matches!(base, Preset::Ultrafast | Preset::Superfast | Preset::Veryfast | Preset::Fast) {
                 p.max_refs_l0 = 1;
             } else if matches!(base, Preset::Medium) {
@@ -566,6 +635,13 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
     cfg.umve_enable = params.default_umve || is_scc;
     cfg.umve_step_set = if is_scc { 1 } else { 0 };
     cfg.ibc_enable = params.default_ibc || is_scc;
+    cfg.rdoq_enable = params.rdoq_enable;
+    cfg.smvd_enable = params.smvd_enable;
+    cfg.esao_enable = params.esao_enable;
+    cfg.alf_enable = params.alf_enable || params.ealf_enable;
+    cfg.ealf_enable = params.ealf_enable;
+    cfg.awp_enable = params.awp_enable;
+    cfg.affine_enable = params.affine_enable;
     cfg.num_intra_hmvp_cand = if cfg.ibc_enable {
         AVS3_MAX_INTRA_HMVP_CAND
     } else {
@@ -575,6 +651,12 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
     if params.is_zerolatency {
         cfg.low_delay = true;
         cfg.gop_size = 1;
+        cfg.smvd_enable = false;
+        cfg.esao_enable = false;
+        cfg.alf_enable = false;
+        cfg.ealf_enable = false;
+        cfg.awp_enable = false;
+        cfg.affine_enable = false;
         cfg.max_dpb_size = match resolved.base_level() {
             Preset::Slow | Preset::Veryslow | Preset::Placebo => 3,
             _ => 2,
@@ -686,5 +768,25 @@ mod tests {
         apply_preset_to_cfg(&mut cfg_zl_reset, Preset::Medium, Tune::Zerolatency);
         assert_eq!(cfg_zl_reset.lookahead, 0);
         assert!(!cfg_zl_reset.cutree);
+        assert!(!cfg_zl_reset.smvd_enable);
+        assert!(cfg_zl_reset.rdoq_enable);
+
+        assert!(!PresetParams::from_preset(Preset::Fast, Tune::Default).rdoq_enable);
+        assert!(PresetParams::from_preset(Preset::Fast, Tune::Default).smvd_enable);
+        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).rdoq_enable);
+        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).smvd_enable);
+        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).esao_enable);
+        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).alf_enable);
+        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).ealf_enable);
+        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).ealf_enable);
+        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).awp_enable);
+        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).affine_enable);
+        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).awp_enable);
+        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).affine_enable);
+        assert!(!cfg_zl_reset.esao_enable);
+        assert!(!cfg_zl_reset.alf_enable);
+        assert!(!cfg_zl_reset.ealf_enable);
+        assert!(!cfg_zl_reset.awp_enable);
+        assert!(!cfg_zl_reset.affine_enable);
     }
 }

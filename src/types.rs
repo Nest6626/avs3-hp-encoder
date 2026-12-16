@@ -342,6 +342,14 @@ pub struct Avs3Cfg {
     pub cutree: bool,            // Macroblock/CU-tree adaptive QP via lookahead
     pub lookahead: usize,        // Lookahead frame depth (0..=40)
     pub bbv_delay_enable: bool,  // Emit exact 90kHz bbv_delay in picture headers
+
+    /* Milestone 7 Wave 1: RDOQ + SMVD */
+    pub rdoq_enable: bool,       // Rate-Distortion Optimized Quantization (SRCC-coupled)
+    pub smvd_enable: bool,       // Symmetric Motion Vector Difference for B-pictures
+
+    /* Milestone 7 Wave 3: AWP + Affine */
+    pub awp_enable: bool,        // Angular Weighted Prediction
+    pub affine_enable: bool,     // 4-Parameter Affine Motion Compensation
 }
 
 impl Default for Avs3Cfg {
@@ -401,6 +409,10 @@ impl Default for Avs3Cfg {
             cutree: false,
             lookahead: 0,
             bbv_delay_enable: false,
+            rdoq_enable: false,
+            smvd_enable: false,
+            awp_enable: false,
+            affine_enable: false,
         }
     }
 }
@@ -660,6 +672,76 @@ impl Default for Avs3Sqh {
 }
 
 /* =========================================================================
+ * Picture Header Loop Filter Parameters (Tables 37 & 38)
+ * ========================================================================= */
+
+#[derive(Debug, Clone)]
+pub struct EsaoPicParam {
+    pub pic_enable: [bool; 3],
+    pub lcu_ctrl: [bool; 3],
+    pub set_num: [u8; 3],               // 1 or 2
+    pub luma_param_minus1: [u8; 2],     // 0..=15 -> param in 1..=16
+    pub luma_type: [u8; 2],             // 0 | 1
+    pub chroma_param_idx: [[u8; 2]; 2], // [comp-1][set] in 0..=95
+    pub chroma_band_mode: [[bool; 2]; 2],
+    pub chroma_start_band: [[u16; 2]; 2],
+    pub chroma_band_num: [[u16; 2]; 2],
+    pub coeff: [[[i8; 272]; 2]; 3],     // [comp][set][idx] in -15..=15
+    pub lcu_enable: [Vec<u8>; 3],       // [comp][lcu_idx]
+    pub lcu_set_idx: [Vec<u8>; 3],      // [comp][lcu_idx]
+}
+
+impl Default for EsaoPicParam {
+    fn default() -> Self {
+        Self {
+            pic_enable: [false; 3],
+            lcu_ctrl: [false; 3],
+            set_num: [1; 3],
+            luma_param_minus1: [0; 2],
+            luma_type: [0; 2],
+            chroma_param_idx: [[0; 2]; 2],
+            chroma_band_mode: [[false; 2]; 2],
+            chroma_start_band: [[0; 2]; 2],
+            chroma_band_num: [[0; 2]; 2],
+            coeff: [[[0i8; 272]; 2]; 3],
+            lcu_enable: [Vec::new(), Vec::new(), Vec::new()],
+            lcu_set_idx: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AlfPicParam {
+    pub pic_enable: [bool; 3],
+    pub is_ealf: bool,
+    pub luma_filter_num: usize,         // 1..=16 (ALF) or 1..=64 (EALF)
+    pub region_order_index: u8,         // 0..=3 (EALF only)
+    pub region_distance: [u8; 64],
+    pub luma_coeff: [[i16; 15]; 64],
+    pub luma_shift_minus6: [i8; 64],    // -1..=1 (EALF only)
+    pub chroma_coeff: [[i16; 15]; 2],   // [0] Cb, [1] Cr
+    pub chroma_shift_minus6: [i8; 2],   // -1..=1 (EALF only)
+    pub lcu_enable: [Vec<u8>; 3],       // [comp][lcu_idx]
+}
+
+impl Default for AlfPicParam {
+    fn default() -> Self {
+        Self {
+            pic_enable: [false; 3],
+            is_ealf: false,
+            luma_filter_num: 1,
+            region_order_index: 0,
+            region_distance: [0; 64],
+            luma_coeff: [[0i16; 15]; 64],
+            luma_shift_minus6: [0; 64],
+            chroma_coeff: [[0i16; 15]; 2],
+            chroma_shift_minus6: [0; 2],
+            lcu_enable: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+}
+
+/* =========================================================================
  * Picture Header (Tables 29 & 30)
  * ========================================================================= */
 
@@ -713,7 +795,9 @@ pub struct Avs3PicHdr {
 
     /* Optional High Profile Picture-Level Flags */
     pub picture_weight_quant_enable_flag: u8,
+    pub esao: EsaoPicParam,
     pub picture_alf_enable_flag: [u8; 3],
+    pub alf: AlfPicParam,
     pub affine_subblock_size_flag: u8,
     pub picture_pmc_param_index: u8,
     pub picture_awp_refine_index: u8,
@@ -805,6 +889,8 @@ pub struct Avs3Pic {
     pub patch_id: Vec<u16>,  // Per-4x4 patch index
     pub cu_id: Vec<u32>,     // Unique non-zero CU id per committed CU
     pub coded_flag: Vec<u8>, // 1 once 4x4 SCU is reconstructed
+    pub affine_flag: Vec<u8>, // 1 if 4x4 SCU belongs to an Affine CU
+    pub cu_pos_size: Vec<(u16, u16, u8, u8)>, // Per-4x4 SCU owning (cu_x, cu_y, cu_w, cu_h)
 }
 
 impl Avs3Pic {
@@ -886,6 +972,8 @@ impl Avs3Pic {
             patch_id: vec![0; n_scu],
             cu_id: vec![0; n_scu],
             coded_flag: vec![0; n_scu],
+            affine_flag: vec![0; n_scu],
+            cu_pos_size: vec![(0, 0, 0, 0); n_scu],
         }
     }
 
@@ -905,6 +993,8 @@ impl Avs3Pic {
         self.patch_id.fill(0);
         self.cu_id.fill(0);
         self.coded_flag.fill(0);
+        self.affine_flag.fill(0);
+        self.cu_pos_size.fill((0, 0, 0, 0));
         self.y_u8_valid = false;
     }
 
@@ -1055,6 +1145,19 @@ pub struct CuInfo {
     pub umve_mv_idx: u8,   // 0 | 1
     pub umve_step_idx: u8, // 0..=4 (step_set=0) or 0..=7 (step_set=1)
     pub umve_dir_idx: u8,  // 0..=3
+    pub smvd_flag: bool,   // Symmetric MVD flag (B-pic only)
+
+    /* AWP Parameters */
+    pub awp_flag: bool,
+    pub awp_index: u8,
+    pub awp_cand_idx: [u8; 2],
+
+    /* Affine Parameters (4-parameter, 1/16-pel CPMVs) */
+    pub affine_flag: bool,
+    pub affine_amvr_idx: u8,
+    pub affine_cand_idx: u8,
+    pub affine_cpmv: [[[i32; 2]; 2]; 2], // [list][cp0/cp1][x/y]
+    pub affine_mvd: [[[i32; 2]; 2]; 2],  // [list][cp0/cp1][x/y]
 
     /* IBC Parameters */
     pub bv: Mv,            // 1/4-pel units (integer-pel multiples)
@@ -1103,6 +1206,15 @@ impl Default for CuInfo {
             umve_mv_idx: 0,
             umve_step_idx: 0,
             umve_dir_idx: 0,
+            smvd_flag: false,
+            awp_flag: false,
+            awp_index: 0,
+            awp_cand_idx: [0, 0],
+            affine_flag: false,
+            affine_amvr_idx: 0,
+            affine_cand_idx: 0,
+            affine_cpmv: [[[0; 2]; 2]; 2],
+            affine_mvd: [[[0; 2]; 2]; 2],
             bv: Mv::ZERO,
             bvd: Mv::ZERO,
             bvp: Mv::ZERO,

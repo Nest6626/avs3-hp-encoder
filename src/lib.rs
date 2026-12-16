@@ -9,6 +9,7 @@ pub mod hls;
 pub mod ibc;
 pub mod inter_mc;
 pub mod intra_pred;
+pub mod loop_filter;
 pub mod maec;
 pub mod md5;
 pub mod mvp;

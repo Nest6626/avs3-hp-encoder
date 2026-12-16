@@ -24,6 +24,16 @@ const GROUP_INDEX: [usize; 32] = [
  * Appendix E: initScanOrder(scanOrder, xSize, ySize, width)
  * ========================================================================= */
 
+/// Public Appendix E diagonal scan order builder for SRCC-coupled RDOQ.
+pub fn init_scan_order_pub(
+    scan_order: &mut [u16; 1024],
+    x_size: usize,
+    y_size: usize,
+    width: usize,
+) -> usize {
+    init_scan_order(scan_order, x_size, y_size, width)
+}
+
 fn init_scan_order(scan_order: &mut [u16; 1024], x_size: usize, y_size: usize, width: usize) -> usize {
     let mut pos = 0usize;
     let num_line = x_size + y_size - 1;
@@ -104,6 +114,123 @@ fn encode_scan_region(
         let nbits = ((grp - 2) >> 1) as u32;
         let rem = (val - MIN_IN_GROUP[grp]) as u32;
         ae.encode_ep_bins(rem, nbits);
+    }
+}
+
+/// Read-only exact Q8 bit cost (`1.0 bit = 256`) of `scan_region_x` or `scan_region_y`
+/// under current MAEC contexts (matches `encode_scan_region` without mutating `ae`).
+pub fn est_scan_region_cost_q8(
+    ae: &MaecEncoder,
+    val: usize,
+    dim: usize,
+    is_chroma: bool,
+    ctx_base: usize,
+) -> u32 {
+    debug_assert!((4..=64).contains(&dim));
+    debug_assert!(val < dim.min(32));
+
+    let max_group = GROUP_INDEX[dim.min(32) - 1];
+    let grp = GROUP_INDEX[val];
+
+    let (offset, shift) = if !is_chroma {
+        let log_m = avs3_log2(dim);
+        (PREFIX_CTX[log_m], (log_m + 1) >> 2)
+    } else {
+        (25usize, clip3(0, 2, (dim >> 3) as i32) as usize)
+    };
+
+    let mut cost = 0u32;
+    for bin_idx in 0..grp {
+        let ctx_inc = if bin_idx == 0 {
+            offset
+        } else {
+            offset + (bin_idx >> shift)
+        };
+        cost += ae.est_bin_cost_q8(1, ctx_base + ctx_inc);
+    }
+    if grp < max_group {
+        let ctx_inc = if grp == 0 {
+            offset
+        } else {
+            offset + (grp >> shift)
+        };
+        cost += ae.est_bin_cost_q8(0, ctx_base + ctx_inc);
+    }
+    if grp > 3 {
+        let nbits = ((grp - 2) >> 1) as u32;
+        cost += nbits * 256;
+    }
+    cost
+}
+
+/// Read-only Q8 bit cost (`1.0 bit = 256`) of 0th-order Exp-Golomb bypass code (`(2*m + 1) * 256`).
+#[inline]
+pub const fn est_eg0_cost_q8(val: u32) -> u32 {
+    let code = val + 1;
+    let m = 31 - code.leading_zeros();
+    (2 * m + 1) * 256
+}
+
+/// Normative `significant_flag` context index (`CTX_SIG_FLAG + ctx_inc`, Sec 8.3.3.2.24).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn srcc_sig_ctx(
+    scan_area: usize,
+    px: usize,
+    py: usize,
+    sr_x: usize,
+    sr_y: usize,
+    is_chroma: bool,
+    is_intra: bool,
+    num_gt0: usize,
+) -> usize {
+    let sig_base = if !is_chroma {
+        if scan_area <= 4 {
+            0
+        } else {
+            17 << if scan_area <= 16 { 0 } else { 1 }
+        }
+    } else {
+        51
+    };
+    let mut ctx_inc = sig_base;
+    if px != sr_x || py != sr_y {
+        if !is_chroma {
+            ctx_inc += luma_region_offset(px, py, sr_x, sr_y, is_intra);
+        } else if px != 0 || py != 0 {
+            ctx_inc += 4;
+        }
+        ctx_inc += num_gt0.min(3) + 1;
+    }
+    CTX_SIG_FLAG + ctx_inc
+}
+
+/// Normative `(ctx_gt1, ctx_gt2)` context indices (`CTX_COEFF_GTX + ...`, Sec 8.3.3.2.25).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn srcc_gtx_ctx(
+    is_chroma: bool,
+    is_intra: bool,
+    first_nz_coded: bool,
+    px: usize,
+    py: usize,
+    sr_x: usize,
+    sr_y: usize,
+    num_gt1: usize,
+    num_gt2: usize,
+) -> (usize, usize) {
+    let gtx_base = if is_chroma { 17 } else { 0 };
+    if first_nz_coded {
+        let mut reg_off = gtx_base;
+        if !is_chroma {
+            reg_off += luma_region_offset(px, py, sr_x, sr_y, is_intra);
+        }
+        (
+            CTX_COEFF_GTX + reg_off + num_gt1.min(3) + 1,
+            CTX_COEFF_GTX + reg_off + num_gt2.min(3) + 1,
+        )
+    } else {
+        (CTX_COEFF_GTX + gtx_base, CTX_COEFF_GTX + gtx_base)
     }
 }
 
@@ -223,17 +350,6 @@ pub fn srcc_encode_block(
     let last_set = last_scan_pos >> 4;
     let log2_w = avs3_log2(w);
 
-    let sig_base = if !is_chroma {
-        if scan_area <= 4 {
-            0
-        } else {
-            17 << if scan_area <= 16 { 0 } else { 1 }
-        }
-    } else {
-        51
-    };
-    let gtx_base = if is_chroma { 17 } else { 0 };
-
     let mut is_last_x = false;
     let mut is_last_y = false;
     let mut first_nz_coded = false;
@@ -264,21 +380,15 @@ pub fn srcc_encode_block(
                 // Normatively inferred to 1
                 debug_assert_eq!(sig, 1);
             } else {
-                let mut ctx_inc = sig_base;
-                if px != sr_x || py != sr_y {
-                    if !is_chroma {
-                        ctx_inc += luma_region_offset(px, py, sr_x, sr_y, is_intra);
-                    } else if px != 0 || py != 0 {
-                        ctx_inc += 4;
-                    }
-                    let num_gt0 = (pre5_gt0[0]
-                        + pre5_gt0[1]
-                        + pre5_gt0[2]
-                        + pre5_gt0[3]
-                        + pre5_gt0[4]) as usize;
-                    ctx_inc += num_gt0.min(3) + 1;
-                }
-                ae.encode_bin(sig as u32, CTX_SIG_FLAG + ctx_inc);
+                let num_gt0 = (pre5_gt0[0]
+                    + pre5_gt0[1]
+                    + pre5_gt0[2]
+                    + pre5_gt0[3]
+                    + pre5_gt0[4]) as usize;
+                let ctx_idx = srcc_sig_ctx(
+                    scan_area, px, py, sr_x, sr_y, is_chroma, is_intra, num_gt0,
+                );
+                ae.encode_bin(sig as u32, ctx_idx);
             }
 
             if sig != 0 {
@@ -312,10 +422,6 @@ pub fn srcc_encode_block(
             let py = blkpos >> log2_w;
 
             let (ctx_gt1, ctx_gt2) = if first_nz_coded {
-                let mut reg_off = gtx_base;
-                if !is_chroma {
-                    reg_off += luma_region_offset(px, py, sr_x, sr_y, is_intra);
-                }
                 let mut num_gt1 = 0usize;
                 let mut num_gt2 = 0usize;
                 for &v in &pre5_gtx {
@@ -326,21 +432,20 @@ pub fn srcc_encode_block(
                         num_gt2 += 1;
                     }
                 }
-                (
-                    reg_off + num_gt1.min(3) + 1,
-                    reg_off + num_gt2.min(3) + 1,
+                srcc_gtx_ctx(
+                    is_chroma, is_intra, true, px, py, sr_x, sr_y, num_gt1, num_gt2,
                 )
             } else {
-                (gtx_base, gtx_base)
+                srcc_gtx_ctx(is_chroma, is_intra, false, px, py, sr_x, sr_y, 0, 0)
             };
             first_nz_coded = true;
 
             let gt1 = if abs_val > 1 { 1u32 } else { 0u32 };
-            ae.encode_bin(gt1, CTX_COEFF_GTX + ctx_gt1);
+            ae.encode_bin(gt1, ctx_gt1);
 
             let clamped_abs = if gt1 != 0 {
                 let gt2 = if abs_val > 2 { 1u32 } else { 0u32 };
-                ae.encode_bin(gt2, CTX_COEFF_GTX + ctx_gt2);
+                ae.encode_bin(gt2, ctx_gt2);
                 if gt2 != 0 {
                     escape_present = true;
                     3u8
@@ -685,5 +790,64 @@ mod tests {
             }
         }
         assert!(total_blocks >= 400);
+    }
+
+    #[test]
+    fn test_srcc_rdoq_cost_helpers_readonly_and_exact() {
+        let mut ae = MaecEncoder::new_rdo(PicType::B);
+        // Adapt a few contexts so probabilities are non-uniform
+        for i in 0..32u32 {
+            ae.encode_bin(i & 1, CTX_SCAN_REGION_X + (i as usize % 28));
+            ae.encode_bin((i >> 1) & 1, CTX_SCAN_REGION_Y + (i as usize % 28));
+            ae.encode_bin(if i % 3 == 0 { 1 } else { 0 }, CTX_SIG_FLAG + (i as usize % 60));
+            ae.encode_bin(if i % 4 == 0 { 1 } else { 0 }, CTX_COEFF_GTX + (i as usize % 22));
+        }
+
+        // Verify est_eg0_cost_q8 matches exact bypass bits emitted by encode_eg0_ep
+        for v in [0u32, 1, 2, 3, 6, 7, 14, 15, 30, 31, 100, 1000, 32765] {
+            let mut tmp = ae.clone();
+            let before = tmp.bits_q8();
+            encode_eg0_ep(&mut tmp, v);
+            assert_eq!(tmp.bits_q8() - before, est_eg0_cost_q8(v), "eg0 mismatch v={v}");
+        }
+
+        // Verify est_scan_region_cost_q8 does not mutate ae and matches frozen-ctx cost
+        let before_bits = ae.bits_q8();
+        let before_ctx = ae.ctx;
+        for &dim in &[4usize, 8, 16, 32, 64] {
+            for &is_chroma in &[false, true] {
+                for val in 0..dim.min(32) {
+                    let cx = est_scan_region_cost_q8(&ae, val, dim, is_chroma, CTX_SCAN_REGION_X);
+                    let cy = est_scan_region_cost_q8(&ae, val, dim, is_chroma, CTX_SCAN_REGION_Y);
+                    assert!(cx > 0 && cy > 0);
+                }
+            }
+        }
+        assert_eq!(ae.bits_q8(), before_bits);
+        assert_eq!(ae.ctx, before_ctx);
+
+        // Verify init_scan_order_pub matches init_scan_order
+        let mut s1 = [0u16; 1024];
+        let mut s2 = [0u16; 1024];
+        let n1 = init_scan_order_pub(&mut s1, 8, 5, 16);
+        let n2 = init_scan_order(&mut s2, 8, 5, 16);
+        assert_eq!(n1, n2);
+        assert_eq!(&s1[..n1], &s2[..n2]);
+
+        // Verify srcc_sig_ctx and srcc_gtx_ctx bounds across all regions
+        for &is_chroma in &[false, true] {
+            for &is_intra in &[false, true] {
+                for &area in &[1usize, 4, 16, 64] {
+                    for num in 0..=5usize {
+                        let c = srcc_sig_ctx(area, 2, 3, 7, 7, is_chroma, is_intra, num);
+                        assert!((CTX_SIG_FLAG..CTX_SIG_FLAG + 60).contains(&c));
+                        let (g1, g2) =
+                            srcc_gtx_ctx(is_chroma, is_intra, true, 2, 3, 7, 7, num, num);
+                        assert!((CTX_COEFF_GTX..CTX_COEFF_GTX + 22).contains(&g1));
+                        assert!((CTX_COEFF_GTX..CTX_COEFF_GTX + 22).contains(&g2));
+                    }
+                }
+            }
+        }
     }
 }

@@ -2,20 +2,23 @@
 //! (T/AI 109.2-2021 Tables 33, 34, 35, 60, 62; Sections 7.1.4-7.1.6, 8.3.3.2, 8.3.4, 9.5.6.3).
 
 use crate::maec::{
-    MaecEncoder, CTX_ABVR_IDX, CTX_ADV_PRED, CTX_ALF_LCU_ENABLE, CTX_AMVR_IDX, CTX_BET_DIR,
-    CTX_BET_SPLIT, CTX_BET_TYPE, CTX_BV_X, CTX_BV_Y, CTX_CBVP_IDX, CTX_CHROMA_EIPM, CTX_CTP_U,
-    CTX_CTP_V, CTX_CTP_Y, CTX_CTP_ZERO, CTX_CU_QP_DELTA_ABS, CTX_CU_SUBTYPE, CTX_DIRECT_FLAG,
-    CTX_ESAO_LCU_ENABLE, CTX_IBC_FLAG, CTX_INTER_DIR, CTX_INTRA_CHROMA_MODE, CTX_INTRA_CU_FLAG,
-    CTX_INTRA_LUMA_MODE, CTX_LCU_QP_DELTA, CTX_LUMA_EIPM, CTX_MVD_X, CTX_MVD_Y, CTX_QT_SPLIT,
-    CTX_REF_IDX, CTX_ROOT_CU_CONS, CTX_SBT_CU, CTX_SBT_DIR, CTX_SBT_QUAD, CTX_SKIP_FLAG,
-    CTX_UMVE_DIR, CTX_UMVE_MV, CTX_UMVE_STEP,
+    MaecEncoder, CTX_ABVR_IDX, CTX_ADV_PRED, CTX_AFFINE_AMVR, CTX_AFFINE_CAND, CTX_AFFINE_FLAG,
+    CTX_AFFINE_UMVE, CTX_ALF_LCU_ENABLE, CTX_AMVR_IDX, CTX_AWP_CAND0, CTX_AWP_CAND1, CTX_AWP_FLAG,
+    CTX_AWP_MVR_FLAG, CTX_BET_DIR, CTX_BET_SPLIT, CTX_BET_TYPE, CTX_BV_X, CTX_BV_Y, CTX_CBVP_IDX,
+    CTX_CHROMA_EIPM, CTX_CTP_U, CTX_CTP_V, CTX_CTP_Y, CTX_CTP_ZERO, CTX_CU_QP_DELTA_ABS,
+    CTX_CU_SUBTYPE, CTX_DIRECT_FLAG, CTX_ESAO_LCU_ENABLE, CTX_IBC_FLAG, CTX_INTER_DIR,
+    CTX_INTRA_CHROMA_MODE, CTX_INTRA_CU_FLAG, CTX_INTRA_LUMA_MODE, CTX_LCU_QP_DELTA,
+    CTX_LUMA_EIPM, CTX_MVD_X, CTX_MVD_Y, CTX_QT_SPLIT, CTX_REF_IDX, CTX_ROOT_CU_CONS, CTX_SBT_CU,
+    CTX_SBT_DIR, CTX_SBT_QUAD, CTX_SKIP_FLAG, CTX_SMVD_FLAG, CTX_UMVE_DIR, CTX_UMVE_MV,
+    CTX_UMVE_STEP,
 };
 use crate::srcc::srcc_encode_block;
+use crate::tables::AVS3_AWP_MAX_VAL_P;
 use crate::types::{
-    Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, InterDir, Mv, PicType,
-    PredMode, SplitMode, TreeComp, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM,
-    CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, COMP_Y, INTRA_BI, INTRA_DC, INTRA_HOR, INTRA_VER,
-    NUM_INTRA_MODES,
+    avs3_log2, Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, InterDir, Mv,
+    PicType, PredMode, SplitMode, TreeComp, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR,
+    CHROMA_TSCPM, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, COMP_Y, INTRA_BI, INTRA_DC,
+    INTRA_HOR, INTRA_VER, NUM_INTRA_MODES,
 };
 
 /* =========================================================================
@@ -603,6 +606,53 @@ pub fn cabac_encode_lcu_hdr(
     }
 }
 
+/// Encode per-LCU ESAO and ALF/EALF enable flags right before `coding_unit_tree`
+/// (T/AI 109.2-2021 Table 33 pp.59–60, Table 60 ctx 398 & 9, Table 62, Sec 8.3.3.1).
+pub fn cabac_encode_lcu_loop_filter_flags(
+    ae: &mut MaecEncoder,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    lcu_idx: usize,
+) {
+    // Table 33 p.59: ESAO per-LCU control flags
+    if sqh.esao_enable_flag != 0 {
+        for comp in 0..3 {
+            if ph.esao.pic_enable[comp] && ph.esao.lcu_ctrl[comp] {
+                let en = ph.esao.lcu_enable[comp]
+                    .get(lcu_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0;
+                ae.encode_bin(u32::from(en), CTX_ESAO_LCU_ENABLE);
+                if en && ph.esao.set_num[comp].clamp(1, 2) > 1 {
+                    let set_idx = ph.esao.lcu_set_idx[comp]
+                        .get(lcu_idx)
+                        .copied()
+                        .unwrap_or(0);
+                    debug_assert!(set_idx <= 1);
+                    // Table 62 TU maxVal=1 (0 -> "1", 1 -> "0"), bypass (Sec 8.3.3.1)
+                    ae.encode_ep(if set_idx != 0 { 0 } else { 1 });
+                }
+            }
+        }
+    }
+
+    // Table 33 p.60: ALF/EALF per-LCU enable flags
+    if sqh.alf_enable_flag != 0 {
+        for comp in 0..3 {
+            let pic_en = ph.alf.pic_enable[comp] || ph.picture_alf_enable_flag[comp] != 0;
+            if pic_en {
+                let en = ph.alf.lcu_enable[comp]
+                    .get(lcu_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0;
+                ae.encode_bin(u32::from(en), CTX_ALF_LCU_ENABLE);
+            }
+        }
+    }
+}
+
 /// Encode `aec_lcu_stuffing_bit` at the end of each LCU (false for non-last, true for last in patch).
 #[inline]
 pub fn cabac_encode_lcu_end(ae: &mut MaecEncoder, is_last_lcu: bool) {
@@ -874,6 +924,84 @@ pub fn cabac_encode_amvr_idx(ae: &mut MaecEncoder, amvr_idx: usize) {
     encode_tu(ae, amvr_idx, 4, CTX_AMVR_IDX, 3, 4);
 }
 
+/// Encode `affine_amvr_index` (Table 62 TU `maxVal = 2`, Table 60 ctx `116..=117`).
+pub fn cabac_encode_affine_amvr_idx(ae: &mut MaecEncoder, affine_amvr_idx: usize) {
+    debug_assert!(affine_amvr_idx <= 2);
+    encode_tu(ae, affine_amvr_idx, 2, CTX_AFFINE_AMVR, 1, 2);
+}
+
+/// Encode `cu_affine_cand_index` (Table 62 TU `maxVal = 4`, Table 60 ctx `73..=76`).
+pub fn cabac_encode_affine_cand_idx(ae: &mut MaecEncoder, cand_idx: usize) {
+    debug_assert!(cand_idx <= 4);
+    encode_tu(ae, cand_idx, 4, CTX_AFFINE_CAND, 3, 4);
+}
+
+/// Normative `maxValue` for `awp_index` (Section 8.3.4.15 Table 76: `56` for B, table lookup for P).
+#[inline]
+pub fn awp_index_max_val(pic_type: PicType, w: usize, h: usize) -> usize {
+    if pic_type == PicType::B {
+        56
+    } else {
+        debug_assert!((8..=64).contains(&w) && (8..=64).contains(&h));
+        let wi = avs3_log2(w) - 3;
+        let hi = avs3_log2(h) - 3;
+        AVS3_AWP_MAX_VAL_P[wi][hi] as usize
+    }
+}
+
+/// Encode `awp_index` using truncated binary bypass coding (Section 8.3.4.15 Tables 76–77, Sec 8.3.3.1).
+pub fn cabac_encode_awp_index(
+    ae: &mut MaecEncoder,
+    pic_type: PicType,
+    w: usize,
+    h: usize,
+    awp_idx: usize,
+) {
+    let max_val = awp_index_max_val(pic_type, w, h);
+    debug_assert!(max_val >= 2 && awp_idx < max_val);
+    let mut ceil_log2 = 0u32;
+    while (1usize << ceil_log2) < max_val {
+        ceil_log2 += 1;
+    }
+    let stage = ceil_log2 - 1;
+    let num0 = 1usize << stage;
+    let thd = (num0 << 1) - max_val;
+    if awp_idx < thd {
+        ae.encode_ep_bins(awp_idx as u32, stage);
+    } else {
+        ae.encode_ep_bins((awp_idx + thd) as u32, stage + 1);
+    }
+}
+
+/// Encode AWP motion parameters (`awp_mvr_cand_flag0/1=0` on B-pics, `awp_index`,
+/// `awp_cand_index0`, `awp_cand_index1`) per Table 35 pp.70–71, Table 60, Table 62, Sec 8.3.3.2.11.
+///
+/// - `awp_idx`: coded syntax index (`0..56` for B-pic; `0..AVS3_AWP_MAX_VAL_P[wi][hi]` for P-pic).
+/// - `cand0`, `cand1`: distinct decoded candidate indices in `0..=4` (`cand0 != cand1`);
+///   `cand1` is automatically mapped to `0..=3` (`if cand1 > cand0 { cand1 - 1 } else { cand1 }`).
+pub fn cabac_encode_awp(
+    ae: &mut MaecEncoder,
+    pic_type: PicType,
+    w: usize,
+    h: usize,
+    awp_idx: usize,
+    cand0: usize,
+    cand1: usize,
+) {
+    debug_assert!(cand0 <= 4 && cand1 <= 4 && cand0 != cand1);
+    if pic_type == PicType::B {
+        // Wave 3 keeps AwpMvrCandFlag0 = 0 and AwpMvrCandFlag1 = 0 (Table 35 p.70, ctx 83)
+        ae.encode_bin(0, CTX_AWP_MVR_FLAG);
+        ae.encode_bin(0, CTX_AWP_MVR_FLAG);
+    }
+    cabac_encode_awp_index(ae, pic_type, w, h, awp_idx);
+    // awp_cand_index0: TU maxVal=4, bin0 ctx 87, bins >= 1 bypass (Sec 8.3.3.1)
+    encode_tu(ae, cand0, 4, CTX_AWP_CAND0, 0, 0);
+    // awp_cand_index1: both MVR flags == 0 -> maxVal=3, bin0 ctx CTX_AWP_CAND1 + 1 (89, Sec 8.3.3.2.11), bins >= 1 bypass
+    let coded_cand1 = if cand1 > cand0 { cand1 - 1 } else { cand1 };
+    encode_tu(ae, coded_cand1, 3, CTX_AWP_CAND1 + 1, 0, 0);
+}
+
 /// Encode UMVE parameters (`umve_mv_index`, `umve_step_index`, `umve_dir_index`)
 /// per Table 35, Table 60, Table 62, Section 8.3.3.1, Table 72, and Table 75.
 pub fn cabac_encode_umve(
@@ -946,6 +1074,22 @@ pub fn cabac_encode_ref_idx(ae: &mut MaecEncoder, ref_idx: usize, num_ref_active
     }
     // Table 62 & Sec 8.3.3.2.14: TU maxVal = num_ref_active - 1, ctxInc = Min(binIndex, 2)
     encode_tu(ae, ref_idx, num_ref_active - 1, CTX_REF_IDX, 2, num_ref_active);
+}
+
+/// Normative `SmvdApplyFlag` (T/AI 109.2-2021 Section 7.2.6 p.144):
+/// `true` iff B-picture with active L0 & L1 lists where
+/// `(DistanceIndex - DistanceIndexL0) == (DistanceIndexL1 - DistanceIndex)`.
+///
+/// Uses `Avs3PicHdr` (`ph.poi` and `ph.rpl[0/1].ref_poi[0]`), which is always populated
+/// before patch encoding (unlike `Avs3Pic::ref_poi`, which is only filled in `dpb_insert_pic`).
+#[inline]
+pub fn smvd_apply_flag(ph: &Avs3PicHdr) -> bool {
+    ph.pic_type == PicType::B
+        && ph.num_ref_active[0] > 0
+        && ph.num_ref_active[1] > 0
+        && ph.rpl[0].num_ref_pic > 0
+        && ph.rpl[1].num_ref_pic > 0
+        && (ph.poi - ph.rpl[0].ref_poi[0]) == (ph.rpl[1].ref_poi[0] - ph.poi)
 }
 
 pub fn cabac_encode_cu_qp_delta(
@@ -1034,10 +1178,37 @@ fn encode_sbt_flags(ae: &mut MaecEncoder, sqh: &Avs3Sqh, cu: &CuInfo) {
     }
 }
 
+/// Encode Skip/Direct advanced-prediction & affine flags (Table 35 p.67).
+#[allow(clippy::too_many_arguments)]
+fn encode_skip_direct_mode_flags(
+    ae: &mut MaecEncoder,
+    sqh: &Avs3Sqh,
+    umve_en: bool,
+    allow_awp: bool,
+    advanced_pred_flag: bool,
+    awp_flag: bool,
+    affine_allowed_sd: bool,
+    affine_sd_flag: bool,
+) {
+    if umve_en || allow_awp {
+        ae.encode_bin(u32::from(advanced_pred_flag), CTX_ADV_PRED);
+    }
+    if advanced_pred_flag && umve_en && allow_awp {
+        ae.encode_bin(u32::from(awp_flag), CTX_AWP_FLAG);
+    }
+    if affine_allowed_sd {
+        ae.encode_bin(u32::from(affine_sd_flag), CTX_AFFINE_FLAG);
+        if sqh.affine_umve_enable_flag != 0 && affine_sd_flag {
+            // Table 14 p.36: AffineUmveEnableFlag = 1 in High Profile when AffineEnableFlag == 1
+            ae.encode_bin(0, CTX_AFFINE_UMVE);
+        }
+    }
+}
+
 /// Full Coding Unit syntax + SRCC residual encoding (Table 35 + Table 36).
 ///
 /// Supports all `TreeComp` (`LumaChroma`, `Luma`, `Chroma`), all `PredMode`
-/// (`Intra`, `Ibc`, `Skip`, `Direct`, `Inter`), AMVR, Enhanced UMVE, and both I and P/B pictures.
+/// (`Intra`, `Ibc`, `Skip`, `Direct`, `Inter`), AMVR, Enhanced UMVE, SMVD, AWP, Affine, and both I and P/B pictures.
 #[allow(clippy::too_many_arguments)]
 pub fn cabac_encode_cu(
     ae: &mut MaecEncoder,
@@ -1113,11 +1284,42 @@ pub fn cabac_encode_cu(
     let direct_flag = cu.pred_mode == PredMode::Direct;
     let ibc_cu_flag = cu.pred_mode == PredMode::Ibc;
     let intra_cu_flag = matches!(cu.pred_mode, PredMode::Intra | PredMode::Ibc);
-    let umve_flag = (skip_flag || direct_flag) && sqh.umve_enable_flag != 0 && cu.umve_flag != 0;
+
+    let umve_en = sqh.umve_enable_flag != 0;
+    let allow_awp =
+        sqh.awp_enable_flag != 0 && (8..=64).contains(&w) && (8..=64).contains(&h);
+    let awp_flag = (skip_flag || direct_flag) && allow_awp && cu.awp_flag;
+    let umve_flag = (skip_flag || direct_flag) && umve_en && cu.umve_flag != 0 && !awp_flag;
+    let advanced_pred_flag = umve_flag || awp_flag;
+    let affine_allowed_sd =
+        sqh.affine_enable_flag != 0 && !advanced_pred_flag && w >= 16 && h >= 16;
+    let affine_sd_flag = (skip_flag || direct_flag) && affine_allowed_sd && cu.affine_flag;
+    let affine_allowed_inter = sqh.affine_enable_flag != 0
+        && !skip_flag
+        && !direct_flag
+        && !intra_cu_flag
+        && w >= 16
+        && h >= 16;
+    let affine_inter_flag = affine_allowed_inter && cu.affine_flag;
 
     debug_assert!(
-        cu.umve_flag == 0 || ((skip_flag || direct_flag) && sqh.umve_enable_flag != 0),
-        "umve_flag set on non-Skip/Direct CU or with UMVE disabled"
+        cu.umve_flag == 0
+            || ((skip_flag || direct_flag) && umve_en && !cu.awp_flag && !cu.affine_flag),
+        "umve_flag violates normative Skip/Direct/UMVE exclusivity"
+    );
+    debug_assert!(
+        !cu.awp_flag
+            || ((skip_flag || direct_flag) && allow_awp && cu.umve_flag == 0 && !cu.affine_flag),
+        "awp_flag violates normative AWP eligibility or exclusivity"
+    );
+    debug_assert!(
+        !cu.affine_flag
+            || (!intra_cu_flag
+                && sqh.affine_enable_flag != 0
+                && w >= 16
+                && h >= 16
+                && !advanced_pred_flag),
+        "affine_flag violates normative Affine eligibility or exclusivity"
     );
     debug_assert!(
         !ibc_cu_flag
@@ -1149,9 +1351,16 @@ pub fn cabac_encode_cu(
         }
 
         if skip_flag {
-            if sqh.umve_enable_flag != 0 {
-                ae.encode_bin(u32::from(umve_flag), CTX_ADV_PRED);
-            }
+            encode_skip_direct_mode_flags(
+                ae,
+                sqh,
+                umve_en,
+                allow_awp,
+                advanced_pred_flag,
+                awp_flag,
+                affine_allowed_sd,
+                affine_sd_flag,
+            );
         } else {
             if cu.cons_pred != ConsPred::Intra {
                 // direct_flag (Sec 8.3.3.2.9)
@@ -1159,9 +1368,16 @@ pub fn cabac_encode_cu(
                 ae.encode_bin(if direct_flag { 1 } else { 0 }, CTX_DIRECT_FLAG + ctx_dir);
             }
             if direct_flag {
-                if sqh.umve_enable_flag != 0 {
-                    ae.encode_bin(u32::from(umve_flag), CTX_ADV_PRED);
-                }
+                encode_skip_direct_mode_flags(
+                    ae,
+                    sqh,
+                    umve_en,
+                    allow_awp,
+                    advanced_pred_flag,
+                    awp_flag,
+                    affine_allowed_sd,
+                    affine_sd_flag,
+                );
             } else if cu.cons_pred == ConsPred::None {
                 // intra_cu_flag (Sec 8.3.3.2.10: counts ordinary Intra neighbors only)
                 let ctx_intra = if w > 64 || h > 64 {
@@ -1225,7 +1441,7 @@ pub fn cabac_encode_cu(
         }
     }
 
-    // Skip / Direct / UMVE / Inter / Intra mode coding (Table 35 pp.70-73)
+    // Skip / Direct / UMVE / Affine / AWP / Inter / Intra mode coding (Table 35 pp.70-73)
     if umve_flag {
         cabac_encode_umve(
             ae,
@@ -1234,12 +1450,31 @@ pub fn cabac_encode_cu(
             cu.umve_step_idx as usize,
             cu.umve_dir_idx as usize,
         );
+    } else if (skip_flag || direct_flag) && affine_sd_flag {
+        cabac_encode_affine_cand_idx(ae, cu.affine_cand_idx as usize);
+    } else if (skip_flag || direct_flag) && awp_flag {
+        cabac_encode_awp(
+            ae,
+            ph.pic_type,
+            w,
+            h,
+            cu.awp_index as usize,
+            cu.awp_cand_idx[0] as usize,
+            cu.awp_cand_idx[1] as usize,
+        );
     } else if skip_flag || direct_flag {
         encode_cu_subtype_index(ae, sqh, ph.pic_type, cu.skip_idx as usize);
     } else if !intra_cu_flag {
-        // Normal Inter CU (P_2M_2N / B_2M_2N)
+        // Normal Inter / Affine AMVP CU (P_2M_2N / B_2M_2N)
+        if affine_allowed_inter {
+            ae.encode_bin(u32::from(affine_inter_flag), CTX_AFFINE_FLAG);
+        }
         if sqh.amvr_enable_flag != 0 {
-            cabac_encode_amvr_idx(ae, cu.amvr_idx as usize);
+            if affine_inter_flag {
+                cabac_encode_affine_amvr_idx(ae, cu.affine_amvr_idx as usize);
+            } else {
+                cabac_encode_amvr_idx(ae, cu.amvr_idx as usize);
+            }
         }
         let (mv_exist_l0, mv_exist_l1) = if ph.pic_type == PicType::B {
             encode_inter_dir(ae, cu.inter_dir, w, h);
@@ -1250,13 +1485,49 @@ pub fn cabac_encode_cu(
         } else {
             (true, false)
         };
-        if mv_exist_l0 {
-            cabac_encode_ref_idx(ae, cu.ref_idx[0] as usize, ph.num_ref_active[0]);
-            cabac_encode_mvd(ae, cu.mvd[0]);
+
+        // SMVD (Table 35 p.71-72, Sec 7.2.6 p.144/146, Table 60 ctx 125):
+        // Gate: SmvdEnableFlag && SmvdApplyFlag && !AffineFlag && (InterPredRefMode == 2) && !ExtendMvrFlag
+        let smvd_allowed = sqh.smvd_enable_flag != 0
+            && smvd_apply_flag(ph)
+            && !affine_inter_flag
+            && cu.inter_dir == InterDir::Bi;
+        let smvd_flag = smvd_allowed && cu.smvd_flag;
+        debug_assert!(
+            !cu.smvd_flag || smvd_allowed,
+            "CuInfo::smvd_flag set when SMVD is not normatively allowed"
+        );
+        if smvd_allowed {
+            ae.encode_bin(u32::from(smvd_flag), CTX_SMVD_FLAG);
         }
-        if mv_exist_l1 {
+
+        if mv_exist_l0 {
+            if !smvd_flag {
+                cabac_encode_ref_idx(ae, cu.ref_idx[0] as usize, ph.num_ref_active[0]);
+            } else {
+                debug_assert_eq!(cu.ref_idx[0], 0);
+            }
+            if affine_inter_flag {
+                encode_mvd_comp(ae, cu.affine_mvd[0][0][0], CTX_MVD_X);
+                encode_mvd_comp(ae, cu.affine_mvd[0][0][1], CTX_MVD_Y);
+                encode_mvd_comp(ae, cu.affine_mvd[0][1][0], CTX_MVD_X);
+                encode_mvd_comp(ae, cu.affine_mvd[0][1][1], CTX_MVD_Y);
+            } else {
+                cabac_encode_mvd(ae, cu.mvd[0]);
+            }
+        }
+        if mv_exist_l1 && !smvd_flag {
             cabac_encode_ref_idx(ae, cu.ref_idx[1] as usize, ph.num_ref_active[1]);
-            cabac_encode_mvd(ae, cu.mvd[1]);
+            if affine_inter_flag {
+                encode_mvd_comp(ae, cu.affine_mvd[1][0][0], CTX_MVD_X);
+                encode_mvd_comp(ae, cu.affine_mvd[1][0][1], CTX_MVD_Y);
+                encode_mvd_comp(ae, cu.affine_mvd[1][1][0], CTX_MVD_X);
+                encode_mvd_comp(ae, cu.affine_mvd[1][1][1], CTX_MVD_Y);
+            } else {
+                cabac_encode_mvd(ae, cu.mvd[1]);
+            }
+        } else if smvd_flag {
+            debug_assert_eq!(cu.ref_idx[1], 0);
         }
     } else if !ibc_cu_flag {
         // Normal Intra CU (I_2M_2N)
@@ -2092,5 +2363,551 @@ mod tests {
 
         assert_eq!(dec_b.decode_term(), 1);
         assert!(dec_b.reader.check_patch_end());
+    }
+
+    #[test]
+    fn test_m7_smvd_apply_and_amvr_roundtrip() {
+        use crate::hls::pic_hdr_init;
+
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.amvr_enable = true;
+        cfg.smvd_enable = true;
+        cfg.num_hmvp_cand = 8;
+        let sqh = sqh_init(&cfg).expect("sqh_init");
+        assert_eq!(sqh.smvd_enable_flag, 1);
+
+        // Symmetric B-frame: cur POI=2, L0[0]=0, L1[0]=4 -> (2-0) == (4-2) -> SmvdApplyFlag=1
+        let mut ph_sym = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 2, 28);
+        ph_sym.fixed_picture_qp_flag = 1;
+        ph_sym.num_ref_active = [2, 2];
+        ph_sym.rpl[0].num_ref_pic = 2;
+        ph_sym.rpl[0].ref_poi[0] = 0;
+        ph_sym.rpl[0].ref_poi[1] = 4;
+        ph_sym.rpl[1].num_ref_pic = 2;
+        ph_sym.rpl[1].ref_poi[0] = 4;
+        ph_sym.rpl[1].ref_poi[1] = 0;
+        assert!(smvd_apply_flag(&ph_sym));
+
+        // Asymmetric B-frame: cur POI=1, L0[0]=0, L1[0]=4 -> (1-0) != (4-1) -> SmvdApplyFlag=0
+        let mut ph_asym = ph_sym.clone();
+        ph_asym.poi = 1;
+        assert!(!smvd_apply_flag(&ph_asym));
+
+        // P-frame -> SmvdApplyFlag=0
+        let mut ph_p = ph_sym.clone();
+        ph_p.pic_type = PicType::P;
+        assert!(!smvd_apply_flag(&ph_p));
+
+        let mut bs = Bitstream::with_capacity(4096);
+        bs.set_emul_prevent(true);
+        let mut ae = MaecEncoder::new(PicType::B, 4096);
+
+        // CU 1: Symmetric B-pic, Bi, smvd_flag = true + AMVR = 2 (omits ref_idx_l0 AND all of L1)
+        let cu1 = CuInfo {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Inter,
+            amvr_idx: 2,
+            inter_dir: InterDir::Bi,
+            smvd_flag: true,
+            ref_idx: [0, 0],
+            mvd: [Mv::new(7, -11), Mv::new(-7, 11)],
+            ctp_zero_flag: 1,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh, &ph_sym, None, None, 0, &cu1, None, None, None, None, false,
+        );
+
+        // CU 2: Symmetric B-pic, Bi, smvd_flag = false + AMVR = 4 (codes smvd_flag=0, ref0, mvd0, ref1, mvd1)
+        let cu2 = CuInfo {
+            x: 16,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Inter,
+            amvr_idx: 4,
+            inter_dir: InterDir::Bi,
+            smvd_flag: false,
+            ref_idx: [1, 1],
+            mvd: [Mv::new(-3, 4), Mv::new(5, -2)],
+            ctp_zero_flag: 1,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh, &ph_sym, None, None, 0, &cu2, None, None, None, None, false,
+        );
+
+        // CU 3: Symmetric B-pic, L0-only (InterPredRefMode == 0 -> smvd_flag NOT coded!)
+        let cu3 = CuInfo {
+            x: 32,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Inter,
+            amvr_idx: 0,
+            inter_dir: InterDir::L0,
+            smvd_flag: false,
+            ref_idx: [1, -1],
+            mvd: [Mv::new(1, 2), Mv::ZERO],
+            ctp_zero_flag: 1,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh, &ph_sym, None, None, 0, &cu3, None, None, None, None, false,
+        );
+
+        // CU 4: Asymmetric B-pic, Bi (SmvdApplyFlag == 0 -> smvd_flag NOT coded!)
+        let cu4 = CuInfo {
+            x: 48,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Inter,
+            amvr_idx: 1,
+            inter_dir: InterDir::Bi,
+            smvd_flag: false,
+            ref_idx: [0, 1],
+            mvd: [Mv::new(2, 0), Mv::new(-4, 3)],
+            ctp_zero_flag: 1,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh, &ph_asym, None, None, 0, &cu4, None, None, None, None, false,
+        );
+
+        cabac_encode_lcu_end(&mut ae, true);
+        ae.finish(&mut bs);
+        write_patch_end(&mut bs);
+
+        let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+
+        // Decode CU 1: skip=0, direct=0, intra=0 (area=256 -> ctx 56+3), amvr=2, dir=Bi(1),
+        // smvd_flag=1 (ctx 125), NO ref_idx_l0, mvd0=(7,-11), NO L1, ctp_zero=1
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+        assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 2);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+        assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 7);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -11);
+        assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+        // Decode CU 2: smvd_flag=0, ref0=1, mvd0=(-3,4), ref1=1, mvd1=(5,-2), ctp_zero=1
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+        assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 4);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+        assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), 0);
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -3);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 4);
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 5);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -2);
+        assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+        // Decode CU 3: L0 (0,0), NO smvd_flag, ref0=1, mvd0=(1,2), ctp_zero=1
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+        assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 0);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR), 0);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR + 1), 0);
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 2);
+        assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+        // Decode CU 4: Bi(1), NO smvd_flag (SmvdApplyFlag==0), ref0=0, mvd0=(2,0), ref1=1, mvd1=(-4,3), ctp_zero=1
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+        assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 1);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 2);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 0);
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -4);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 3);
+        assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+        assert_eq!(dec.decode_term(), 1);
+        assert!(dec.reader.check_patch_end());
+    }
+
+    #[test]
+    fn test_m7_wave2_lcu_loop_filter_flags_roundtrip() {
+        use crate::hls::pic_hdr_init;
+
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 256;
+        cfg.esao_enable = true;
+        cfg.alf_enable = true;
+        cfg.ealf_enable = true;
+        let sqh = sqh_init(&cfg).expect("sqh_init");
+        assert_eq!(sqh.esao_enable_flag, 1);
+        assert_eq!(sqh.alf_enable_flag, 1);
+        assert_eq!(sqh.ealf_enable_flag, 1);
+
+        let mut ph = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+        // 4 LCUs (2x2):
+        // ESAO: Y enabled + lcu_ctrl + 2 sets; U enabled + no lcu_ctrl (0 bins); V enabled + lcu_ctrl + 1 set
+        ph.esao.pic_enable = [true, true, true];
+        ph.esao.lcu_ctrl = [true, false, true];
+        ph.esao.set_num = [2, 1, 1];
+        ph.esao.lcu_enable[0] = vec![0, 1, 1, 0];
+        ph.esao.lcu_set_idx[0] = vec![0, 0, 1, 0];
+        ph.esao.lcu_enable[2] = vec![1, 0, 1, 1];
+        // ALF: Y & V enabled, U disabled
+        ph.alf.pic_enable = [true, false, true];
+        ph.alf.lcu_enable[0] = vec![1, 0, 1, 1];
+        ph.alf.lcu_enable[2] = vec![0, 1, 0, 1];
+
+        let mut bs = Bitstream::with_capacity(2048);
+        bs.set_emul_prevent(true);
+        let mut ae = MaecEncoder::new(PicType::P, 2048);
+
+        for lcu_idx in 0..4 {
+            cabac_encode_lcu_loop_filter_flags(&mut ae, &sqh, &ph, lcu_idx);
+        }
+
+        // Disabled SQH emits zero bins
+        let mut sqh_off = sqh.clone();
+        sqh_off.esao_enable_flag = 0;
+        sqh_off.alf_enable_flag = 0;
+        let bits_before = ae.bits_q8();
+        cabac_encode_lcu_loop_filter_flags(&mut ae, &sqh_off, &ph, 0);
+        assert_eq!(ae.bits_q8(), bits_before);
+
+        cabac_encode_lcu_end(&mut ae, true);
+        ae.finish(&mut bs);
+        write_patch_end(&mut bs);
+
+        let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::P, 254);
+        for lcu_idx in 0..4 {
+            // ESAO Y (lcu_ctrl=true, set_num=2)
+            let ey = dec.decode_bin(CTX_ESAO_LCU_ENABLE);
+            assert_eq!(ey, ph.esao.lcu_enable[0][lcu_idx]);
+            if ey != 0 {
+                // TU maxVal=1 bypass: "1" -> 0, "0" -> 1
+                let set_idx = if dec.decode_ep() == 1 { 0u8 } else { 1u8 };
+                assert_eq!(set_idx, ph.esao.lcu_set_idx[0][lcu_idx]);
+            }
+            // ESAO U: lcu_ctrl=false -> no bins
+            // ESAO V (lcu_ctrl=true, set_num=1 -> no set_idx)
+            let ev = dec.decode_bin(CTX_ESAO_LCU_ENABLE);
+            assert_eq!(ev, ph.esao.lcu_enable[2][lcu_idx]);
+
+            // ALF Y & V (U disabled)
+            assert_eq!(dec.decode_bin(CTX_ALF_LCU_ENABLE), ph.alf.lcu_enable[0][lcu_idx]);
+            assert_eq!(dec.decode_bin(CTX_ALF_LCU_ENABLE), ph.alf.lcu_enable[2][lcu_idx]);
+        }
+
+        assert_eq!(dec.decode_term(), 1);
+        assert!(dec.reader.check_patch_end());
+    }
+
+    fn dec_awp_index(dec: &mut RefMaecDecoder<'_>, pic_type: PicType, w: usize, h: usize) -> usize {
+        let max_val = awp_index_max_val(pic_type, w, h);
+        let mut ceil_log2 = 0u32;
+        while (1usize << ceil_log2) < max_val {
+            ceil_log2 += 1;
+        }
+        let stage = ceil_log2 - 1;
+        let num0 = 1usize << stage;
+        let thd = (num0 << 1) - max_val;
+        let mut v = 0usize;
+        for _ in 0..stage {
+            v = (v << 1) | (dec.decode_ep() as usize);
+        }
+        if v < thd {
+            v
+        } else {
+            let b = dec.decode_ep() as usize;
+            ((v << 1) | b) - thd
+        }
+    }
+
+    fn dec_awp(
+        dec: &mut RefMaecDecoder<'_>,
+        pic_type: PicType,
+        w: usize,
+        h: usize,
+    ) -> (usize, usize, usize) {
+        if pic_type == PicType::B {
+            assert_eq!(dec.decode_bin(CTX_AWP_MVR_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_AWP_MVR_FLAG), 0);
+        }
+        let awp_idx = dec_awp_index(dec, pic_type, w, h);
+        let cand0 = dec_tu(dec, 4, CTX_AWP_CAND0, 0, 0);
+        let raw_cand1 = dec_tu(dec, 3, CTX_AWP_CAND1 + 1, 0, 0);
+        let cand1 = if raw_cand1 >= cand0 {
+            raw_cand1 + 1
+        } else {
+            raw_cand1
+        };
+        (awp_idx, cand0, cand1)
+    }
+
+    #[test]
+    fn test_m7_wave3_awp_and_affine_roundtrip() {
+        use crate::hls::pic_hdr_init;
+
+        // 1. Exhaustive round-trip of awp_index (all 16 P-pic shapes + all 56 B-pic indices),
+        //    all 20 distinct (cand0, cand1) pairs, affine_amvr_index (0..=2), cu_affine_cand_index (0..=4)
+        {
+            let mut bs = Bitstream::with_capacity(8192);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::B, 8192);
+
+            let sizes = [8usize, 16, 32, 64];
+            for &w in &sizes {
+                for &h in &sizes {
+                    let mv = awp_index_max_val(PicType::P, w, h);
+                    for idx in 0..mv {
+                        cabac_encode_awp_index(&mut ae, PicType::P, w, h, idx);
+                    }
+                }
+            }
+            for idx in 0..56usize {
+                cabac_encode_awp_index(&mut ae, PicType::B, 16, 16, idx);
+            }
+            for c0 in 0..=4usize {
+                for c1 in 0..=4usize {
+                    if c0 != c1 {
+                        cabac_encode_awp(&mut ae, PicType::B, 16, 16, (c0 * 7 + c1) % 56, c0, c1);
+                    }
+                }
+            }
+            for amvr in 0..=2usize {
+                cabac_encode_affine_amvr_idx(&mut ae, amvr);
+            }
+            for cand in 0..=4usize {
+                cabac_encode_affine_cand_idx(&mut ae, cand);
+            }
+
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+            for &w in &sizes {
+                for &h in &sizes {
+                    let mv = awp_index_max_val(PicType::P, w, h);
+                    for idx in 0..mv {
+                        assert_eq!(dec_awp_index(&mut dec, PicType::P, w, h), idx);
+                    }
+                }
+            }
+            for idx in 0..56usize {
+                assert_eq!(dec_awp_index(&mut dec, PicType::B, 16, 16), idx);
+            }
+            for c0 in 0..=4usize {
+                for c1 in 0..=4usize {
+                    if c0 != c1 {
+                        assert_eq!(
+                            dec_awp(&mut dec, PicType::B, 16, 16),
+                            ((c0 * 7 + c1) % 56, c0, c1)
+                        );
+                    }
+                }
+            }
+            for amvr in 0..=2usize {
+                assert_eq!(dec_tu(&mut dec, 2, CTX_AFFINE_AMVR, 1, 2), amvr);
+            }
+            for cand in 0..=4usize {
+                assert_eq!(dec_tu(&mut dec, 4, CTX_AFFINE_CAND, 3, 4), cand);
+            }
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 2. Full cabac_encode_cu round-trip on B-pic (UMVE + AWP + Affine + AMVR + SMVD all enabled)
+        //    and P-pic (AWP enabled, UMVE disabled -> awp_flag omitted & inferred!)
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.amvr_enable = true;
+        cfg.umve_enable = true;
+        cfg.smvd_enable = true;
+        cfg.awp_enable = true;
+        cfg.affine_enable = true;
+        cfg.num_hmvp_cand = 8;
+        let sqh_b = sqh_init(&cfg).expect("sqh_init B");
+        assert_eq!(sqh_b.awp_enable_flag, 1);
+        assert_eq!(sqh_b.affine_enable_flag, 1);
+        assert_eq!(sqh_b.affine_umve_enable_flag, 1);
+
+        let mut ph_b = pic_hdr_init(&sqh_b, &cfg, PicType::B, 2, 2, 28);
+        ph_b.fixed_picture_qp_flag = 1;
+        ph_b.num_ref_active = [2, 2];
+        ph_b.rpl[0].num_ref_pic = 2;
+        ph_b.rpl[0].ref_poi[0] = 0;
+        ph_b.rpl[1].num_ref_pic = 2;
+        ph_b.rpl[1].ref_poi[0] = 4;
+        assert!(smvd_apply_flag(&ph_b));
+
+        let mut bs = Bitstream::with_capacity(8192);
+        bs.set_emul_prevent(true);
+        let mut ae = MaecEncoder::new(PicType::B, 8192);
+
+        // CU 1: B-Skip + AWP (umve_enable=1 -> codes advanced_pred_flag=1, awp_flag=1, MVR flags=0, awp_idx=37, cand=(3,1))
+        let cu1 = CuInfo {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Skip,
+            awp_flag: true,
+            awp_index: 37,
+            awp_cand_idx: [3, 1],
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh_b, &ph_b, None, None, 0, &cu1, None, None, None, None, false,
+        );
+
+        // CU 2: B-Skip + Affine (advanced_pred_flag=0, affine_flag=1, affine_umve_flag=0, cand=4)
+        let cu2 = CuInfo {
+            x: 16,
+            y: 0,
+            w: 32,
+            h: 16,
+            pred_mode: PredMode::Skip,
+            affine_flag: true,
+            affine_cand_idx: 4,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh_b, &ph_b, None, None, 0, &cu2, None, None, None, None, false,
+        );
+
+        // CU 3: B-Inter + Affine AMVP (Bi, affine_amvr=2, NO smvd_flag despite SmvdApplyFlag=1!, 2-CPMV L0 & L1)
+        let cu3 = CuInfo {
+            x: 48,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Inter,
+            affine_flag: true,
+            affine_amvr_idx: 2,
+            inter_dir: InterDir::Bi,
+            ref_idx: [1, 0],
+            affine_mvd: [[[3, -2], [-1, 5]], [[0, 4], [6, -7]]],
+            ctp_zero_flag: 1,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh_b, &ph_b, None, None, 0, &cu3, None, None, None, None, false,
+        );
+
+        // CU 4: B-Inter non-Affine 16x16 with SMVD=true (affine_flag=0, amvr_idx=1, Bi, smvd_flag=1, NO ref0/L1)
+        let cu4 = CuInfo {
+            x: 64,
+            y: 0,
+            w: 16,
+            h: 16,
+            pred_mode: PredMode::Inter,
+            affine_flag: false,
+            amvr_idx: 1,
+            inter_dir: InterDir::Bi,
+            smvd_flag: true,
+            ref_idx: [0, 0],
+            mvd: [Mv::new(-4, 9), Mv::new(4, -9)],
+            ctp_zero_flag: 1,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh_b, &ph_b, None, None, 0, &cu4, None, None, None, None, false,
+        );
+
+        // CU 5: P-Skip + AWP with UMVE DISABLED (advanced_pred_flag=1, NO awp_flag, NO MVR flags, P-pic 8x8 awp_idx=5)
+        let mut cfg_p = cfg.clone();
+        cfg_p.umve_enable = false;
+        let sqh_p = sqh_init(&cfg_p).expect("sqh_init P");
+        let mut ph_p = pic_hdr_init(&sqh_p, &cfg_p, PicType::P, 1, 1, 28);
+        ph_p.fixed_picture_qp_flag = 1;
+        let cu5 = CuInfo {
+            x: 80,
+            y: 0,
+            w: 8,
+            h: 8,
+            pred_mode: PredMode::Skip,
+            awp_flag: true,
+            awp_index: 5,
+            awp_cand_idx: [0, 4],
+            ..CuInfo::default()
+        };
+        cabac_encode_cu(
+            &mut ae, &sqh_p, &ph_p, None, None, 0, &cu5, None, None, None, None, false,
+        );
+
+        cabac_encode_lcu_end(&mut ae, true);
+        ae.finish(&mut bs);
+        write_patch_end(&mut bs);
+
+        let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+
+        // Decode CU 1
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ADV_PRED), 1);
+        assert_eq!(dec.decode_bin(CTX_AWP_FLAG), 1);
+        assert_eq!(dec_awp(&mut dec, PicType::B, 16, 16), (37, 3, 1));
+
+        // Decode CU 2
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ADV_PRED), 0);
+        assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_AFFINE_UMVE), 0);
+        assert_eq!(dec_tu(&mut dec, 4, CTX_AFFINE_CAND, 3, 4), 4);
+
+        // Decode CU 3
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+        assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 1);
+        assert_eq!(dec_tu(&mut dec, 2, CTX_AFFINE_AMVR, 1, 2), 2);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+        // NO smvd_flag because affine_flag == 1!
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 3);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -2);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 5);
+        assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 0);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 4);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 6);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -7);
+        assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+        // Decode CU 4
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+        assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+        assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+        assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 1);
+        assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+        assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), 1);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -4);
+        assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 9);
+        assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+        // Decode CU 5 (P-Skip + AWP without UMVE -> NO awp_flag, NO MVR flags)
+        assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ADV_PRED), 1);
+        assert_eq!(dec_awp(&mut dec, PicType::P, 8, 8), (5, 0, 4));
+
+        assert_eq!(dec.decode_term(), 1);
+        assert!(dec.reader.check_patch_end());
     }
 }

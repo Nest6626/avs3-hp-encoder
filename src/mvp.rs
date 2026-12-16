@@ -2,9 +2,11 @@
 //! HMVP with UNIFIED_HMVP_2, and 4x4/16x16 motion storage) strictly following
 //! T/AI 109.2-2021 Section 9.5.7.
 
+use crate::tables::AVS3_AWP_IDX_P;
 use crate::types::{
-    clip3, clip3_i64, is_inter_mode, is_intra_like, rounding_shift, Avs3Pic, Avs3PicHdr, Avs3Sqh,
-    CuInfo, Dpb, HmvpEntry, InterDir, Mv, PicType, PredMode, AVS3_MAX_HMVP_CAND,
+    clip3, clip3_i64, is_inter_mode, is_intra_like, rounding_shift, Avs3PatchHdr, Avs3Pic,
+    Avs3PicHdr, Avs3Sqh, CuInfo, Dpb, HmvpEntry, InterDir, Mv, PicType, PredMode,
+    AVS3_MAX_HMVP_CAND,
 };
 
 /* =========================================================================
@@ -585,7 +587,12 @@ fn derive_tmvp_method1(
 ) -> SimpleMotion {
     let is_b = ph.pic_type == PicType::B;
     let col_pic = if is_b { dpb.ref_pic(1, 0) } else { dpb.ref_pic(0, 0) };
-    let col = get_col_temporal_motion(col_pic, x, y, sqh.sbtmvp_enable_flag != 0);
+    let col = get_col_temporal_motion(
+        col_pic,
+        x,
+        y,
+        sqh.sbtmvp_enable_flag != 0 || sqh.awp_enable_flag != 0,
+    );
 
     if !is_b {
         let mut out = SimpleMotion {
@@ -663,7 +670,7 @@ fn derive_sbtmvp_method2(
             col_pic,
             col_pos[i].0,
             col_pos[i].1,
-            sqh.sbtmvp_enable_flag != 0,
+            sqh.sbtmvp_enable_flag != 0 || sqh.awp_enable_flag != 0,
         );
         if col.is_intra {
             cand.sub_ref_idx[i] = fb.ref_idx;
@@ -1117,6 +1124,7 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
     let sy0 = cu.y >> 2;
     let sw = cu.w >> 2;
     let sh = cu.h >> 2;
+    let pos_size = (cu.x as u16, cu.y as u16, cu.w as u8, cu.h as u8);
 
     if is_intra_like(cu.pred_mode as u8) {
         let bv_val = if cu.pred_mode == PredMode::Ibc {
@@ -1134,6 +1142,8 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
                 pic.ref_idx[0][idx] = -1;
                 pic.ref_idx[1][idx] = -1;
                 pic.bv[idx] = bv_val;
+                pic.affine_flag[idx] = 0;
+                pic.cu_pos_size[idx] = pos_size;
             }
         }
         return;
@@ -1163,6 +1173,8 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
                     Mv::ZERO
                 };
                 pic.bv[idx] = Mv::ZERO;
+                pic.affine_flag[idx] = 0;
+                pic.cu_pos_size[idx] = pos_size;
             }
         }
         return;
@@ -1183,6 +1195,1025 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
             pic.ref_idx[0][idx] = r0;
             pic.ref_idx[1][idx] = r1;
             pic.bv[idx] = Mv::ZERO;
+            pic.affine_flag[idx] = 0;
+            pic.cu_pos_size[idx] = pos_size;
+        }
+    }
+}
+
+/* =========================================================================
+ * Angular Weighted Prediction (AWP) Motion Derivation & Storage
+ * (T/AI 109.2-2021 Sections 9.5.7.8.9, 9.5.7.10.1 Table 99, 9.5.7.10.2 c)
+ * ========================================================================= */
+
+/// Single uni-directional motion entry in `AwpCandArray[0..5]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AwpMotion {
+    pub dir: InterDir, // Always L0 or L1
+    pub ref_idx: [i8; 2],
+    pub mv: [Mv; 2],
+}
+
+impl AwpMotion {
+    #[inline]
+    pub fn l0(ref0: i8, mv0: Mv) -> Self {
+        Self {
+            dir: InterDir::L0,
+            ref_idx: [ref0, -1],
+            mv: [mv0, Mv::ZERO],
+        }
+    }
+
+    #[inline]
+    pub fn l1(ref1: i8, mv1: Mv) -> Self {
+        Self {
+            dir: InterDir::L1,
+            ref_idx: [-1, ref1],
+            mv: [Mv::ZERO, mv1],
+        }
+    }
+}
+
+/// Convert coded syntax element `awp_index` to effective `AwpIndex` (0..56).
+/// P-pictures map through `AVS3_AWP_IDX_P[log2(W)-3][log2(H)-3][idx] << 1`;
+/// B-pictures use `coded_awp_index` directly.
+#[inline]
+pub fn awp_effective_index(pic_type: PicType, w: usize, h: usize, coded_awp_index: u8) -> u8 {
+    if pic_type == PicType::B {
+        coded_awp_index
+    } else {
+        let wi = (w.trailing_zeros() as usize).saturating_sub(3).min(3);
+        let hi = (h.trailing_zeros() as usize).saturating_sub(3).min(3);
+        let tbl = AVS3_AWP_IDX_P[wi][hi];
+        let idx = (coded_awp_index as usize).min(tbl.len() - 1);
+        (tbl[idx] as u8) << 1
+    }
+}
+
+/// Section 9.5.7.10.1 Table 99: Determine per-4x4 AWP motion storage type (`0` = Awp0, `1` = Awp1).
+#[inline]
+pub fn awp_mv_type(awp_index_eff: u8, w: usize, h: usize, lx: usize, ly: usize) -> u8 {
+    let pos_x = (((lx >> 2) << 2) + 2) as i32;
+    let pos_y = (((ly >> 2) << 2) + 2) as i32;
+    let step_index = (i32::from(awp_index_eff) >> 3) - 3;
+    let mod_ang = i32::from(awp_index_eff) % 8;
+    let angle_index = if mod_ang == 2 {
+        7
+    } else if mod_ang == 6 {
+        8
+    } else {
+        mod_ang % 2
+    };
+    let angle_area = mod_ang >> 1;
+    let wi = w as i32;
+    let hi = h as i32;
+
+    let (fp, tp) = match angle_area {
+        0 => {
+            let f = hi + (wi >> angle_index) - 2
+                + step_index * (((hi + (wi >> angle_index)) >> 2) - 1);
+            let t = (pos_y << 1) + ((pos_x << 1) >> angle_index);
+            (f, t)
+        }
+        1 => {
+            let f = hi + (wi >> angle_index)
+                + step_index * (((hi + (wi >> angle_index)) >> 2) - 1)
+                - ((wi << 1) >> angle_index);
+            let t = (pos_y << 1) - ((pos_x << 1) >> angle_index);
+            (f, t)
+        }
+        2 => {
+            let f = wi + (hi >> angle_index)
+                + step_index * (((wi + (hi >> angle_index)) >> 2) - 1)
+                - ((hi << 1) >> angle_index);
+            let t = (pos_x << 1) - ((pos_y << 1) >> angle_index);
+            (f, t)
+        }
+        _ => {
+            let f = wi + (hi >> angle_index) - 2
+                + step_index * (((wi + (hi >> angle_index)) >> 2) - 1);
+            let t = (pos_x << 1) + ((pos_y << 1) >> angle_index);
+            (f, t)
+        }
+    };
+    if tp >= fp {
+        0
+    } else {
+        1
+    }
+}
+
+/// Section 9.5.7.8.9.2 + 9.5.7.3: Compare two uni-pred AWP motions by reference picture DOI and MV.
+fn awp_motion_equal(a: &AwpMotion, b: &AwpMotion, dpb: &Dpb) -> bool {
+    let (la, ra, mva) = if a.dir == InterDir::L1 {
+        (1usize, a.ref_idx[1], a.mv[1])
+    } else {
+        (0usize, a.ref_idx[0], a.mv[0])
+    };
+    let (lb, rb, mvb) = if b.dir == InterDir::L1 {
+        (1usize, b.ref_idx[1], b.mv[1])
+    } else {
+        (0usize, b.ref_idx[0], b.mv[0])
+    };
+    if mva != mvb {
+        return false;
+    }
+    if ra < 0 || rb < 0 {
+        return la == lb && ra == rb;
+    }
+    let doi_a = dpb.ref_pic(la, ra as usize).map(|p| p.doi);
+    let doi_b = dpb.ref_pic(lb, rb as usize).map(|p| p.doi);
+    doi_a.is_some() && doi_a == doi_b
+}
+
+/// Section 9.5.7.8.9.3: Derive AWP temporal motion candidate `T`.
+#[allow(clippy::too_many_arguments)]
+fn derive_awp_temporal_t(
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    pic: &Avs3Pic,
+    dpb: &Dpb,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    patch_id: u16,
+) -> SimpleMotion {
+    let log2_lcu = sqh.lcu_size_log2 as usize;
+    let lcu_size = 1usize << log2_lcu;
+    let lcu_x1 = ((x >> log2_lcu) + 1) * lcu_size;
+    let lcu_y1 = ((y >> log2_lcu) + 1) * lcu_size;
+    let patch_x1 = (pht.lcu_x + pht.lcu_w) * lcu_size;
+    let patch_y1 = (pht.lcu_y + pht.lcu_h) * lcu_size;
+
+    let mut tx = x + w;
+    if tx >= lcu_x1 || tx >= patch_x1 || tx >= pic.coded_w {
+        tx = x + w - 1;
+    }
+    let mut ty = y + h;
+    if ty >= lcu_y1 || ty >= patch_y1 || ty >= pic.coded_h {
+        ty = y + h - 1;
+    }
+
+    let is_b = ph.pic_type == PicType::B;
+    let col_pic = if is_b {
+        dpb.ref_pic(1, 0)
+    } else {
+        dpb.ref_pic(0, 0)
+    };
+    let col = get_col_temporal_motion(
+        col_pic,
+        tx,
+        ty,
+        sqh.sbtmvp_enable_flag != 0 || sqh.awp_enable_flag != 0,
+    );
+
+    if !is_b {
+        let mut out = SimpleMotion {
+            dir: InterDir::L0,
+            mv: [Mv::ZERO; 2],
+            ref_idx: [0, -1],
+        };
+        if col.is_intra || col.dir == InterDir::L1 {
+            return out;
+        }
+        let col_p = col_pic.unwrap();
+        let dist_l0 = block_distance_pic(pic, dpb, 0, 0);
+        let dist_ref = 2 * (col_p.poi - col_p.ref_poi[0][col.ref_idx[0] as usize]);
+        out.mv[0] = scale_mv(col.mv[0], dist_l0, dist_ref);
+        out
+    } else {
+        let mut out = SimpleMotion {
+            dir: InterDir::Bi,
+            mv: [Mv::ZERO; 2],
+            ref_idx: [0, 0],
+        };
+        if col.is_intra {
+            out.mv[0] = derive_mvp(pic, dpb, x, y, w, h, 0, 0, patch_id);
+            out.mv[1] = derive_mvp(pic, dpb, x, y, w, h, 1, 0, patch_id);
+            return out;
+        }
+        let col_p = col_pic.unwrap();
+        let (mv_ref, dist_ref) = if col.dir == InterDir::L0 || col.dir == InterDir::Bi {
+            (
+                col.mv[0],
+                2 * (col_p.poi - col_p.ref_poi[0][col.ref_idx[0] as usize]),
+            )
+        } else {
+            (
+                col.mv[1],
+                2 * (col_p.poi - col_p.ref_poi[1][col.ref_idx[1] as usize]),
+            )
+        };
+        let dist_l0 = block_distance_pic(pic, dpb, 0, 0);
+        let dist_l1 = block_distance_pic(pic, dpb, 1, 0);
+        out.mv[0] = scale_mv(mv_ref, dist_l0, dist_ref);
+        out.mv[1] = scale_mv(mv_ref, dist_l1, dist_ref);
+        out
+    }
+}
+
+/// Section 9.5.7.8.9.4 Steps 1-3: Derive the 5-entry uni-pred `AwpCandArray`.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_awp_cand_list(
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    pic: &Avs3Pic,
+    dpb: &Dpb,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    patch_id: u16,
+) -> [AwpMotion; 5] {
+    let mut cands = [AwpMotion::default(); 5];
+    let mut count = 0usize;
+
+    let mut try_push = |sm: SimpleMotion, order: usize| -> bool {
+        if count >= 5 {
+            return true;
+        }
+        let m = match sm.dir {
+            InterDir::L0 => AwpMotion::l0(sm.ref_idx[0], sm.mv[0]),
+            InterDir::L1 => AwpMotion::l1(sm.ref_idx[1], sm.mv[1]),
+            InterDir::Bi => {
+                if (order & 1) == 0 {
+                    AwpMotion::l0(sm.ref_idx[0], sm.mv[0])
+                } else {
+                    AwpMotion::l1(sm.ref_idx[1], sm.mv[1])
+                }
+            }
+        };
+        for existing in &cands[..count] {
+            if awp_motion_equal(&m, existing, dpb) {
+                return false;
+            }
+        }
+        cands[count] = m;
+        count += 1;
+        count >= 5
+    };
+
+    /* T is always available (fixed traversal index 0 -> even -> L0) */
+    let t_motion = derive_awp_temporal_t(sqh, ph, pht, pic, dpb, x, y, w, h, patch_id);
+    let mut full = try_push(t_motion, 0);
+
+    /* Spatial inter neighbors in F, G, C, A, B, D order (fixed traversal indices 1..=6) */
+    let scus = get_spatial_neighbors_fgcabd(pic, x, y, w, h, patch_id);
+    for (ni, &opt) in scus.iter().enumerate() {
+        if full {
+            break;
+        }
+        if let Some(s) = opt {
+            let ub = scu_motion_info(pic, s);
+            let sm = SimpleMotion {
+                dir: ub.inter_dir,
+                mv: ub.mv,
+                ref_idx: ub.ref_idx,
+            };
+            full = try_push(sm, ni + 1);
+        }
+    }
+
+    /* Step 3: Perturbation fill from AwpCandArray[0] when count < 5 */
+    if count < 5 {
+        let base = cands[0];
+        let base_mv = if base.dir == InterDir::L1 {
+            base.mv[1]
+        } else {
+            base.mv[0]
+        };
+        for i in 0..4 {
+            if count >= 5 {
+                break;
+            }
+            let mut amv = [base_mv.x as i32, base_mv.y as i32];
+            let axis = i % 2;
+            let sf: i32 = if i > 1 { -1 } else { 1 };
+            let tmp = amv[axis].abs();
+            let neg = amv[axis] < 0;
+            let mut v = if tmp < 8 {
+                8
+            } else if tmp <= 64 {
+                (tmp * (4 + sf) + 2) >> 2
+            } else if tmp <= 128 {
+                (tmp * (8 + sf) + 4) >> 3
+            } else {
+                (tmp * (32 + sf) + 16) >> 5
+            };
+            if neg {
+                v = -v;
+            }
+            if i > 1 && tmp < 8 {
+                v = -v;
+            }
+            amv[axis] = clip3(-32768, 32767, v);
+            let mv_i = Mv::new(amv[0] as i16, amv[1] as i16);
+            let mut m = base;
+            if base.dir == InterDir::L1 {
+                m.mv[1] = mv_i;
+            } else {
+                m.mv[0] = mv_i;
+            }
+            cands[count] = m;
+            count += 1;
+        }
+    }
+
+    cands
+}
+
+/// Section 9.5.7.8.9.4 Steps 4-5: Map decoded `[cand0, cand1]` (`0..=4`, `cand0 != cand1`)
+/// to `(motionInfoAwp0, motionInfoAwp1) = (AwpCandArray[cand1], AwpCandArray[cand0])`.
+#[inline]
+pub fn resolve_awp_pair(cands: &[AwpMotion; 5], cand_idx: [u8; 2]) -> (AwpMotion, AwpMotion) {
+    (cands[cand_idx[1] as usize], cands[cand_idx[0] as usize])
+}
+
+/// Section 9.5.7.10.2 c): Store per-4x4 AWP motion info using Table 99 (`awp_mv_type`).
+pub fn store_cu_motion_awp(
+    pic: &mut Avs3Pic,
+    cu: &CuInfo,
+    awp_index_eff: u8,
+    m0: AwpMotion,
+    m1: AwpMotion,
+) {
+    let sx0 = cu.x >> 2;
+    let sy0 = cu.y >> 2;
+    let sw = cu.w >> 2;
+    let sh = cu.h >> 2;
+    let pos_size = (cu.x as u16, cu.y as u16, cu.w as u8, cu.h as u8);
+
+    for dy in 0..sh {
+        let row = (sy0 + dy) * pic.scu_w + sx0;
+        let ly = dy << 2;
+        for dx in 0..sw {
+            let lx = dx << 2;
+            let m = if awp_mv_type(awp_index_eff, cu.w, cu.h, lx, ly) == 0 {
+                m0
+            } else {
+                m1
+            };
+            let idx = row + dx;
+            pic.pred_mode[idx] = cu.pred_mode as u8;
+            pic.mv[0][idx] = m.mv[0];
+            pic.mv[1][idx] = m.mv[1];
+            pic.ref_idx[0][idx] = m.ref_idx[0];
+            pic.ref_idx[1][idx] = m.ref_idx[1];
+            pic.bv[idx] = Mv::ZERO;
+            pic.affine_flag[idx] = 0;
+            pic.cu_pos_size[idx] = pos_size;
+        }
+    }
+}
+
+/* =========================================================================
+ * Affine Motion Prediction, Subblock MVs, Merge & Storage
+ * (T/AI 109.2-2021 Sections 9.5.7.4.2, 9.5.7.6.3, 9.5.7.7.3, 9.5.7.8.7, 9.5.7.10.2 d)
+ * ========================================================================= */
+
+/// Affine candidate (4-parameter `num_cp = 2` or 6-parameter `num_cp = 3`),
+/// with control-point MVs in 1/16-pel units clipped to `[-131072, 131071]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AffineCand {
+    pub num_cp: u8,
+    pub inter_dir: InterDir,
+    pub ref_idx: [i8; 2],
+    pub cpmv: [[[i32; 2]; 3]; 2], // [list][cp0/cp1/cp2][x/y]
+}
+
+/// Section 9.5.7.6.3 / 9.5.7.7.3: Map `AffineAmvrIndex` (`0..=2`) to shift `mvrIndex`.
+/// `0 -> 2` (1/4-pel), `1 -> 4` (1-pel), `2 -> 0` (1/16-pel).
+#[inline]
+pub const fn affine_amvr_shift(affine_amvr_idx: u8) -> u8 {
+    match affine_amvr_idx {
+        0 => 2,
+        1 => 4,
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn rounding_shift_i64(x: i64, s: u8) -> i64 {
+    if s == 0 {
+        x
+    } else {
+        let sign = if x >= 0 { 1i64 } else { -1i64 };
+        let abs_x = x.unsigned_abs();
+        let rounded = ((abs_x + (1u64 << (s - 1))) >> s) as i64;
+        sign * rounded
+    }
+}
+
+/// Section 9.5.7.4.2 p.231: Mandatory `MemoryAccess` bitstream conformance guard
+/// for one reference list's CPMVs.
+pub fn check_affine_memory_access(w: usize, h: usize, num_cp: u8, cpmv: &[[i32; 2]; 3]) -> bool {
+    let log2_w = w.trailing_zeros();
+    let log2_h = h.trailing_zeros();
+    let mv0 = cpmv[0];
+    let mv1 = cpmv[1];
+
+    let d_hor_x = ((mv1[0] - mv0[0]) as i64) << (7 - log2_w);
+    let d_hor_y = ((mv1[1] - mv0[1]) as i64) << (7 - log2_w);
+    let (d_ver_x, d_ver_y, mv2) = if num_cp == 3 {
+        (
+            ((cpmv[2][0] - mv0[0]) as i64) << (7 - log2_h),
+            ((cpmv[2][1] - mv0[1]) as i64) << (7 - log2_h),
+            cpmv[2],
+        )
+    } else {
+        let dvx = -d_hor_y;
+        let dvy = d_hor_x;
+        let m2x = clip3_i64(
+            -131072,
+            131071,
+            rounding_shift_i64(((mv0[0] as i64) << 7) + dvx * (h as i64), 7),
+        ) as i32;
+        let m2y = clip3_i64(
+            -131072,
+            131071,
+            rounding_shift_i64(((mv0[1] as i64) << 7) + dvy * (h as i64), 7),
+        ) as i32;
+        (dvx, dvy, [m2x, m2y])
+    };
+
+    let mv3_x = clip3_i64(
+        -131072,
+        131071,
+        rounding_shift_i64(
+            ((mv0[0] as i64) << 7) + d_hor_x * (w as i64) + d_ver_x * (h as i64),
+            7,
+        ),
+    ) as i32;
+    let mv3_y = clip3_i64(
+        -131072,
+        131071,
+        rounding_shift_i64(
+            ((mv0[1] as i64) << 7) + d_hor_y * (w as i64) + d_ver_y * (h as i64),
+            7,
+        ),
+    ) as i32;
+
+    let wi = w as i64;
+    let hi = h as i64;
+    let x0 = (mv0[0] >> 4) as i64;
+    let x1 = (mv1[0] >> 4) as i64 + wi;
+    let x2 = (mv2[0] >> 4) as i64;
+    let x3 = (mv3_x >> 4) as i64 + wi;
+
+    let y0 = (mv0[1] >> 4) as i64;
+    let y1 = (mv1[1] >> 4) as i64;
+    let y2 = (mv2[1] >> 4) as i64 + hi;
+    let y3 = (mv3_y >> 4) as i64 + hi;
+
+    let max_x = x0.max(x1).max(x2).max(x3);
+    let min_x = x0.min(x1).min(x2).min(x3);
+    let max_y = y0.max(y1).max(y2).max(y3);
+    let min_y = y0.min(y1).min(y2).min(y3);
+
+    let access = (max_x - min_x + 7) * (max_y - min_y + 7);
+    let limit = (wi + 7 + (wi >> 2)) * (hi + 7 + (hi >> 2));
+    access <= limit
+}
+
+/// Check `MemoryAccess` across all active reference lists of an `AffineCand`.
+pub fn check_affine_cand_memory_access(w: usize, h: usize, cand: &AffineCand) -> bool {
+    if cand.inter_dir != InterDir::L1
+        && !check_affine_memory_access(w, h, cand.num_cp, &cand.cpmv[0])
+    {
+        return false;
+    }
+    if cand.inter_dir != InterDir::L0
+        && !check_affine_memory_access(w, h, cand.num_cp, &cand.cpmv[1])
+    {
+        return false;
+    }
+    true
+}
+
+/// Section 9.5.7.4.2: Derive row-major affine subblock MVs (1/16-pel) into `out`.
+/// Returns number of subblocks written (`(w / sub_size) * (h / sub_size)`).
+pub fn derive_affine_subblock_mvs(
+    w: usize,
+    h: usize,
+    sub_size: usize,
+    num_cp: u8,
+    cpmv: &[[i32; 2]; 3],
+    out: &mut [[i32; 2]],
+) -> usize {
+    let log2_w = w.trailing_zeros();
+    let log2_h = h.trailing_zeros();
+    let mv0 = cpmv[0];
+    let mv1 = cpmv[1];
+
+    let d_hor_x = ((mv1[0] - mv0[0]) as i64) << (7 - log2_w);
+    let d_hor_y = ((mv1[1] - mv0[1]) as i64) << (7 - log2_w);
+    let (d_ver_x, d_ver_y) = if num_cp == 3 {
+        (
+            ((cpmv[2][0] - mv0[0]) as i64) << (7 - log2_h),
+            ((cpmv[2][1] - mv0[1]) as i64) << (7 - log2_h),
+        )
+    } else {
+        (-d_hor_y, d_hor_x)
+    };
+
+    let sb_cols = w / sub_size;
+    let sb_rows = h / sub_size;
+    let half_sub = (sub_size >> 1) as i64;
+    let base_x = (mv0[0] as i64) << 7;
+    let base_y = (mv0[1] as i64) << 7;
+
+    for sy in 0..sb_rows {
+        for sx in 0..sb_cols {
+            let (x_pos, y_pos) = if sx == 0 && sy == 0 {
+                (0i64, 0i64)
+            } else if sx == sb_cols - 1 && sy == 0 {
+                (w as i64, 0i64)
+            } else if sx == 0 && sy == sb_rows - 1 && num_cp == 3 {
+                (0i64, h as i64)
+            } else {
+                ((sx * sub_size) as i64 + half_sub, (sy * sub_size) as i64 + half_sub)
+            };
+
+            let mx = clip3_i64(
+                -131072,
+                131071,
+                rounding_shift_i64(base_x + d_hor_x * x_pos + d_ver_x * y_pos, 7),
+            ) as i32;
+            let my = clip3_i64(
+                -131072,
+                131071,
+                rounding_shift_i64(base_y + d_hor_y * x_pos + d_ver_y * y_pos, 7),
+            ) as i32;
+            out[sy * sb_cols + sx] = [mx, my];
+        }
+    }
+    sb_cols * sb_rows
+}
+
+/// Section 9.5.7.6.3: Derive 4-parameter Inter AMVP Affine MVP `[cp0, cp1]` in 1/16-pel units
+/// rounded to `AffineAmvrIndex`.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_affine_mvp(
+    pic: &Avs3Pic,
+    dpb: &Dpb,
+    x: usize,
+    y: usize,
+    w: usize,
+    _h: usize,
+    list: usize,
+    ref_idx: i8,
+    patch_id: u16,
+    affine_amvr_idx: u8,
+) -> [[i32; 2]; 2] {
+    let xi = x as isize;
+    let yi = y as isize;
+    let wi = w as isize;
+    let dist_e = block_distance_pic(pic, dpb, list, ref_idx);
+
+    let first_scaled = |positions: &[(isize, isize)]| -> Mv {
+        for &(nx, ny) in positions {
+            if let Some(scu) = get_neighbor_scu(pic, nx, ny, patch_id) {
+                if is_inter_mode(pic.pred_mode[scu]) && pic.ref_idx[list][scu] >= 0 {
+                    let dist_n = block_distance_pic(pic, dpb, list, pic.ref_idx[list][scu]);
+                    return scale_mv(pic.mv[list][scu], dist_e, dist_n);
+                }
+            }
+        }
+        Mv::ZERO
+    };
+
+    /* Step 2: CP0 from [A, B, D] */
+    let cp0_q = first_scaled(&[(xi - 1, yi), (xi, yi - 1), (xi - 1, yi - 1)]);
+    /* Step 3: CP1 from [G, C] */
+    let cp1_q = first_scaled(&[(xi + wi - 1, yi - 1), (xi + wi, yi - 1)]);
+
+    /* Step 4: Shift << 2 to 1/16-pel, round by mvrIndex, clip [-131072, 131071] */
+    let mvr = affine_amvr_shift(affine_amvr_idx);
+    let round_cp = |m: Mv| -> [i32; 2] {
+        let rx = rounding_shift((m.x as i32) << 2, mvr) << mvr;
+        let ry = rounding_shift((m.y as i32) << 2, mvr) << mvr;
+        [clip3(-131072, 131071, rx), clip3(-131072, 131071, ry)]
+    };
+
+    [round_cp(cp0_q), round_cp(cp1_q)]
+}
+
+/// Section 9.5.7.8.7.2: Inherit affine CPMVs for one reference list from neighbor CU at `(xn, yn, wn, hn)`.
+#[allow(clippy::too_many_arguments)]
+fn inherit_affine_list(
+    pic: &Avs3Pic,
+    list: usize,
+    xn: usize,
+    yn: usize,
+    wn: usize,
+    hn: usize,
+    nb_is_6param: bool,
+    is_boundy: bool,
+    xc: usize,
+    yc: usize,
+    wc: usize,
+    hc: usize,
+) -> (u8, [[i32; 2]; 3]) {
+    let (mv_n0, mv_n1, mv_n2, w_off, h_off) = if is_boundy {
+        let s0 = pic.scu_idx(xn, yn + hn - 4);
+        let s1 = pic.scu_idx(xn + wn - 4, yn + hn - 4);
+        (
+            pic.mv[list][s0],
+            pic.mv[list][s1],
+            Mv::ZERO,
+            xc as i64 - xn as i64,
+            0i64,
+        )
+    } else {
+        let s0 = pic.scu_idx(xn, yn);
+        let s1 = pic.scu_idx(xn + wn - 4, yn);
+        let s2 = pic.scu_idx(xn, yn + hn - 4);
+        (
+            pic.mv[list][s0],
+            pic.mv[list][s1],
+            pic.mv[list][s2],
+            xc as i64 - xn as i64,
+            yc as i64 - yn as i64,
+        )
+    };
+
+    let log2_wn = wn.trailing_zeros();
+    let log2_hn = hn.trailing_zeros();
+    let mv_scale_hor = (mv_n0.x as i64) << 7;
+    let mv_scale_ver = (mv_n0.y as i64) << 7;
+    let d_hor_x = ((mv_n1.x as i64) - (mv_n0.x as i64)) << (7 - log2_wn);
+    let d_hor_y = ((mv_n1.y as i64) - (mv_n0.y as i64)) << (7 - log2_wn);
+
+    let use_6param = nb_is_6param && !is_boundy;
+    let (d_ver_x, d_ver_y) = if use_6param {
+        (
+            ((mv_n2.x as i64) - (mv_n0.x as i64)) << (7 - log2_hn),
+            ((mv_n2.y as i64) - (mv_n0.y as i64)) << (7 - log2_hn),
+        )
+    } else {
+        (-d_hor_y, d_hor_x)
+    };
+
+    let eval = |ox: i64, oy: i64| -> [i32; 2] {
+        let vx = rounding_shift_i64(mv_scale_hor + d_hor_x * ox + d_ver_x * oy, 7) << 2;
+        let vy = rounding_shift_i64(mv_scale_ver + d_hor_y * ox + d_ver_y * oy, 7) << 2;
+        [
+            clip3_i64(-131072, 131071, vx) as i32,
+            clip3_i64(-131072, 131071, vy) as i32,
+        ]
+    };
+
+    let cp0 = eval(w_off, h_off);
+    let cp1 = eval(w_off + wc as i64, h_off);
+    if use_6param {
+        let cp2 = eval(w_off, h_off + hc as i64);
+        (3, [cp0, cp1, cp2])
+    } else {
+        (2, [cp0, cp1, [0, 0]])
+    }
+}
+
+/// Section 9.5.7.8.7: Derive all 5 Affine Skip/Direct merge candidates (`cu_affine_cand_index = 0..5`).
+#[allow(clippy::too_many_arguments)]
+pub fn derive_affine_merge_cands(
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pic: &Avs3Pic,
+    dpb: &Dpb,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    patch_id: u16,
+) -> [AffineCand; 5] {
+    let mut cands = [AffineCand::default(); 5];
+    let mut count = 0usize;
+
+    let xi = x as isize;
+    let yi = y as isize;
+    let wi = w as isize;
+    let hi = h as isize;
+    let lcu_size = 1usize << sqh.lcu_size_log2;
+
+    /* Step 2: Inherited affine candidates from [F, G, C, A, D] (up to 2 distinct affine CUs) */
+    let inh_pos = [
+        (xi - 1, yi + hi - 1), // F
+        (xi + wi - 1, yi - 1), // G
+        (xi + wi, yi - 1),     // C
+        (xi - 1, yi),          // A
+        (xi - 1, yi - 1),      // D
+    ];
+    let mut first_nb_pos: Option<(u16, u16, u8, u8)> = None;
+
+    for &(nx, ny) in &inh_pos {
+        if count >= 2 {
+            break;
+        }
+        if let Some(scu) = get_neighbor_scu(pic, nx, ny, patch_id) {
+            if is_inter_mode(pic.pred_mode[scu]) && pic.affine_flag[scu] != 0 {
+                let ps = pic.cu_pos_size[scu];
+                if ps.2 == 0 || ps.3 == 0 {
+                    continue;
+                }
+                if first_nb_pos == Some(ps) {
+                    continue;
+                }
+                if first_nb_pos.is_none() {
+                    first_nb_pos = Some(ps);
+                }
+
+                let xn = ps.0 as usize;
+                let yn = ps.1 as usize;
+                let wn = ps.2 as usize;
+                let hn = ps.3 as usize;
+                let is_boundy = (y % lcu_size == 0) && (yn + hn == y);
+                let nb_is_6param = pic.affine_flag[scu] == 2;
+
+                let r0 = pic.ref_idx[0][scu];
+                let r1 = pic.ref_idx[1][scu];
+                let dir = dir_from_refs(r0, r1);
+                let mut cand = AffineCand {
+                    num_cp: 2,
+                    inter_dir: dir,
+                    ref_idx: [
+                        if dir == InterDir::L1 { -1 } else { r0 },
+                        if dir == InterDir::L0 { -1 } else { r1 },
+                    ],
+                    cpmv: [[[0; 2]; 3]; 2],
+                };
+                if dir != InterDir::L1 {
+                    let (ncp, cp) = inherit_affine_list(
+                        pic, 0, xn, yn, wn, hn, nb_is_6param, is_boundy, x, y, w, h,
+                    );
+                    cand.num_cp = ncp;
+                    cand.cpmv[0] = cp;
+                }
+                if dir != InterDir::L0 {
+                    let (ncp, cp) = inherit_affine_list(
+                        pic, 1, xn, yn, wn, hn, nb_is_6param, is_boundy, x, y, w, h,
+                    );
+                    cand.num_cp = ncp;
+                    cand.cpmv[1] = cp;
+                }
+                cands[count] = cand;
+                count += 1;
+            }
+        }
+    }
+
+    /* Step 1 & 4-5: Constructed candidates from X0 ([A,B,D]), X1 ([G,C]), X2 (F), X3 (H) */
+    let first_inter = |positions: &[(isize, isize)]| -> Option<usize> {
+        for &(nx, ny) in positions {
+            if let Some(scu) = get_neighbor_scu(pic, nx, ny, patch_id) {
+                if is_inter_mode(pic.pred_mode[scu]) {
+                    return Some(scu);
+                }
+            }
+        }
+        None
+    };
+
+    let x0_scu = first_inter(&[(xi - 1, yi), (xi, yi - 1), (xi - 1, yi - 1)]);
+    let x1_scu = first_inter(&[(xi + wi - 1, yi - 1), (xi + wi, yi - 1)]);
+    let x2_scu = first_inter(&[(xi - 1, yi + hi - 1)]);
+
+    /* Extract per-list (ref_idx, mv) for X0, X1, X2, X3 */
+    let mut mv_x = [[[0i32; 2]; 4]; 2]; // [list][X0..X3][x/y] in 1/4-pel
+    let mut ref_x = [[-1i8; 4]; 2]; // [list][X0..X3]
+
+    let fill_spatial = |slot: usize, opt_scu: Option<usize>, mv_x: &mut [[[i32; 2]; 4]; 2], ref_x: &mut [[i8; 4]; 2]| {
+        if let Some(s) = opt_scu {
+            for list in 0..2 {
+                if pic.ref_idx[list][s] >= 0 {
+                    ref_x[list][slot] = pic.ref_idx[list][s];
+                    mv_x[list][slot] = [pic.mv[list][s].x as i32, pic.mv[list][s].y as i32];
+                }
+            }
+        }
+    };
+    fill_spatial(0, x0_scu, &mut mv_x, &mut ref_x);
+    fill_spatial(1, x1_scu, &mut mv_x, &mut ref_x);
+    fill_spatial(2, x2_scu, &mut mv_x, &mut ref_x);
+
+    /* X3 = H at bottom-right luma sample (x + w - 1, y + h - 1) in colPic (Sec 9.5.7.8.7.3 Step 1 & 5a) */
+    let is_b = ph.pic_type == PicType::B;
+    let col_pic = if is_b {
+        dpb.ref_pic(1, 0)
+    } else {
+        dpb.ref_pic(0, 0)
+    };
+    let col_h = get_col_temporal_motion(
+        col_pic,
+        x + w - 1,
+        y + h - 1,
+        sqh.sbtmvp_enable_flag != 0 || sqh.awp_enable_flag != 0,
+    );
+    if !col_h.is_intra && col_h.dir != InterDir::L1 {
+        let col_p = col_pic.unwrap();
+        let dist_ref = 2 * (col_p.poi - col_p.ref_poi[0][col_h.ref_idx[0] as usize]);
+        let dist_l0 = block_distance_pic(pic, dpb, 0, 0);
+        let m0 = scale_mv(col_h.mv[0], dist_l0, dist_ref);
+        ref_x[0][3] = 0;
+        mv_x[0][3] = [m0.x as i32, m0.y as i32];
+        if is_b {
+            let dist_l1 = block_distance_pic(pic, dpb, 1, 0);
+            let m1 = scale_mv(col_h.mv[0], dist_l1, dist_ref);
+            ref_x[1][3] = 0;
+            mv_x[1][3] = [m1.x as i32, m1.y as i32];
+        }
+    }
+
+    /* Step 5d: MVX2_1_X for each list */
+    let mut mv_x2_1 = [[0i32; 2]; 2];
+    let mut has_x2_1 = [false; 2];
+    for list in 0..2 {
+        if ref_x[list][0] >= 0 && ref_x[list][2] >= 0 && ref_x[list][0] == ref_x[list][2] {
+            let mv0 = mv_x[list][0];
+            let mv2 = mv_x[list][2];
+            let rx = rounding_shift_i64(
+                (((mv2[1] - mv0[1]) as i64) << 7) * (w as i64) / (h as i64) + ((mv0[0] as i64) << 7),
+                7,
+            ) as i32;
+            let ry = rounding_shift_i64(
+                (-((mv2[0] - mv0[0]) as i64) << 7) * (w as i64) / (h as i64) + ((mv0[1] as i64) << 7),
+                7,
+            ) as i32;
+            mv_x2_1[list] = [rx, ry];
+            has_x2_1[list] = true;
+        }
+    }
+
+    /* Step 6: Evaluate mvs1..mvs6 in normative order */
+    let build_list_mvs = |k: usize, list: usize| -> Option<(u8, i8, [[i32; 2]; 3])> {
+        let r = ref_x[list];
+        let m = mv_x[list];
+        let shift_clip = |v: [i32; 2]| -> [i32; 2] {
+            [
+                clip3_i64(-131072, 131071, (v[0] as i64) << 2) as i32,
+                clip3_i64(-131072, 131071, (v[1] as i64) << 2) as i32,
+            ]
+        };
+        match k {
+            0 => {
+                // mvs1: {X0, X1, X2}
+                if r[0] >= 0 && r[0] == r[1] && r[0] == r[2] {
+                    Some((3, r[0], [shift_clip(m[0]), shift_clip(m[1]), shift_clip(m[2])]))
+                } else {
+                    None
+                }
+            }
+            1 => {
+                // mvs2: {X0, X1, X0 + X3 - X1}
+                if r[0] >= 0 && r[0] == r[1] && r[0] == r[3] {
+                    let c2 = [m[0][0] + m[3][0] - m[1][0], m[0][1] + m[3][1] - m[1][1]];
+                    Some((3, r[0], [shift_clip(m[0]), shift_clip(m[1]), shift_clip(c2)]))
+                } else {
+                    None
+                }
+            }
+            2 => {
+                // mvs3: {X0, X0 + X3 - X2, X2}
+                if r[0] >= 0 && r[0] == r[2] && r[0] == r[3] {
+                    let c1 = [m[0][0] + m[3][0] - m[2][0], m[0][1] + m[3][1] - m[2][1]];
+                    Some((3, r[0], [shift_clip(m[0]), shift_clip(c1), shift_clip(m[2])]))
+                } else {
+                    None
+                }
+            }
+            3 => {
+                // mvs4: {X1 + X2 - X3, X1, X2}
+                if r[1] >= 0 && r[1] == r[2] && r[1] == r[3] {
+                    let c0 = [m[1][0] + m[2][0] - m[3][0], m[1][1] + m[2][1] - m[3][1]];
+                    Some((3, r[1], [shift_clip(c0), shift_clip(m[1]), shift_clip(m[2])]))
+                } else {
+                    None
+                }
+            }
+            4 => {
+                // mvs5: {X0, X1}
+                if r[0] >= 0 && r[0] == r[1] {
+                    Some((2, r[0], [shift_clip(m[0]), shift_clip(m[1]), [0, 0]]))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                // mvs6: {X0, MVX2_1}
+                if has_x2_1[list] {
+                    Some((2, r[0], [shift_clip(m[0]), shift_clip(mv_x2_1[list]), [0, 0]]))
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    for k in 0..6 {
+        if count >= 5 {
+            break;
+        }
+        let l0 = build_list_mvs(k, 0);
+        let l1 = if is_b { build_list_mvs(k, 1) } else { None };
+        let cand = match (l0, l1) {
+            (Some((ncp, r0, cp0)), None) => AffineCand {
+                num_cp: ncp,
+                inter_dir: InterDir::L0,
+                ref_idx: [r0, -1],
+                cpmv: [cp0, [[0; 2]; 3]],
+            },
+            (None, Some((ncp, r1, cp1))) => AffineCand {
+                num_cp: ncp,
+                inter_dir: InterDir::L1,
+                ref_idx: [-1, r1],
+                cpmv: [[[0; 2]; 3], cp1],
+            },
+            (Some((ncp, r0, cp0)), Some((_, r1, cp1))) => AffineCand {
+                num_cp: ncp,
+                inter_dir: InterDir::Bi,
+                ref_idx: [r0, r1],
+                cpmv: [cp0, cp1],
+            },
+            (None, None) => continue,
+        };
+        cands[count] = cand;
+        count += 1;
+    }
+
+    /* Step 6g: Zero 4-parameter L0 ref 0 fallback for any remaining slots */
+    while count < 5 {
+        cands[count] = AffineCand {
+            num_cp: 2,
+            inter_dir: InterDir::L0,
+            ref_idx: [0, -1],
+            cpmv: [[[0; 2]; 3]; 2],
+        };
+        count += 1;
+    }
+
+    cands
+}
+
+/// Section 9.5.7.10.2 d): Store per-4x4 Affine motion (`Rounding(mvE, 2)`), `affine_flag`
+/// (`1` = 4-param, `2` = 6-param), and `cu_pos_size`.
+pub fn store_cu_motion_affine(
+    pic: &mut Avs3Pic,
+    cu: &CuInfo,
+    num_cp: u8,
+    sub_size: usize,
+    mv_l0: &[[i32; 2]],
+    mv_l1: &[[i32; 2]],
+) {
+    let sx0 = cu.x >> 2;
+    let sy0 = cu.y >> 2;
+    let sw = cu.w >> 2;
+    let sh = cu.h >> 2;
+    let pos_size = (cu.x as u16, cu.y as u16, cu.w as u8, cu.h as u8);
+    let aff_flag = if num_cp == 3 { 2u8 } else { 1u8 };
+    let sb = if cu.inter_dir == InterDir::Bi { 8 } else { sub_size };
+    let sb_shift = if sb == 8 { 1usize } else { 0usize };
+    let sb_cols = cu.w / sb;
+
+    let r0 = if cu.inter_dir == InterDir::L1 { -1 } else { cu.ref_idx[0] };
+    let r1 = if cu.inter_dir == InterDir::L0 { -1 } else { cu.ref_idx[1] };
+
+    for dy in 0..sh {
+        let row = (sy0 + dy) * pic.scu_w + sx0;
+        let sby = dy >> sb_shift;
+        for dx in 0..sw {
+            let sbx = dx >> sb_shift;
+            let sb_idx = sby * sb_cols + sbx;
+            let idx = row + dx;
+
+            let m0 = if r0 >= 0 {
+                let m = mv_l0[sb_idx];
+                Mv::new(
+                    clip3(-32768, 32767, rounding_shift(m[0], 2)) as i16,
+                    clip3(-32768, 32767, rounding_shift(m[1], 2)) as i16,
+                )
+            } else {
+                Mv::ZERO
+            };
+            let m1 = if r1 >= 0 {
+                let m = mv_l1[sb_idx];
+                Mv::new(
+                    clip3(-32768, 32767, rounding_shift(m[0], 2)) as i16,
+                    clip3(-32768, 32767, rounding_shift(m[1], 2)) as i16,
+                )
+            } else {
+                Mv::ZERO
+            };
+
+            pic.pred_mode[idx] = cu.pred_mode as u8;
+            pic.mv[0][idx] = m0;
+            pic.mv[1][idx] = m1;
+            pic.ref_idx[0][idx] = r0;
+            pic.ref_idx[1][idx] = r1;
+            pic.bv[idx] = Mv::ZERO;
+            pic.affine_flag[idx] = aff_flag;
+            pic.cu_pos_size[idx] = pos_size;
         }
     }
 }
@@ -1320,5 +2351,208 @@ mod tests {
         let c_bi_neg = apply_umve_offset(&bases[0], &cur, &dpb, 4, 1);
         assert_eq!(c_bi_neg.mv[1], Mv::new(-12 - 16, 0));
         assert_eq!(c_bi_neg.mv[0], Mv::new(4 + 5, 0));
+    }
+
+    #[test]
+    fn test_awp_cand_list_perturbation_and_table99() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.awp_enable = true;
+        let sqh = sqh_init(&cfg).unwrap();
+
+        let mut dpb = dpb_init(6);
+        let ph0 = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 32);
+        dpb_update_before_pic(&mut dpb, &ph0);
+        let (s0, p0) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        dpb_insert_pic(&mut dpb, s0, p0, &ph0);
+
+        let mut ph4 = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 4, 32);
+        ph4.rpl[0] = dpb_build_rpl_ldp(&dpb, 1, 4, 1);
+        ph4.num_ref_active[0] = 1;
+        dpb_update_before_pic(&mut dpb, &ph4);
+        let (s4, p4) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        dpb_insert_pic(&mut dpb, s4, p4, &ph4);
+
+        let mut ph1 = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 1, 32);
+        ph1.rpl[0].num_ref_pic = 1;
+        ph1.rpl[0].delta_doi[0] = 2; // DOI 0 (POI 0)
+        ph1.rpl[1].num_ref_pic = 1;
+        ph1.rpl[1].delta_doi[0] = 1; // DOI 1 (POI 4)
+        ph1.num_ref_active = [1, 1];
+        dpb_update_before_pic(&mut dpb, &ph1);
+        let (_s1, mut cur) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        cur.poi = 1;
+
+        let pht = Avs3PatchHdr {
+            patch_idx: 0,
+            lcu_x: 0,
+            lcu_y: 0,
+            lcu_w: 1,
+            lcu_h: 1,
+            fixed_patch_qp_flag: 1,
+            patch_qp: 32,
+            patch_sao_enable_flag: [0; 3],
+        };
+
+        /* Empty spatial neighbors -> T is Bi(0,0) -> order 0 (even) -> L0(0,0); Step 3 fills +8x,+8y,-8x,-8y */
+        let cands = derive_awp_cand_list(&sqh, &ph1, &pht, &cur, &dpb, 16, 16, 16, 16, 0);
+        assert_eq!(cands[0], AwpMotion::l0(0, Mv::new(0, 0)));
+        assert_eq!(cands[1], AwpMotion::l0(0, Mv::new(8, 0)));
+        assert_eq!(cands[2], AwpMotion::l0(0, Mv::new(0, 8)));
+        assert_eq!(cands[3], AwpMotion::l0(0, Mv::new(-8, 0)));
+        assert_eq!(cands[4], AwpMotion::l0(0, Mv::new(0, -8)));
+
+        /* Add Bi neighbor F -> order 1 (odd) -> becomes L1! */
+        let scu_f = cur.scu_idx(15, 31);
+        cur.coded_flag[scu_f] = 1;
+        cur.patch_id[scu_f] = 0;
+        cur.pred_mode[scu_f] = PredMode::Inter as u8;
+        cur.ref_idx[0][scu_f] = 0;
+        cur.ref_idx[1][scu_f] = 0;
+        cur.mv[0][scu_f] = Mv::new(20, -4);
+        cur.mv[1][scu_f] = Mv::new(-16, 12);
+
+        let cands2 = derive_awp_cand_list(&sqh, &ph1, &pht, &cur, &dpb, 16, 16, 16, 16, 0);
+        assert_eq!(cands2[0].dir, InterDir::L0);
+        assert_eq!(cands2[1], AwpMotion::l1(0, Mv::new(-16, 12)));
+
+        /* Add Bi neighbor B=(16,15) and A=(15,16) while G and C are absent:
+         * A is at fixed index 4 (even -> L0) and B is at fixed index 5 (odd -> L1)! */
+        let scu_a = cur.scu_idx(15, 16);
+        cur.coded_flag[scu_a] = 1;
+        cur.patch_id[scu_a] = 0;
+        cur.pred_mode[scu_a] = PredMode::Inter as u8;
+        cur.ref_idx[0][scu_a] = 0;
+        cur.ref_idx[1][scu_a] = 0;
+        cur.mv[0][scu_a] = Mv::new(10, -6);
+        cur.mv[1][scu_a] = Mv::new(-22, 8);
+        let scu_b = cur.scu_idx(16, 15);
+        cur.coded_flag[scu_b] = 1;
+        cur.patch_id[scu_b] = 0;
+        cur.pred_mode[scu_b] = PredMode::Inter as u8;
+        cur.ref_idx[0][scu_b] = 0;
+        cur.ref_idx[1][scu_b] = 0;
+        cur.mv[0][scu_b] = Mv::new(30, 10);
+        cur.mv[1][scu_b] = Mv::new(-40, 16);
+        let cands3 = derive_awp_cand_list(&sqh, &ph1, &pht, &cur, &dpb, 16, 16, 16, 16, 0);
+        assert_eq!(cands3[2], AwpMotion::l0(0, Mv::new(10, -6)));
+        assert_eq!(cands3[3], AwpMotion::l1(0, Mv::new(-40, 16)));
+
+        /* resolve_awp_pair maps Awp0 = cands[cand1], Awp1 = cands[cand0] */
+        let (m0, m1) = resolve_awp_pair(&cands2, [0, 1]);
+        assert_eq!(m0, cands2[1]);
+        assert_eq!(m1, cands2[0]);
+
+        /* Verify P-pic effective index & Table 99 storage writes both halves */
+        let eff_p = awp_effective_index(PicType::P, 16, 16, 0);
+        assert_eq!(eff_p % 2, 0);
+        let mut cu = CuInfo::default();
+        cu.x = 16;
+        cu.y = 16;
+        cu.w = 16;
+        cu.h = 16;
+        cu.pred_mode = PredMode::Skip;
+        cu.awp_flag = true;
+        store_cu_motion_awp(&mut cur, &cu, 24, m0, m1);
+        let mut cnt0 = 0usize;
+        let mut cnt1 = 0usize;
+        for dy in 0..4 {
+            for dx in 0..4 {
+                let s = cur.scu_idx(16 + dx * 4, 16 + dy * 4);
+                assert_eq!(cur.affine_flag[s], 0);
+                if cur.ref_idx[1][s] >= 0 {
+                    cnt0 += 1;
+                } else {
+                    cnt1 += 1;
+                }
+            }
+        }
+        assert!(cnt0 > 0 && cnt1 > 0, "AWP mode 24 must partition 16x16 into both regions");
+    }
+
+    #[test]
+    fn test_affine_mvp_subblock_memaccess_and_merge() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 256;
+        cfg.low_delay = true;
+        cfg.affine_enable = true;
+        let sqh = sqh_init(&cfg).unwrap();
+
+        let mut dpb = dpb_init(4);
+        let ph0 = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 32);
+        dpb_update_before_pic(&mut dpb, &ph0);
+        let (s0, p0) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        dpb_insert_pic(&mut dpb, s0, p0, &ph0);
+
+        let mut ph1 = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 32);
+        ph1.rpl[0] = dpb_build_rpl_ldp(&dpb, 1, 1, 1);
+        ph1.num_ref_active[0] = 1;
+        dpb_update_before_pic(&mut dpb, &ph1);
+        let (_s1, mut cur) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        cur.poi = 1;
+
+        /* MemoryAccess: translation passes, huge zoom fails */
+        assert!(check_affine_memory_access(32, 32, 2, &[[16, 16], [16, 16], [0, 0]]));
+        assert!(check_affine_memory_access(32, 32, 2, &[[0, 0], [32, 0], [0, 0]]));
+        assert!(!check_affine_memory_access(32, 32, 2, &[[0, 0], [2048, 0], [0, 0]]));
+
+        /* 4-param & 6-param subblock MV derivation (corner overrides A, B, and C for 6-param) */
+        let mut sb_mvs = [[0i32; 2]; 16];
+        let n = derive_affine_subblock_mvs(16, 16, 4, 2, &[[16, 0], [32, 16], [0, 0]], &mut sb_mvs);
+        assert_eq!(n, 16);
+        assert_eq!(sb_mvs[0], [16, 0]);  // Corner A (0,0)
+        assert_eq!(sb_mvs[3], [32, 16]); // Corner B (w,0)
+
+        let mut sb6 = [[0i32; 2]; 16];
+        derive_affine_subblock_mvs(16, 16, 4, 3, &[[16, 0], [32, 0], [16, 48]], &mut sb6);
+        assert_eq!(sb6[0], [16, 0]);   // A
+        assert_eq!(sb6[3], [32, 0]);   // B
+        assert_eq!(sb6[12], [16, 48]); // C (6-param exact override!)
+
+        /* Store a 6-param affine CU at (0, 112, 16, 16) right above LCU boundary y=128 */
+        let mut nb_cu = CuInfo::default();
+        nb_cu.x = 0;
+        nb_cu.y = 112;
+        nb_cu.w = 16;
+        nb_cu.h = 16;
+        nb_cu.pred_mode = PredMode::Inter;
+        nb_cu.inter_dir = InterDir::L0;
+        nb_cu.ref_idx = [0, -1];
+        nb_cu.affine_flag = true;
+        for dy in 0..4 {
+            for dx in 0..4 {
+                let s = cur.scu_idx(dx * 4, 112 + dy * 4);
+                cur.coded_flag[s] = 1;
+                cur.patch_id[s] = 0;
+            }
+        }
+        store_cu_motion_affine(&mut cur, &nb_cu, 3, 4, &sb6, &[]);
+        let s_nb = cur.scu_idx(0, 112);
+        assert_eq!(cur.affine_flag[s_nb], 2);
+        assert_eq!(cur.cu_pos_size[s_nb], (0, 112, 16, 16));
+        assert_eq!(cur.mv[0][s_nb], Mv::new(4, 0));
+
+        /* Inherit at (0, 128, 16, 16): y % 128 == 0 && yn + hn == 128 -> isBoundy=1 -> 4-param! */
+        let merge_cands = derive_affine_merge_cands(&sqh, &ph1, &cur, &dpb, 0, 128, 16, 16, 0);
+        assert_eq!(merge_cands[0].num_cp, 2, "LCU top-row boundary inheritance must downgrade 6-param to 4-param");
+        assert_eq!(merge_cands[0].inter_dir, InterDir::L0);
+        assert_eq!(merge_cands[0].ref_idx[0], 0);
+
+        /* Inherit at (16, 112, 16, 16): same LCU row, left neighbor F/A is same 6-param CU -> inherited once as 6-param */
+        let merge_same_lcu = derive_affine_merge_cands(&sqh, &ph1, &cur, &dpb, 16, 112, 16, 16, 0);
+        assert_eq!(merge_same_lcu[0].num_cp, 3);
+        assert_eq!(merge_same_lcu[1].num_cp, 2); // Constructed or fallback, NOT duplicate of same CU!
+
+        /* Inter AMVP Affine MVP rounding for amvr_idx 0 (1/4), 1 (1-pel), 2 (1/16) */
+        let mvp_0 = derive_affine_mvp(&cur, &dpb, 16, 112, 16, 16, 0, 0, 0, 0);
+        let mvp_1 = derive_affine_mvp(&cur, &dpb, 16, 112, 16, 16, 0, 0, 0, 1);
+        let mvp_2 = derive_affine_mvp(&cur, &dpb, 16, 112, 16, 16, 0, 0, 0, 2);
+        // Neighbor A=(15,112) is corner B of nb_cu: mv=(32/4=8, 0) -> 1/16-pel = (32, 0)
+        assert_eq!(mvp_0[0], [32, 0]);
+        assert_eq!(mvp_1[0], [32, 0]);
+        assert_eq!(mvp_2[0], [32, 0]);
     }
 }

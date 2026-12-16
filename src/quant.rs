@@ -1,9 +1,13 @@
 //! Clean-room AVS3 High Profile (T/AI 109.2-2021) Quantization, Dequantization,
 //! Reconstruction & Distortion Helpers (Sections 9.6.2, 9.9.3, Table 100).
 
+use crate::maec::{MaecEncoder, CTX_SCAN_REGION_X, CTX_SCAN_REGION_Y};
 use crate::simd::{
     dequant_block_simd, quant_block_simd, recon_block_u16, sad_u16, satd_u16, sse_u16,
     sub_block_i16,
+};
+use crate::srcc::{
+    est_eg0_cost_q8, est_scan_region_cost_q8, init_scan_order_pub, srcc_gtx_ctx, srcc_sig_ctx,
 };
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{avs3_log2, Coeff, Pel, Res};
@@ -90,6 +94,467 @@ pub fn quant_block(
     }
 
     quant_block_simd(fwd_coeff, qcoeff, w, w_lim, h_lim, q_scale, q_shift, dz)
+}
+
+/* =========================================================================
+ * Rate-Distortion Optimized Quantization (RDOQ, coupled with SRCC)
+ * ========================================================================= */
+
+/// Measure exact `delta_D + lambda * R` (relative to all-zero block `qcoeff == 0`)
+/// over `(0..=sr_x, 0..=sr_y)` using read-only MAEC context costs.
+#[allow(clippy::too_many_arguments)]
+fn rdoq_eval_block_rd(
+    fwd_coeff: &[i32],
+    qcoeff: &[Coeff],
+    w: usize,
+    h: usize,
+    sr_x: usize,
+    sr_y: usize,
+    is_chroma: bool,
+    srcc_is_intra: bool,
+    step_fwd: f64,
+    lambda_per_q8: f64,
+    ae: &MaecEncoder,
+) -> (f64, u32) {
+    let mut scan_order = [0u16; 1024];
+    let scan_area = init_scan_order_pub(&mut scan_order, sr_x + 1, sr_y + 1, w);
+    let last_scan_pos = scan_area - 1;
+    let last_set = last_scan_pos >> 4;
+    let log2_w = avs3_log2(w);
+
+    let mut bits_q8 = est_scan_region_cost_q8(ae, sr_x, w, is_chroma, CTX_SCAN_REGION_X)
+        + est_scan_region_cost_q8(ae, sr_y, h, is_chroma, CTX_SCAN_REGION_Y);
+    let mut delta_d = 0.0f64;
+
+    let mut is_last_x = false;
+    let mut is_last_y = false;
+    let mut first_nz_coded = false;
+    let mut pre5_gt0 = [0u8; 5];
+    let mut pre5_gtx = [0u8; 5];
+
+    for set_idx in (0..=last_set).rev() {
+        let set_pos = set_idx << 4;
+        let n_start = if set_idx == last_set {
+            last_scan_pos - set_pos
+        } else {
+            15
+        };
+        let mut set_nz = 0usize;
+
+        for n in (0..=n_start).rev() {
+            let blkpos = scan_order[set_pos + n] as usize;
+            let px = blkpos & (w - 1);
+            let py = blkpos >> log2_w;
+            let sig = if qcoeff[blkpos] != 0 { 1u8 } else { 0u8 };
+
+            if !((px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x)) {
+                let num_gt0 = (pre5_gt0[0] + pre5_gt0[1] + pre5_gt0[2] + pre5_gt0[3] + pre5_gt0[4]) as usize;
+                let ctx_sig = srcc_sig_ctx(scan_area, px, py, sr_x, sr_y, is_chroma, srcc_is_intra, num_gt0);
+                bits_q8 += ae.est_bin_cost_q8(sig as u32, ctx_sig);
+            }
+            if sig != 0 {
+                if px == sr_x {
+                    is_last_x = true;
+                }
+                if py == sr_y {
+                    is_last_y = true;
+                }
+                set_nz += 1;
+            }
+            pre5_gt0.copy_within(0..4, 1);
+            pre5_gt0[0] = sig;
+        }
+
+        if set_nz == 0 {
+            continue;
+        }
+
+        for n in (0..=n_start).rev() {
+            let blkpos = scan_order[set_pos + n] as usize;
+            let qv = qcoeff[blkpos] as i32;
+            if qv == 0 {
+                continue;
+            }
+            let abs_q = qv.unsigned_abs();
+            let abs_c = (fwd_coeff[blkpos] as i64).unsigned_abs() as f64;
+            let px = blkpos & (w - 1);
+            let py = blkpos >> log2_w;
+
+            let err_q = abs_c - (abs_q as f64) * step_fwd;
+            delta_d += (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
+
+            let mut num_gt1 = 0usize;
+            let mut num_gt2 = 0usize;
+            for &v in &pre5_gtx {
+                if v > 1 {
+                    num_gt1 += 1;
+                }
+                if v > 2 {
+                    num_gt2 += 1;
+                }
+            }
+            let (ctx_gt1, ctx_gt2) = srcc_gtx_ctx(
+                is_chroma,
+                srcc_is_intra,
+                first_nz_coded,
+                px,
+                py,
+                sr_x,
+                sr_y,
+                num_gt1,
+                num_gt2,
+            );
+            first_nz_coded = true;
+
+            let (gt1_c0, gt1_c1) = ae.est_bin_pair_cost_q8(ctx_gt1);
+            let clamped_abs = if abs_q > 1 {
+                let (gt2_c0, gt2_c1) = ae.est_bin_pair_cost_q8(ctx_gt2);
+                if abs_q > 2 {
+                    bits_q8 += gt1_c1 + gt2_c1 + est_eg0_cost_q8(abs_q - 3);
+                    3u8
+                } else {
+                    bits_q8 += gt1_c1 + gt2_c0;
+                    2u8
+                }
+            } else {
+                bits_q8 += gt1_c0;
+                1u8
+            };
+            bits_q8 += 256; // 1 bypass sign bit
+            pre5_gtx.copy_within(0..4, 1);
+            pre5_gtx[0] = clamped_abs;
+        }
+    }
+
+    (delta_d + lambda_per_q8 * (bits_q8 as f64), bits_q8)
+}
+
+/// SRCC-coupled Rate-Distortion Optimized Quantization (T/AI 109.2-2021 Table 36 + Table 100).
+/// - Deterministic across threads and SIMD flags (`--simd 0|1`, `--threads 1|N`).
+/// - Enforces `x >= 32 || y >= 32` zeroing and `[-32767, 32767]` clamping.
+/// - Optimizes per-coefficient levels, `(sr_x, sr_y)` scan region, and all-zero `CBF=0` cutoff.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_block_rdoq(
+    fwd_coeff: &[i32],
+    qcoeff: &mut [Coeff],
+    w: usize,
+    h: usize,
+    qp: i32,
+    is_intra: bool,
+    is_chroma: bool,
+    srcc_is_intra: bool,
+    lambda_sse: f64,
+    ae: &MaecEncoder,
+) -> usize {
+    debug_assert!((4..=64).contains(&w) && (4..=64).contains(&h));
+    debug_assert!((0..80).contains(&qp));
+
+    if lambda_sse <= 0.0 {
+        return quant_block(fwd_coeff, qcoeff, w, h, qp, is_intra);
+    }
+
+    qcoeff[..w * h].fill(0);
+
+    let w_lim = w.min(32);
+    let h_lim = h.min(32);
+    let qpi = qp as usize;
+    let step_fwd = (DEQUANT_TAB[qpi] as f64) * (16.0 / ((1u64 << DEQUANT_SHIFT[qpi]) as f64));
+    let inv_step = 1.0 / step_fwd;
+    let err_scale = 1.0 / 1024.0;
+    let lambda_per_q8 = lambda_sse * (1.0 / 256.0);
+
+    /* Step 1: Identify candidate bounding box `(sr_x0, sr_y0)` where unrounded level > 0.5.
+     * Any coeff with |c| / step_fwd <= 0.5 has D(L >= 1) >= D(0) and higher rate, so optimal level = 0. */
+    let mut sr_x_cand: isize = -1;
+    let mut sr_y_cand: isize = -1;
+    for y in 0..h_lim {
+        let row = &fwd_coeff[y * w..y * w + w_lim];
+        for (x, &c) in row.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let uf = ((c as i64).unsigned_abs() as f64) * inv_step;
+            if uf > 0.5 {
+                if (x as isize) > sr_x_cand {
+                    sr_x_cand = x as isize;
+                }
+                if (y as isize) > sr_y_cand {
+                    sr_y_cand = y as isize;
+                }
+            }
+        }
+    }
+
+    if sr_x_cand < 0 || sr_y_cand < 0 {
+        return 0;
+    }
+
+    /* Step 2: Reverse diagonal scan pass choosing per-coefficient RD-optimal levels */
+    let mut sr_x = sr_x_cand as usize;
+    let mut sr_y = sr_y_cand as usize;
+    let log2_w = avs3_log2(w);
+    let mut scan_order = [0u16; 1024];
+    let scan_area = init_scan_order_pub(&mut scan_order, sr_x + 1, sr_y + 1, w);
+    let last_scan_pos = scan_area - 1;
+    let last_set = last_scan_pos >> 4;
+
+    let mut is_last_x = false;
+    let mut is_last_y = false;
+    let mut first_nz_coded = false;
+    let mut pre5_gt0 = [0u8; 5];
+    let mut pre5_gtx = [0u8; 5];
+    let mut nnz = 0usize;
+
+    for set_idx in (0..=last_set).rev() {
+        let set_pos = set_idx << 4;
+        let n_start = if set_idx == last_set {
+            last_scan_pos - set_pos
+        } else {
+            15
+        };
+
+        for n in (0..=n_start).rev() {
+            let blkpos = scan_order[set_pos + n] as usize;
+            let px = blkpos & (w - 1);
+            let py = blkpos >> log2_w;
+            let raw = fwd_coeff[blkpos];
+            let abs_c = (raw as i64).unsigned_abs() as f64;
+            let uf = abs_c * inv_step;
+
+            let inferred_sig =
+                (px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x);
+            let (sig_c0, sig_c1) = if inferred_sig {
+                (0u32, 0u32)
+            } else {
+                let num_gt0 =
+                    (pre5_gt0[0] + pre5_gt0[1] + pre5_gt0[2] + pre5_gt0[3] + pre5_gt0[4]) as usize;
+                let ctx_sig = srcc_sig_ctx(
+                    scan_area,
+                    px,
+                    py,
+                    sr_x,
+                    sr_y,
+                    is_chroma,
+                    srcc_is_intra,
+                    num_gt0,
+                );
+                ae.est_bin_pair_cost_q8(ctx_sig)
+            };
+
+            let cost_zero = lambda_per_q8 * (sig_c0 as f64); // relative to D(0)
+            let mut best_lev = 0u32;
+            let mut best_cost = cost_zero;
+
+            if uf > 0.5 {
+                let mut num_gt1 = 0usize;
+                let mut num_gt2 = 0usize;
+                for &v in &pre5_gtx {
+                    if v > 1 {
+                        num_gt1 += 1;
+                    }
+                    if v > 2 {
+                        num_gt2 += 1;
+                    }
+                }
+                let (ctx_gt1, ctx_gt2) = srcc_gtx_ctx(
+                    is_chroma,
+                    srcc_is_intra,
+                    first_nz_coded,
+                    px,
+                    py,
+                    sr_x,
+                    sr_y,
+                    num_gt1,
+                    num_gt2,
+                );
+                let (gt1_c0, gt1_c1) = ae.est_bin_pair_cost_q8(ctx_gt1);
+                let (gt2_c0, gt2_c1) = ae.est_bin_pair_cost_q8(ctx_gt2);
+
+                let lev_lo = (uf.floor() as u32).max(1).min(32767);
+                let lev_hi = (lev_lo + 1).min(32767);
+                for cand in [lev_lo, lev_hi] {
+                    let err_q = abs_c - (cand as f64) * step_fwd;
+                    let delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
+                    let level_q8 = 256
+                        + if cand == 1 {
+                            gt1_c0
+                        } else if cand == 2 {
+                            gt1_c1 + gt2_c0
+                        } else {
+                            gt1_c1 + gt2_c1 + est_eg0_cost_q8(cand - 3)
+                        };
+                    let j = delta_d + lambda_per_q8 * ((sig_c1 + level_q8) as f64);
+                    if j < best_cost {
+                        best_cost = j;
+                        best_lev = cand;
+                    }
+                }
+            }
+
+            let sig = if best_lev > 0 { 1u8 } else { 0u8 };
+            if sig != 0 {
+                qcoeff[blkpos] = if raw < 0 {
+                    -(best_lev as i32) as Coeff
+                } else {
+                    best_lev as Coeff
+                };
+                nnz += 1;
+                if px == sr_x {
+                    is_last_x = true;
+                }
+                if py == sr_y {
+                    is_last_y = true;
+                }
+                first_nz_coded = true;
+                let clamped = best_lev.min(3) as u8;
+                pre5_gtx.copy_within(0..4, 1);
+                pre5_gtx[0] = clamped;
+            }
+            pre5_gt0.copy_within(0..4, 1);
+            pre5_gt0[0] = sig;
+        }
+    }
+
+    if nnz == 0 {
+        return 0;
+    }
+
+    /* Step 3: Recompute exact (sr_x, sr_y) bounding box of surviving coeffs */
+    let recompute_sr = |qc: &[Coeff], xlim: usize, ylim: usize| -> Option<(usize, usize)> {
+        let mut mx = -1isize;
+        let mut my = -1isize;
+        for y in 0..=ylim {
+            let row = &qc[y * w..y * w + xlim + 1];
+            for (x, &v) in row.iter().enumerate() {
+                if v != 0 {
+                    mx = mx.max(x as isize);
+                    my = my.max(y as isize);
+                }
+            }
+        }
+        if mx >= 0 && my >= 0 {
+            Some((mx as usize, my as usize))
+        } else {
+            None
+        }
+    };
+
+    if let Some((nx, ny)) = recompute_sr(qcoeff, sr_x, sr_y) {
+        sr_x = nx;
+        sr_y = ny;
+    } else {
+        return 0;
+    }
+
+    /* Step 4: Border (sr_x / sr_y) RD pruning — dropping weak outer col/row saves scan_region bits */
+    let (mut best_j, _) = rdoq_eval_block_rd(
+        fwd_coeff,
+        qcoeff,
+        w,
+        h,
+        sr_x,
+        sr_y,
+        is_chroma,
+        srcc_is_intra,
+        step_fwd,
+        lambda_per_q8,
+        ae,
+    );
+
+    loop {
+        let mut improved = false;
+        if sr_x > 0 {
+            let mut saved_x = [0 as Coeff; 32];
+            for y in 0..=sr_y {
+                saved_x[y] = qcoeff[y * w + sr_x];
+                qcoeff[y * w + sr_x] = 0;
+            }
+            if let Some((nx, ny)) = recompute_sr(qcoeff, sr_x - 1, sr_y) {
+                let (j_cand, _) = rdoq_eval_block_rd(
+                    fwd_coeff,
+                    qcoeff,
+                    w,
+                    h,
+                    nx,
+                    ny,
+                    is_chroma,
+                    srcc_is_intra,
+                    step_fwd,
+                    lambda_per_q8,
+                    ae,
+                );
+                if j_cand < best_j {
+                    best_j = j_cand;
+                    sr_x = nx;
+                    sr_y = ny;
+                    improved = true;
+                } else {
+                    for y in 0..=sr_y {
+                        qcoeff[y * w + sr_x] = saved_x[y];
+                    }
+                }
+            } else {
+                for y in 0..=sr_y {
+                    qcoeff[y * w + sr_x] = saved_x[y];
+                }
+            }
+        }
+        if !improved && sr_y > 0 {
+            let mut saved_y = [0 as Coeff; 32];
+            for x in 0..=sr_x {
+                saved_y[x] = qcoeff[sr_y * w + x];
+                qcoeff[sr_y * w + x] = 0;
+            }
+            if let Some((nx, ny)) = recompute_sr(qcoeff, sr_x, sr_y - 1) {
+                let (j_cand, _) = rdoq_eval_block_rd(
+                    fwd_coeff,
+                    qcoeff,
+                    w,
+                    h,
+                    nx,
+                    ny,
+                    is_chroma,
+                    srcc_is_intra,
+                    step_fwd,
+                    lambda_per_q8,
+                    ae,
+                );
+                if j_cand < best_j {
+                    best_j = j_cand;
+                    sr_x = nx;
+                    sr_y = ny;
+                    improved = true;
+                } else {
+                    for x in 0..=sr_x {
+                        qcoeff[sr_y * w + x] = saved_y[x];
+                    }
+                }
+            } else {
+                for x in 0..=sr_x {
+                    qcoeff[sr_y * w + x] = saved_y[x];
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    /* Step 5: Block-level CBF=0 decision: if delta_D + lambda * R_srcc >= 0, zero entire TU */
+    if best_j >= 0.0 {
+        qcoeff[..w * h].fill(0);
+        return 0;
+    }
+
+    let mut final_nnz = 0usize;
+    for y in 0..=sr_y {
+        for x in 0..=sr_x {
+            if qcoeff[y * w + x] != 0 {
+                final_nnz += 1;
+            }
+        }
+    }
+    final_nnz
 }
 
 /* =========================================================================
@@ -528,5 +993,148 @@ mod tests {
         res[0] = 20;
         recon_block(&b, 16, &res, 16, &mut rec, 16, 1, 1, 10);
         assert_eq!(rec[0], 1023);
+    }
+
+    #[test]
+    fn test_quant_block_rdoq_rd_gain_and_constraints() {
+        use crate::srcc::srcc_encode_block;
+        use crate::types::PicType;
+
+        let mut rng = 0x9E37_79B9u32;
+        let next_u32 = |s: &mut u32| -> u32 {
+            let mut x = *s;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *s = x;
+            x
+        };
+
+        let mut better_or_equal = 0usize;
+        let mut total_cases = 0usize;
+        let mut dz_j_sum = 0.0f64;
+        let mut rdoq_j_sum = 0.0f64;
+
+        let cases = [
+            (8usize, 8usize, 8i32, 28i32, true, false),
+            (16, 8, 8, 32, false, false),
+            (16, 16, 8, 36, true, false),
+            (32, 32, 8, 30, false, false),
+            (8, 8, 10, 44, true, true),
+            (16, 16, 10, 48, false, false),
+            (64, 64, 8, 32, false, false),
+        ];
+
+        for &(w, h, bd, qp, is_intra, is_chroma) in &cases {
+            let pic_type = if is_intra { PicType::I } else { PicType::B };
+            let ae = MaecEncoder::new_rdo(pic_type);
+            let lambda = 0.68 * 2.0_f64.powf((qp - 12) as f64 / 4.0) * if is_intra { 0.85 } else { 1.15 };
+
+            let n = w * h;
+            let mut res_in = vec![0 as Res; n];
+            let mut fwd = vec![0i32; n];
+            let mut qc_dz = vec![0 as Coeff; n];
+            let mut qc_rdoq = vec![0 as Coeff; n];
+
+            let scale = if bd == 10 { 4 } else { 1 };
+            for y in 0..h {
+                for x in 0..w {
+                    let env = 40.0 * (-(x as f64 + y as f64) / (w as f64 * 0.5)).exp();
+                    let noise = ((next_u32(&mut rng) % 29) as i32 - 14) * scale;
+                    let dc_part = (env * (scale as f64)).round() as i32;
+                    res_in[y * w + x] = (dc_part + noise) as Res;
+                }
+            }
+
+            fwd_trans_2d(&res_in, w, &mut fwd, w, h, TrType::Dct2, TrType::Dct2);
+            let nnz_dz = quant_block(&fwd, &mut qc_dz, w, h, qp, is_intra);
+            let nnz_rdoq = quant_block_rdoq(
+                &fwd,
+                &mut qc_rdoq,
+                w,
+                h,
+                qp,
+                is_intra,
+                is_chroma,
+                is_intra,
+                lambda,
+                &ae,
+            );
+
+            /* Verify normative x >= 32 || y >= 32 zeroing */
+            for y in 0..h {
+                for x in 0..w {
+                    if x >= 32 || y >= 32 {
+                        assert_eq!(qc_rdoq[y * w + x], 0, "high-freq non-zero at ({x},{y})");
+                    }
+                    assert!((-32767..=32767).contains(&(qc_rdoq[y * w + x] as i32)));
+                }
+            }
+
+            let eval_real_rd = |qc: &[Coeff], nnz: usize| -> f64 {
+                let mut res_r = vec![0 as Res; n];
+                if nnz > 0 {
+                    let mut dqc = vec![0 as Coeff; n];
+                    dequant_block(qc, &mut dqc, w, h, qp, bd);
+                    inv_trans_2d(&dqc, &mut res_r, w, w, h, bd, TrType::Dct2, TrType::Dct2);
+                }
+                let sse_val: f64 = res_in
+                    .iter()
+                    .zip(&res_r)
+                    .map(|(&a, &b)| {
+                        let d = a as f64 - b as f64;
+                        d * d
+                    })
+                    .sum();
+                let bits = if nnz == 0 {
+                    0.0
+                } else {
+                    let mut ae_tmp = ae.clone();
+                    let b0 = ae_tmp.bits_q8();
+                    srcc_encode_block(&mut ae_tmp, qc, w, h, is_chroma, is_intra);
+                    ((ae_tmp.bits_q8() - b0) as f64) / 256.0
+                };
+                sse_val + lambda * bits
+            };
+
+            let j_dz = eval_real_rd(&qc_dz, nnz_dz);
+            let j_rdoq = eval_real_rd(&qc_rdoq, nnz_rdoq);
+            dz_j_sum += j_dz;
+            rdoq_j_sum += j_rdoq;
+            total_cases += 1;
+            if j_rdoq <= j_dz {
+                better_or_equal += 1;
+            }
+        }
+
+        assert!(
+            rdoq_j_sum < dz_j_sum,
+            "Expected cumulative RDOQ J ({rdoq_j_sum:.1}) < DZ J ({dz_j_sum:.1})"
+        );
+        assert!(
+            better_or_equal == total_cases,
+            "Expected RDOQ <= DZ on all blocks ({better_or_equal}/{total_cases})"
+        );
+
+        /* Extreme clamping + 64x16 rectangular zeroing + all-zero check */
+        let ae_ext = MaecEncoder::new_rdo(PicType::I);
+        let mut fwd_ext = vec![0i32; 64 * 16];
+        let mut qc_ext = vec![0 as Coeff; 64 * 16];
+        fwd_ext[0] = 200_000_000;
+        fwd_ext[1] = -200_000_000;
+        fwd_ext[40] = 500_000; // x=40 >= 32 -> must remain 0
+        let nnz_ext = quant_block_rdoq(&fwd_ext, &mut qc_ext, 64, 16, 0, true, false, true, 0.08, &ae_ext);
+        assert_eq!(nnz_ext, 2);
+        assert_eq!(qc_ext[0], 32767);
+        assert_eq!(qc_ext[1], -32767);
+        assert_eq!(qc_ext[40], 0);
+
+        let fwd_zero = vec![0i32; 16 * 16];
+        let mut qc_zero = vec![99 as Coeff; 16 * 16];
+        assert_eq!(
+            quant_block_rdoq(&fwd_zero, &mut qc_zero, 16, 16, 32, false, false, false, 20.0, &ae_ext),
+            0
+        );
+        assert!(qc_zero.iter().all(|&v| v == 0));
     }
 }

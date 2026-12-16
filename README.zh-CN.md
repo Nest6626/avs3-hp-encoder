@@ -30,6 +30,7 @@
   - **EIPM** 66 种亮度帧内预测模式与 **MIPF** 4-tap 帧内插值（`src/intra_pred.rs`）
   - **SbTMVP** 4 子块时域运动矢量预测与 **HMVP**（`src/mvp.rs`）
   - **IBC**（帧内块拷贝 + 12 项 Intra-HMVP + ABVR + VPDU 约束，`src/ibc.rs`）、**AMVR**（自适应 MV 精度）、**Enhanced UMVE**（5/8 步长表）
+  - **Route A（M7）编码工具**：与 SRCC 耦合的 **RDOQ**（`--rdoq 1`）、B 帧对称运动矢量差 **SMVD**（`--smvd 1`）、基于两阶段图像打包的 **ESAO**（`--esao 1`）与 **ALF/EALF** 环内滤波（`--alf 1`、`--ealf 1`，`src/loop_filter.rs`）、P/B 帧角度加权预测 **AWP**（`--awp 1`）以及 4/6 参数 **Affine** 仿射运动补偿（`--affine 1`，1/16 亮度 / 1/32 色度插值与强制 `MemoryAccess` 带宽约束）
   - 环内去块滤波（`--dbf 0|1`、`--dbf-type 0|1`）、**CUDQP**（`--cudqp 1`）、增强 **TSCPM**（`--tscpm 1`）、**IST**（`--ist 1`）、**SBT**（`--sbt 1`）及 `0xB2` 图像 MD5 用户数据（`--md5 1`）。
 
 ## 构建与单元测试
@@ -42,12 +43,15 @@ cargo build --release
 cargo test --release
 ```
 
-生成 `target/release/avs3enc.exe`（Unix 下为 `target/release/avs3enc`），**0 warnings**、**0 外部依赖**、**54/54 单元测试通过**。
+生成 `target/release/avs3enc.exe`（Unix 下为 `target/release/avs3enc`），**0 warnings**、**0 外部依赖**、**75/75 单元测试通过**。
 
 ## 一致性与性能摘要
 
-- **端到端严格一致性**：**56/56 PASS**（覆盖 M1–M6：8/10-bit AI / LD-P / RA-B、DBF、Multi-Patch、CUDQP/TSCPM/IST/SBT、全预设、CBR+BBV+PIR、IBC/AMVR/UMVE、`zl-scc`、单遍提交、CRF+Cutree 与精确 `bbv_delay`），**0 errors、0 warnings、`recon.yuv == dec.yuv`（0 字节差异）**。
-- **确定性校验**：**8/8 PASS**（`--simd 1 vs 0` 与 `--threads 1 vs 8` 码流及重建 YUV 均 **0 字节差异**）。
+- **端到端严格一致性**：**73/73 PASS**（覆盖 M1–M7：8/10-bit AI / LD-P / RA-B、DBF、Multi-Patch、CUDQP/TSCPM/IST/SBT、全预设、CBR+BBV+PIR、IBC/AMVR/UMVE、`zl-scc`、单遍提交、CRF+Cutree、精确 `bbv_delay` 与完整 Route A 工具集 `RDOQ` / `SMVD` / `ESAO` / `ALF`/`EALF` / `AWP` / `Affine`），**0 errors、0 warnings、`recon.yuv == dec.yuv`（0 字节差异）**。
+- **确定性校验**：**14/14 PASS**（`--simd 1 vs 0` 与 `--threads 1 vs 8/4` 码流及重建 YUV 均 **0 字节差异**）。
+- **Route A（M7）全套压缩增益**（`320x192` 8-bit 9 帧 `moving`，`--preset medium` RA-B GOP-4，对比 M6 基线）：
+  - **QP=27**：`17090 B / 39.245 dB` → `16184 B / 39.674 dB`（**-5.30% 码率 / +0.429 dB**）
+  - **QP=32**：`11863 B / 37.581 dB` → `11466 B / 38.320 dB`（**-3.35% 码率 / +0.739 dB**）
 - **实时吞吐量（20 核 x86_64 AVX2，QP=28）**：
   - **720p** `ultrafast`（MT+AVX2）：**122.8 fps**（`8.14 ms/f`，P99 `9.10 ms`）；`zl-ultrafast` CBR2000+PIR+BBV：**106.9 fps**
   - **1080p** `zl-ultrafast`（MT+AVX2）：**61.6 fps**（`16.23 ms/f`，P99 `19.89 ms`，实测 **1080p60+**）；`zl-ultrafast` CBR2000+PIR+BBV：**54.7 fps**

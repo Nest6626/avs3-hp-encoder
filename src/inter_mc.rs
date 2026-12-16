@@ -7,8 +7,10 @@ use crate::simd::{
     bi_pred_avg, mc_chroma_2d, mc_chroma_h, mc_chroma_v, mc_luma_2d, mc_luma_h, mc_luma_v, sad_u16,
     sad_u8,
 };
+use crate::tables::{AVS3_CHROMA_FILTER_32, AVS3_LUMA_FILTER_16};
 use crate::types::{
-    clip3, Avs3Pic, CuInfo, Dpb, InterDir, Mv, Pel, TreeComp, AVS3_MAX_LCU_SIZE, COMP_U, COMP_V,
+    clip3, Avs3Pic, CuInfo, Dpb, InterDir, Mv, Pel, PicType, TreeComp, AVS3_MAX_LCU_SIZE, COMP_U,
+    COMP_V,
 };
 
 /* =========================================================================
@@ -787,6 +789,808 @@ pub fn inter_pred_cu(
 }
 
 /* =========================================================================
+ * AWP Weight Derivation & Blending (Section 9.8.3.4, Tables 115–117)
+ * ========================================================================= */
+
+/// Derive AWP luma weights (`w * h`) and chroma weights (`(w/2) * (h/2)`) in `0..=8`
+/// into pre-allocated slices (T/AI 109.2-2021 Section 9.8.3.4.2, Tables 115–117).
+pub fn awp_derive_weights_into(
+    awp_idx: u8,
+    w: usize,
+    h: usize,
+    pic_type: PicType,
+    refine_idx: u8,
+    w_y: &mut [u8],
+    w_uv: &mut [u8],
+) {
+    let wi = w as i32;
+    let hi = h as i32;
+    let step_index = (i32::from(awp_idx) >> 3) - 3;
+    let mod_ang = i32::from(awp_idx) % 8;
+    let angle_index = match mod_ang {
+        2 => 7,
+        6 => 8,
+        _ => mod_ang & 1,
+    };
+    let angle_area = mod_ang >> 1;
+
+    let vl = if angle_area < 2 {
+        (hi + (wi >> angle_index)) << 1
+    } else {
+        (wi + (hi >> angle_index)) << 1
+    };
+
+    let is_p = pic_type == PicType::P;
+    let refine = (refine_idx & 1) != 0;
+    let shift = if is_p {
+        3
+    } else if refine {
+        2
+    } else {
+        0
+    };
+    let sub_base = if is_p || refine { 3 } else { 6 };
+    let sub_diag = if is_p || refine { 1 } else { 4 };
+    let fp = match angle_area {
+        0 | 3 => (vl >> 1) - sub_base + step_index * ((vl >> 3) - 1),
+        1 => (vl >> 1) - sub_diag + step_index * ((vl >> 3) - 1) - ((wi << 1) >> angle_index),
+        _ => (vl >> 1) - sub_diag + step_index * ((vl >> 3) - 1) - ((hi << 1) >> angle_index),
+    };
+
+    for y in 0..h {
+        let yi = y as i32;
+        let row = y * w;
+        for x in 0..w {
+            let xi = x as i32;
+            let tp = if !is_p {
+                match angle_area {
+                    0 => (yi << 1) + ((xi << 1) >> angle_index),
+                    1 => (yi << 1) - ((xi << 1) >> angle_index),
+                    2 => (xi << 1) - ((yi << 1) >> angle_index),
+                    _ => (xi << 1) + ((yi << 1) >> angle_index),
+                }
+            } else {
+                let bx = ((xi >> 2) << 3) + 4;
+                let by = ((yi >> 2) << 3) + 4;
+                match angle_area {
+                    0 => by + (bx >> angle_index),
+                    1 => by - (bx >> angle_index),
+                    2 => bx - (by >> angle_index),
+                    _ => bx + (by >> angle_index),
+                }
+            };
+            w_y[row + x] = clip3(0, 8, (tp - fp) << shift) as u8;
+        }
+    }
+
+    let cw = w >> 1;
+    let ch = h >> 1;
+    if is_p {
+        for cy in 0..ch {
+            let ly = (cy >> 2) << 3;
+            let dst_row = cy * cw;
+            let src_row = ly * w;
+            for cx in 0..cw {
+                w_uv[dst_row + cx] = w_y[src_row + ((cx >> 2) << 3)];
+            }
+        }
+    } else {
+        for cy in 0..ch {
+            let dst_row = cy * cw;
+            let src_row = (cy << 1) * w;
+            for cx in 0..cw {
+                w_uv[dst_row + cx] = w_y[src_row + (cx << 1)];
+            }
+        }
+    }
+}
+
+/// Allocate and return `(w_y, w_uv)` AWP blending weights (`0..=8`).
+pub fn awp_derive_weights(
+    awp_idx: u8,
+    w: usize,
+    h: usize,
+    pic_type: PicType,
+    refine_idx: u8,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut w_y = vec![0u8; w * h];
+    let mut w_uv = vec![0u8; (w >> 1) * (h >> 1)];
+    awp_derive_weights_into(awp_idx, w, h, pic_type, refine_idx, &mut w_y, &mut w_uv);
+    (w_y, w_uv)
+}
+
+#[inline]
+fn awp_blend_plane(
+    pred0: &[Pel],
+    s0: usize,
+    pred1: &[Pel],
+    s1: usize,
+    dst: &mut [Pel],
+    ds: usize,
+    weights: &[u8],
+    pw: usize,
+    ph: usize,
+) {
+    for y in 0..ph {
+        let r0 = y * s0;
+        let r1 = y * s1;
+        let rd = y * ds;
+        let rw = y * pw;
+        for x in 0..pw {
+            let wt = i32::from(weights[rw + x]);
+            let p0 = i32::from(pred0[r0 + x]);
+            let p1 = i32::from(pred1[r1 + x]);
+            dst[rd + x] = ((p0 * wt + p1 * (8 - wt) + 4) >> 3) as Pel;
+        }
+    }
+}
+
+/// Section 9.8.3.4.3: Luma AWP weighted prediction blending (`(P0*w + P1*(8-w) + 4) >> 3`).
+pub fn awp_blend_luma(
+    pred0: &[Pel],
+    s0: usize,
+    pred1: &[Pel],
+    s1: usize,
+    dst: &mut [Pel],
+    ds: usize,
+    weights_y: &[u8],
+    w: usize,
+    h: usize,
+) {
+    awp_blend_plane(pred0, s0, pred1, s1, dst, ds, weights_y, w, h);
+}
+
+/// Section 9.8.3.4.3: Chroma AWP weighted prediction blending (`(P0*w + P1*(8-w) + 4) >> 3`).
+pub fn awp_blend_chroma(
+    pred0: &[Pel],
+    s0: usize,
+    pred1: &[Pel],
+    s1: usize,
+    dst: &mut [Pel],
+    ds: usize,
+    weights_uv: &[u8],
+    cw: usize,
+    ch: usize,
+) {
+    awp_blend_plane(pred0, s0, pred1, s1, dst, ds, weights_uv, cw, ch);
+}
+
+/* =========================================================================
+ * Affine Motion Compensation (1/16-pel Luma, 1/32-pel Chroma, Subblocks)
+ * ========================================================================= */
+
+/// Section 9.8.2.5.4 (Table 112): 8-tap 1/16-pel luma interpolation (`mv16` in 1/16-pel units).
+#[allow(clippy::too_many_arguments)]
+pub fn mc_luma_16pel(
+    ref_pic: &Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv16: [i32; 2],
+    bit_depth: i32,
+    dst: &mut [Pel],
+    dst_stride: usize,
+    tmp_mc: &mut [i32],
+) {
+    let fx = ((x as i32) << 4) + mv16[0];
+    let fy = ((y as i32) << 4) + mv16[1];
+    let ix = fx >> 4;
+    let iy = fy >> 4;
+    let dx = (fx & 15) as usize;
+    let dy = (fy & 15) as usize;
+
+    let src = &ref_pic.y_buf;
+    let origin = ref_pic.y_origin;
+    let src_stride = ref_pic.stride_y;
+    let ref_w = ref_pic.coded_w as i32;
+    let ref_h = ref_pic.coded_h as i32;
+    let max_pel = (1i32 << bit_depth) - 1;
+    let margin = ref_pic.margin_y as i32;
+
+    if dx == 0 && dy == 0 {
+        if ix >= -margin
+            && ix + (w as i32) <= ref_w + margin
+            && iy >= -margin
+            && iy + (h as i32) <= ref_h + margin
+        {
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin) as usize;
+            for j in 0..h {
+                let s0 = (base_y + j) * src_stride + base_x;
+                let d0 = j * dst_stride;
+                dst[d0..d0 + w].copy_from_slice(&src[s0..s0 + w]);
+            }
+        } else {
+            for j in 0..h {
+                let ry = clip3(0, ref_h - 1, iy + j as i32) as usize;
+                let row_off = origin + ry * src_stride;
+                let dst_off = j * dst_stride;
+                for i in 0..w {
+                    let rx = clip3(0, ref_w - 1, ix + i as i32) as usize;
+                    dst[dst_off + i] = src[row_off + rx];
+                }
+            }
+        }
+        return;
+    }
+
+    let safe_in_buf = (ix - 3 >= -margin)
+        && (ix + (w as i32) + 3 < ref_w + margin)
+        && (iy - 3 >= -margin)
+        && (iy + (h as i32) + 3 < ref_h + margin);
+
+    if dy == 0 {
+        let f = &AVS3_LUMA_FILTER_16[dx];
+        if safe_in_buf {
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin) as usize;
+            for j in 0..h {
+                let row_off = (base_y + j) * src_stride + base_x;
+                let dst_off = j * dst_stride;
+                for i in 0..w {
+                    let s = row_off + i - 3;
+                    let sum = f[0] * (src[s] as i32)
+                        + f[1] * (src[s + 1] as i32)
+                        + f[2] * (src[s + 2] as i32)
+                        + f[3] * (src[s + 3] as i32)
+                        + f[4] * (src[s + 4] as i32)
+                        + f[5] * (src[s + 5] as i32)
+                        + f[6] * (src[s + 6] as i32)
+                        + f[7] * (src[s + 7] as i32);
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        } else {
+            for j in 0..h {
+                let ry = clip3(0, ref_h - 1, iy + j as i32) as usize;
+                let row_off = origin + ry * src_stride;
+                let dst_off = j * dst_stride;
+                for i in 0..w {
+                    let mut sum = 0i32;
+                    for (k, &fk) in f.iter().enumerate() {
+                        let rx = clip3(0, ref_w - 1, ix + i as i32 + k as i32 - 3) as usize;
+                        sum += fk * (src[row_off + rx] as i32);
+                    }
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        }
+        return;
+    }
+
+    if dx == 0 {
+        let f = &AVS3_LUMA_FILTER_16[dy];
+        if safe_in_buf {
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin - 3) as usize;
+            for j in 0..h {
+                let dst_off = j * dst_stride;
+                let r0 = (base_y + j) * src_stride + base_x;
+                for i in 0..w {
+                    let p = r0 + i;
+                    let sum = f[0] * (src[p] as i32)
+                        + f[1] * (src[p + src_stride] as i32)
+                        + f[2] * (src[p + 2 * src_stride] as i32)
+                        + f[3] * (src[p + 3 * src_stride] as i32)
+                        + f[4] * (src[p + 4 * src_stride] as i32)
+                        + f[5] * (src[p + 5 * src_stride] as i32)
+                        + f[6] * (src[p + 6 * src_stride] as i32)
+                        + f[7] * (src[p + 7 * src_stride] as i32);
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        } else {
+            for j in 0..h {
+                let dst_off = j * dst_stride;
+                let mut rys = [0usize; 8];
+                for k in 0..8 {
+                    rys[k] = origin
+                        + (clip3(0, ref_h - 1, iy + j as i32 + k as i32 - 3) as usize) * src_stride;
+                }
+                for i in 0..w {
+                    let rx = clip3(0, ref_w - 1, ix + i as i32) as usize;
+                    let mut sum = 0i32;
+                    for k in 0..8 {
+                        sum += f[k] * (src[rys[k] + rx] as i32);
+                    }
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        }
+        return;
+    }
+
+    let fh = &AVS3_LUMA_FILTER_16[dx];
+    let fv = &AVS3_LUMA_FILTER_16[dy];
+    let tmp_h = h + 7;
+    let tmp = &mut tmp_mc[..tmp_h * w];
+    let shift1 = bit_depth - 8;
+    let offset1 = (1i32 << shift1) >> 1;
+    let shift2 = 20 - bit_depth;
+    let offset2 = 1i32 << (19 - bit_depth);
+
+    if safe_in_buf {
+        let base_x = (ix + margin) as usize;
+        let base_y = (iy + margin - 3) as usize;
+        for j in 0..tmp_h {
+            let row_off = (base_y + j) * src_stride + base_x;
+            let trow = j * w;
+            for i in 0..w {
+                let s = row_off + i - 3;
+                let sum = fh[0] * (src[s] as i32)
+                    + fh[1] * (src[s + 1] as i32)
+                    + fh[2] * (src[s + 2] as i32)
+                    + fh[3] * (src[s + 3] as i32)
+                    + fh[4] * (src[s + 4] as i32)
+                    + fh[5] * (src[s + 5] as i32)
+                    + fh[6] * (src[s + 6] as i32)
+                    + fh[7] * (src[s + 7] as i32);
+                tmp[trow + i] = (sum + offset1) >> shift1;
+            }
+        }
+    } else {
+        for j in 0..tmp_h {
+            let ry = clip3(0, ref_h - 1, iy + j as i32 - 3) as usize;
+            let row_off = origin + ry * src_stride;
+            let trow = j * w;
+            for i in 0..w {
+                let mut sum = 0i32;
+                for (k, &fk) in fh.iter().enumerate() {
+                    let rx = clip3(0, ref_w - 1, ix + i as i32 + k as i32 - 3) as usize;
+                    sum += fk * (src[row_off + rx] as i32);
+                }
+                tmp[trow + i] = (sum + offset1) >> shift1;
+            }
+        }
+    }
+
+    for j in 0..h {
+        let dst_off = j * dst_stride;
+        let tbase = j * w;
+        for i in 0..w {
+            let t = tbase + i;
+            let sum = fv[0] * tmp[t]
+                + fv[1] * tmp[t + w]
+                + fv[2] * tmp[t + 2 * w]
+                + fv[3] * tmp[t + 3 * w]
+                + fv[4] * tmp[t + 4 * w]
+                + fv[5] * tmp[t + 5 * w]
+                + fv[6] * tmp[t + 6 * w]
+                + fv[7] * tmp[t + 7 * w];
+            dst[dst_off + i] = clip3(0, max_pel, (sum + offset2) >> shift2) as Pel;
+        }
+    }
+}
+
+/// Section 9.8.2.6.3 (Table 114): 4-tap 1/32-pel chroma interpolation (`mv32` in 1/32-pel chroma units).
+#[allow(clippy::too_many_arguments)]
+pub fn mc_chroma_32pel(
+    ref_pic: &Avs3Pic,
+    comp: usize,
+    x_luma: usize,
+    y_luma: usize,
+    w_luma: usize,
+    h_luma: usize,
+    mv32: [i32; 2],
+    bit_depth: i32,
+    dst: &mut [Pel],
+    dst_stride: usize,
+    tmp_mc: &mut [i32],
+) {
+    let cw = w_luma >> 1;
+    let ch = h_luma >> 1;
+    let fx = ((x_luma as i32) << 4) + mv32[0];
+    let fy = ((y_luma as i32) << 4) + mv32[1];
+    let ix = fx >> 5;
+    let iy = fy >> 5;
+    let dx = (fx & 31) as usize;
+    let dy = (fy & 31) as usize;
+
+    let (src, origin, src_stride) = ref_pic.plane_buf(comp);
+    let ref_cw = (ref_pic.coded_w >> 1) as i32;
+    let ref_ch = (ref_pic.coded_h >> 1) as i32;
+    let margin = ref_pic.margin_c as i32;
+    let max_pel = (1i32 << bit_depth) - 1;
+
+    if dx == 0 && dy == 0 {
+        if ix >= -margin
+            && ix + (cw as i32) <= ref_cw + margin
+            && iy >= -margin
+            && iy + (ch as i32) <= ref_ch + margin
+        {
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin) as usize;
+            for j in 0..ch {
+                let s0 = (base_y + j) * src_stride + base_x;
+                let d0 = j * dst_stride;
+                dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
+            }
+        } else {
+            for j in 0..ch {
+                let ry = clip3(0, ref_ch - 1, iy + j as i32) as usize;
+                let row_off = origin + ry * src_stride;
+                let dst_off = j * dst_stride;
+                for i in 0..cw {
+                    let rx = clip3(0, ref_cw - 1, ix + i as i32) as usize;
+                    dst[dst_off + i] = src[row_off + rx];
+                }
+            }
+        }
+        return;
+    }
+
+    let safe_in_buf = (ix - 1 >= -margin)
+        && (ix + (cw as i32) + 1 < ref_cw + margin)
+        && (iy - 1 >= -margin)
+        && (iy + (ch as i32) + 1 < ref_ch + margin);
+
+    if dy == 0 {
+        let f = &AVS3_CHROMA_FILTER_32[dx];
+        if safe_in_buf {
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin) as usize;
+            for j in 0..ch {
+                let row_off = (base_y + j) * src_stride + base_x;
+                let dst_off = j * dst_stride;
+                for i in 0..cw {
+                    let s = row_off + i - 1;
+                    let sum = f[0] * (src[s] as i32)
+                        + f[1] * (src[s + 1] as i32)
+                        + f[2] * (src[s + 2] as i32)
+                        + f[3] * (src[s + 3] as i32);
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        } else {
+            for j in 0..ch {
+                let ry = clip3(0, ref_ch - 1, iy + j as i32) as usize;
+                let row_off = origin + ry * src_stride;
+                let dst_off = j * dst_stride;
+                for i in 0..cw {
+                    let x0 = clip3(0, ref_cw - 1, ix + i as i32 - 1) as usize;
+                    let x1 = clip3(0, ref_cw - 1, ix + i as i32) as usize;
+                    let x2 = clip3(0, ref_cw - 1, ix + i as i32 + 1) as usize;
+                    let x3 = clip3(0, ref_cw - 1, ix + i as i32 + 2) as usize;
+                    let sum = f[0] * (src[row_off + x0] as i32)
+                        + f[1] * (src[row_off + x1] as i32)
+                        + f[2] * (src[row_off + x2] as i32)
+                        + f[3] * (src[row_off + x3] as i32);
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        }
+        return;
+    }
+
+    if dx == 0 {
+        let f = &AVS3_CHROMA_FILTER_32[dy];
+        let s = src_stride;
+        if safe_in_buf {
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin - 1) as usize;
+            for j in 0..ch {
+                let dst_off = j * dst_stride;
+                let r0 = (base_y + j) * s + base_x;
+                for i in 0..cw {
+                    let p = r0 + i;
+                    let sum = f[0] * (src[p] as i32)
+                        + f[1] * (src[p + s] as i32)
+                        + f[2] * (src[p + 2 * s] as i32)
+                        + f[3] * (src[p + 3 * s] as i32);
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        } else {
+            for j in 0..ch {
+                let dst_off = j * dst_stride;
+                let r0 = origin + (clip3(0, ref_ch - 1, iy + j as i32 - 1) as usize) * s;
+                let r1 = origin + (clip3(0, ref_ch - 1, iy + j as i32) as usize) * s;
+                let r2 = origin + (clip3(0, ref_ch - 1, iy + j as i32 + 1) as usize) * s;
+                let r3 = origin + (clip3(0, ref_ch - 1, iy + j as i32 + 2) as usize) * s;
+                for i in 0..cw {
+                    let rx = clip3(0, ref_cw - 1, ix + i as i32) as usize;
+                    let sum = f[0] * (src[r0 + rx] as i32)
+                        + f[1] * (src[r1 + rx] as i32)
+                        + f[2] * (src[r2 + rx] as i32)
+                        + f[3] * (src[r3 + rx] as i32);
+                    dst[dst_off + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+                }
+            }
+        }
+        return;
+    }
+
+    let fh = &AVS3_CHROMA_FILTER_32[dx];
+    let fv = &AVS3_CHROMA_FILTER_32[dy];
+    let tmp_h = ch + 3;
+    let tmp = &mut tmp_mc[..tmp_h * cw];
+    let shift1 = bit_depth - 8;
+    let offset1 = (1i32 << shift1) >> 1;
+    let shift2 = 20 - bit_depth;
+    let offset2 = 1i32 << (19 - bit_depth);
+
+    if safe_in_buf {
+        let base_x = (ix + margin) as usize;
+        let base_y = (iy + margin - 1) as usize;
+        for j in 0..tmp_h {
+            let row_off = (base_y + j) * src_stride + base_x;
+            let trow = j * cw;
+            for i in 0..cw {
+                let s = row_off + i - 1;
+                let sum = fh[0] * (src[s] as i32)
+                    + fh[1] * (src[s + 1] as i32)
+                    + fh[2] * (src[s + 2] as i32)
+                    + fh[3] * (src[s + 3] as i32);
+                tmp[trow + i] = (sum + offset1) >> shift1;
+            }
+        }
+    } else {
+        for j in 0..tmp_h {
+            let ry = clip3(0, ref_ch - 1, iy + j as i32 - 1) as usize;
+            let row_off = origin + ry * src_stride;
+            let trow = j * cw;
+            for i in 0..cw {
+                let x0 = clip3(0, ref_cw - 1, ix + i as i32 - 1) as usize;
+                let x1 = clip3(0, ref_cw - 1, ix + i as i32) as usize;
+                let x2 = clip3(0, ref_cw - 1, ix + i as i32 + 1) as usize;
+                let x3 = clip3(0, ref_cw - 1, ix + i as i32 + 2) as usize;
+                let sum = fh[0] * (src[row_off + x0] as i32)
+                    + fh[1] * (src[row_off + x1] as i32)
+                    + fh[2] * (src[row_off + x2] as i32)
+                    + fh[3] * (src[row_off + x3] as i32);
+                tmp[trow + i] = (sum + offset1) >> shift1;
+            }
+        }
+    }
+
+    for j in 0..ch {
+        let dst_off = j * dst_stride;
+        let tbase = j * cw;
+        for i in 0..cw {
+            let t = tbase + i;
+            let sum = fv[0] * tmp[t]
+                + fv[1] * tmp[t + cw]
+                + fv[2] * tmp[t + 2 * cw]
+                + fv[3] * tmp[t + 3 * cw];
+            dst[dst_off + i] = clip3(0, max_pel, (sum + offset2) >> shift2) as Pel;
+        }
+    }
+}
+
+/// Section 9.8.2.1 & 9.8.2.3.2: Affine subblock motion compensation for Y/U/V.
+/// `subblock_size` is 4 (`!BI && affine_subblock_size_flag == 0`) or 8 (`BI || flag == 1`).
+/// `mv_l0` / `mv_l1` store 1/16-pel MVs row-major `[j * (w/sub) + i]`.
+#[allow(clippy::too_many_arguments)]
+pub fn mc_affine_block(
+    dpb: &Dpb,
+    x_e: usize,
+    y_e: usize,
+    w: usize,
+    h: usize,
+    inter_dir: InterDir,
+    ref_idx: [i8; 2],
+    subblock_size: usize,
+    mv_l0: &[[i32; 2]],
+    mv_l1: &[[i32; 2]],
+    bit_depth: i32,
+    mut pred_y: Option<(&mut [Pel], usize)>,
+    mut pred_u: Option<(&mut [Pel], usize)>,
+    mut pred_v: Option<(&mut [Pel], usize)>,
+    scratch: &mut MeScratch,
+) {
+    let sb = if inter_dir == InterDir::Bi {
+        8usize
+    } else {
+        subblock_size
+    };
+    let sub_w_num = w / sb;
+    let sub_h_num = h / sb;
+
+    // Luma subblocks
+    if let Some((py, sy_stride)) = pred_y.as_mut() {
+        let sb_area = sb * sb;
+        for j in 0..sub_h_num {
+            for i in 0..sub_w_num {
+                let idx = j * sub_w_num + i;
+                let sx = x_e + i * sb;
+                let sy = y_e + j * sb;
+                let dst_off = (j * sb) * *sy_stride + i * sb;
+                match inter_dir {
+                    InterDir::L0 => {
+                        let ref0 = dpb.ref_pic(0, ref_idx[0] as usize).expect("ref0");
+                        mc_luma_16pel(
+                            ref0,
+                            sx,
+                            sy,
+                            sb,
+                            sb,
+                            mv_l0[idx],
+                            bit_depth,
+                            &mut py[dst_off..],
+                            *sy_stride,
+                            &mut scratch.tmp_mc,
+                        );
+                    }
+                    InterDir::L1 => {
+                        let ref1 = dpb.ref_pic(1, ref_idx[1] as usize).expect("ref1");
+                        mc_luma_16pel(
+                            ref1,
+                            sx,
+                            sy,
+                            sb,
+                            sb,
+                            mv_l1[idx],
+                            bit_depth,
+                            &mut py[dst_off..],
+                            *sy_stride,
+                            &mut scratch.tmp_mc,
+                        );
+                    }
+                    InterDir::Bi => {
+                        let ref0 = dpb.ref_pic(0, ref_idx[0] as usize).expect("ref0");
+                        let ref1 = dpb.ref_pic(1, ref_idx[1] as usize).expect("ref1");
+                        let buf1 = &mut scratch.cand_buf[..sb_area];
+                        mc_luma_16pel(
+                            ref0,
+                            sx,
+                            sy,
+                            sb,
+                            sb,
+                            mv_l0[idx],
+                            bit_depth,
+                            &mut py[dst_off..],
+                            *sy_stride,
+                            &mut scratch.tmp_mc,
+                        );
+                        mc_luma_16pel(
+                            ref1,
+                            sx,
+                            sy,
+                            sb,
+                            sb,
+                            mv_l1[idx],
+                            bit_depth,
+                            buf1,
+                            sb,
+                            &mut scratch.tmp_mc,
+                        );
+                        bi_pred_avg(&mut py[dst_off..], *sy_stride, buf1, sb, sb, sb);
+                    }
+                }
+            }
+        }
+    }
+
+    // Chroma subblocks (Section 9.8.2.1 b): 4x4 chroma when sb=8; 4x4 chroma using averaged 2x2 MVs when sb=4)
+    if pred_u.is_none() && pred_v.is_none() {
+        return;
+    }
+    let avg4 = |mvs: &[[i32; 2]], ti: usize, tj: usize| -> [i32; 2] {
+        let m00 = mvs[tj * sub_w_num + ti];
+        let m10 = mvs[tj * sub_w_num + ti + 1];
+        let m01 = mvs[(tj + 1) * sub_w_num + ti];
+        let m11 = mvs[(tj + 1) * sub_w_num + ti + 1];
+        [
+            (m00[0] + m10[0] + m01[0] + m11[0] + 2) >> 2,
+            (m00[1] + m10[1] + m01[1] + m11[1] + 2) >> 2,
+        ]
+    };
+
+    let c_step_sub = if sb == 8 { 1usize } else { 2usize };
+    let sw_luma = sb * c_step_sub; // always 8 -> 4x4 chroma
+    let sh_luma = sb * c_step_sub;
+    let cw_sub = sw_luma >> 1;
+    let ch_sub = sh_luma >> 1;
+    let c_area = cw_sub * ch_sub;
+
+    for tj in (0..sub_h_num).step_by(c_step_sub) {
+        for ti in (0..sub_w_num).step_by(c_step_sub) {
+            let sx = x_e + ti * sb;
+            let sy = y_e + tj * sb;
+            let cx_off = (ti * sb) >> 1;
+            let cy_off = (tj * sb) >> 1;
+            let (mvc0, mvc1) = if sb == 8 {
+                let idx = tj * sub_w_num + ti;
+                (
+                    if inter_dir != InterDir::L1 { mv_l0[idx] } else { [0, 0] },
+                    if inter_dir != InterDir::L0 { mv_l1[idx] } else { [0, 0] },
+                )
+            } else {
+                (
+                    if inter_dir != InterDir::L1 {
+                        avg4(mv_l0, ti, tj)
+                    } else {
+                        [0, 0]
+                    },
+                    if inter_dir != InterDir::L0 {
+                        avg4(mv_l1, ti, tj)
+                    } else {
+                        [0, 0]
+                    },
+                )
+            };
+
+            let mut run_chroma_comp = |comp: usize, pc: &mut [Pel], sc_stride: usize| {
+                let dst_off = cy_off * sc_stride + cx_off;
+                match inter_dir {
+                    InterDir::L0 => {
+                        let ref0 = dpb.ref_pic(0, ref_idx[0] as usize).expect("ref0");
+                        mc_chroma_32pel(
+                            ref0,
+                            comp,
+                            sx,
+                            sy,
+                            sw_luma,
+                            sh_luma,
+                            mvc0,
+                            bit_depth,
+                            &mut pc[dst_off..],
+                            sc_stride,
+                            &mut scratch.tmp_mc,
+                        );
+                    }
+                    InterDir::L1 => {
+                        let ref1 = dpb.ref_pic(1, ref_idx[1] as usize).expect("ref1");
+                        mc_chroma_32pel(
+                            ref1,
+                            comp,
+                            sx,
+                            sy,
+                            sw_luma,
+                            sh_luma,
+                            mvc1,
+                            bit_depth,
+                            &mut pc[dst_off..],
+                            sc_stride,
+                            &mut scratch.tmp_mc,
+                        );
+                    }
+                    InterDir::Bi => {
+                        let ref0 = dpb.ref_pic(0, ref_idx[0] as usize).expect("ref0");
+                        let ref1 = dpb.ref_pic(1, ref_idx[1] as usize).expect("ref1");
+                        let cbuf1 = &mut scratch.cand_buf[..c_area];
+                        mc_chroma_32pel(
+                            ref0,
+                            comp,
+                            sx,
+                            sy,
+                            sw_luma,
+                            sh_luma,
+                            mvc0,
+                            bit_depth,
+                            &mut pc[dst_off..],
+                            sc_stride,
+                            &mut scratch.tmp_mc,
+                        );
+                        mc_chroma_32pel(
+                            ref1,
+                            comp,
+                            sx,
+                            sy,
+                            sw_luma,
+                            sh_luma,
+                            mvc1,
+                            bit_depth,
+                            cbuf1,
+                            cw_sub,
+                            &mut scratch.tmp_mc,
+                        );
+                        bi_pred_avg(&mut pc[dst_off..], sc_stride, cbuf1, cw_sub, cw_sub, ch_sub);
+                    }
+                }
+            };
+            if let Some((pu, su)) = pred_u.as_mut() {
+                run_chroma_comp(COMP_U, pu, *su);
+            }
+            if let Some((pv, sv)) = pred_v.as_mut() {
+                run_chroma_comp(COMP_V, pv, *sv);
+            }
+        }
+    }
+}
+
+/* =========================================================================
  * Fast Motion Estimation (Diamond Integer + Preset Subpel Refinement)
  * ========================================================================= */
 
@@ -1468,6 +2272,166 @@ pub fn me_refine_bi(
     )
 }
 
+/// Zero-allocation joint Symmetric MVD (SMVD) bi-prediction search for B-frames
+/// (`ref_idx = [0, 0]`, `mvd1 = Clip3(-32768, 32767, -mvd0)` under active `amvr_idx`).
+/// Returns `Some((mv0, mv1, best_cost))` if at least one PIR-legal symmetric pair exists.
+#[allow(clippy::too_many_arguments)]
+pub fn me_search_smvd_fast(
+    orig_pic: &Avs3Pic,
+    ref0: &Avs3Pic,
+    ref1: &Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mvp0: Mv,
+    mvp1: Mv,
+    amvr_idx: u8,
+    seed_mvds: &[(i32, i32)],
+    bit_depth: i32,
+    lambda_mv: f64,
+    refine_iters: usize,
+    max_ref_x: Option<i32>,
+    scratch: &mut MeScratch,
+) -> Option<(Mv, Mv, u64)> {
+    let area = w * h;
+    let amvr = amvr_idx.min(4);
+
+    let eval_q = |qx: i32, qy: i32, sc: &mut MeScratch| -> Option<(Mv, Mv, u64)> {
+        let dx0 = clip3(-32768, 32767, qx);
+        let dy0 = clip3(-32768, 32767, qy);
+        let dx1 = clip3(-32768, 32767, -dx0);
+        let dy1 = clip3(-32768, 32767, -dy0);
+        let mv0 = Mv::new(
+            clip3(-32768, 32767, mvp0.x as i32 + (dx0 << amvr)) as i16,
+            clip3(-32768, 32767, mvp0.y as i32 + (dy0 << amvr)) as i16,
+        );
+        let mv1 = Mv::new(
+            clip3(-32768, 32767, mvp1.x as i32 + (dx1 << amvr)) as i16,
+            clip3(-32768, 32767, mvp1.y as i32 + (dy1 << amvr)) as i16,
+        );
+        if !mv_respects_max_ref_x(x, w, mv0, max_ref_x)
+            || !mv_respects_max_ref_x(x, w, mv1, max_ref_x)
+        {
+            return None;
+        }
+        mc_luma_uni_with_tmp(
+            ref0,
+            x,
+            y,
+            w,
+            h,
+            mv0,
+            bit_depth,
+            &mut sc.pred0[..area],
+            w,
+            &mut sc.tmp_mc,
+        );
+        mc_luma_uni_with_tmp(
+            ref1,
+            x,
+            y,
+            w,
+            h,
+            mv1,
+            bit_depth,
+            &mut sc.pred1[..area],
+            w,
+            &mut sc.tmp_mc,
+        );
+        let sad = bi_pred_sad_scratch(
+            orig_pic,
+            x,
+            y,
+            &sc.pred0[..area],
+            &sc.pred1[..area],
+            w,
+            h,
+            &mut sc.bi_tmp[..area],
+        );
+        let bits = estimate_mvd_bits_comp(dx0) + estimate_mvd_bits_comp(dy0);
+        let rate = (lambda_mv * (bits as f64) + 0.5) as u64;
+        Some((mv0, mv1, sad + rate))
+    };
+
+    let mut tested = [(0i32, 0i32); 12];
+    let mut n_tested = 0usize;
+    let mut best: Option<(i32, i32, Mv, Mv, u64)> = None;
+
+    let mut try_seed = |qx: i32, qy: i32| {
+        let qx = clip3(-32768, 32767, qx);
+        let qy = clip3(-32768, 32767, qy);
+        if tested[..n_tested].iter().any(|&(tx, ty)| tx == qx && ty == qy) {
+            return;
+        }
+        if n_tested < tested.len() {
+            tested[n_tested] = (qx, qy);
+            n_tested += 1;
+        }
+        if let Some((mv0, mv1, cost)) = eval_q(qx, qy, scratch) {
+            if best.is_none_or(|b| cost < b.4) {
+                best = Some((qx, qy, mv0, mv1, cost));
+            }
+        }
+    };
+
+    try_seed(0, 0);
+    for &(sx, sy) in seed_mvds {
+        try_seed(sx, sy);
+    }
+
+    let (mut best_qx, mut best_qy, mut best_mv0, mut best_mv1, mut best_cost) = best?;
+
+    if refine_iters > 0 {
+        const STEPS_0_FULL: [i32; 3] = [4, 2, 1];
+        const STEPS_0_FAST: [i32; 2] = [2, 1];
+        const STEPS_1: [i32; 2] = [2, 1];
+        const STEPS_COARSE: [i32; 1] = [1];
+        const D4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+        let steps: &[i32] = if amvr == 0 {
+            if refine_iters >= 2 {
+                &STEPS_0_FULL
+            } else {
+                &STEPS_0_FAST
+            }
+        } else if amvr == 1 {
+            &STEPS_1
+        } else {
+            &STEPS_COARSE
+        };
+
+        for &st in steps {
+            let mut it = 0usize;
+            while it < refine_iters.min(3) {
+                it += 1;
+                let cx = best_qx;
+                let cy = best_qy;
+                let mut improved = false;
+                for &(ox, oy) in &D4 {
+                    let nx = cx + ox * st;
+                    let ny = cy + oy * st;
+                    if let Some((mv0, mv1, cost)) = eval_q(nx, ny, scratch) {
+                        if cost < best_cost {
+                            best_qx = nx;
+                            best_qy = ny;
+                            best_mv0 = mv0;
+                            best_mv1 = mv1;
+                            best_cost = cost;
+                            improved = true;
+                        }
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+    }
+
+    Some((best_mv0, best_mv1, best_cost))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1623,5 +2587,202 @@ mod tests {
         assert_eq!(mv_s1, mv_s0);
         assert_eq!(c_s1, c_s0);
         assert_eq!(mv_s1, Mv::new(20 * 4, 12 * 4));
+    }
+
+    #[test]
+    fn test_awp_weights_and_blend() {
+        for &(w, h) in &[(8usize, 8usize), (16, 32), (64, 64)] {
+            for &pic_type in &[PicType::B, PicType::P] {
+                for &refine in &[0u8, 1u8] {
+                    for idx in 0u8..56 {
+                        let (wy, wuv) = awp_derive_weights(idx, w, h, pic_type, refine);
+                        assert_eq!(wy.len(), w * h);
+                        assert_eq!(wuv.len(), (w >> 1) * (h >> 1));
+                        assert!(wy.iter().all(|&v| v <= 8));
+                        assert!(wuv.iter().all(|&v| v <= 8));
+                    }
+                }
+            }
+        }
+
+        // Verify chroma P vs B sampling and blending formula
+        let (wy_b, wuv_b) = awp_derive_weights(24, 16, 16, PicType::B, 0);
+        for cy in 0..8 {
+            for cx in 0..8 {
+                assert_eq!(wuv_b[cy * 8 + cx], wy_b[(cy * 2) * 16 + (cx * 2)]);
+            }
+        }
+        let (wy_p, wuv_p) = awp_derive_weights(25, 16, 16, PicType::P, 0);
+        for cy in 0..8 {
+            for cx in 0..8 {
+                assert_eq!(wuv_p[cy * 8 + cx], wy_p[((cy >> 2) << 3) * 16 + ((cx >> 2) << 3)]);
+            }
+        }
+        // P-picture uses Table 99 threshold (`tP >= fP_t99`, i.e., refine=1 fP with shift=3):
+        // 8x8 AwpIndex=32 (step=+1, area=0, angle=0): fP=17 -> at (x=4, y=4), bx=12,by=12,tP=24 -> w=8;
+        // at (x=0, y=4), bx=4,by=12,tP=16 < 17 -> w=0!
+        let (wy_p8, _) = awp_derive_weights(32, 8, 8, PicType::P, 0);
+        assert_eq!(wy_p8[4 * 8], 0);
+        assert_eq!(wy_p8[4 * 8 + 4], 8);
+
+        let p0 = vec![100 as Pel; 16 * 16];
+        let p1 = vec![200 as Pel; 16 * 16];
+        let mut dst = vec![0 as Pel; 16 * 16];
+        awp_blend_luma(&p0, 16, &p1, 16, &mut dst, 16, &wy_b, 16, 16);
+        for i in 0..256 {
+            let wt = i32::from(wy_b[i]);
+            assert_eq!(i32::from(dst[i]), (100 * wt + 200 * (8 - wt) + 4) >> 3);
+        }
+    }
+
+    #[test]
+    fn test_affine_mc_16pel_32pel_and_subblocks() {
+        for &bd in &[8i32, 10i32] {
+            let max_pel = (1i32 << bd) - 1;
+            let shift = bd - 8;
+            let mut ref_pic = Avs3Pic::new(96, 96, 64, bd, false);
+            for y in 0..96 {
+                let row = ref_pic.y_row_mut(y as isize);
+                for x in 0..96 {
+                    row[x] = ((((x * 7 + y * 11 + 17) & 255) as i32) << shift).min(max_pel) as Pel;
+                }
+            }
+            for cy in 0..48 {
+                let ur = ref_pic.u_row_mut(cy as isize);
+                for cx in 0..48 {
+                    ur[cx] =
+                        ((((cx * 13 + cy * 5 + 31) & 255) as i32) << shift).min(max_pel) as Pel;
+                }
+                let vr = ref_pic.v_row_mut(cy as isize);
+                for cx in 0..48 {
+                    vr[cx] =
+                        ((((cx * 9 + cy * 17 + 71) & 255) as i32) << shift).min(max_pel) as Pel;
+                }
+            }
+            pic_pad_border(&mut ref_pic);
+
+            let mut scratch = MeScratch::new();
+            let mut out16 = vec![0 as Pel; 16 * 16];
+            let mut out4 = vec![0 as Pel; 16 * 16];
+            // Exact match between 1/16-pel and 1/4-pel at integer (0) and half-pel (2*4=8) multiples
+            for &qpel in &[0i16, 2, -4, 6] {
+                let mv4 = Mv::new(qpel, qpel);
+                let mv16 = [i32::from(qpel) * 4, i32::from(qpel) * 4];
+                mc_luma_uni_with_tmp(
+                    &ref_pic, 16, 16, 16, 16, mv4, bd, &mut out4, 16, &mut scratch.tmp_mc,
+                );
+                mc_luma_16pel(
+                    &ref_pic, 16, 16, 16, 16, mv16, bd, &mut out16, 16, &mut scratch.tmp_mc,
+                );
+                assert_eq!(out16, out4, "1/16 vs 1/4 luma mismatch bd={bd} qpel={qpel}");
+            }
+
+            // Exact match between 1/32-pel and 1/8-pel chroma at 0 and half-pel (4*4=16) multiples
+            let mut c32 = vec![0 as Pel; 8 * 8];
+            let mut c8 = vec![0 as Pel; 8 * 8];
+            for &epel in &[0i16, 4, -8, 12] {
+                let mv8 = Mv::new(epel, epel);
+                let mv32 = [i32::from(epel) * 4, i32::from(epel) * 4];
+                mc_chroma_uni_with_tmp(
+                    &ref_pic, COMP_U, 16, 16, 16, 16, mv8, bd, &mut c8, 8, &mut scratch.tmp_mc,
+                );
+                mc_chroma_32pel(
+                    &ref_pic, COMP_U, 16, 16, 16, 16, mv32, bd, &mut c32, 8, &mut scratch.tmp_mc,
+                );
+                assert_eq!(c32, c8, "1/32 vs 1/8 chroma mismatch bd={bd} epel={epel}");
+            }
+
+            // Verify all 16x16 luma and 32x32 chroma fractional offsets execute cleanly
+            for dy in [0, 3, 8, 13] {
+                for dx in [0, 5, 8, 14] {
+                    mc_luma_16pel(
+                        &ref_pic, 0, 0, 8, 8, [-16 + dx, -16 + dy], bd, &mut out16, 8,
+                        &mut scratch.tmp_mc,
+                    );
+                    assert!(out16[..64].iter().all(|&p| i32::from(p) <= max_pel));
+                }
+            }
+            for dy in [0, 7, 16, 29] {
+                for dx in [0, 11, 16, 31] {
+                    mc_chroma_32pel(
+                        &ref_pic, COMP_V, 0, 0, 8, 8, [-32 + dx, -32 + dy], bd, &mut c32, 4,
+                        &mut scratch.tmp_mc,
+                    );
+                    assert!(c32[..16].iter().all(|&p| i32::from(p) <= max_pel));
+                }
+            }
+
+            // Verify mc_affine_block 4x4 subblock uni-pred & 8x8 bi-pred chroma MV averaging
+            let mut dpb = Dpb::new(4);
+            ref_pic.in_use = true;
+            dpb.slots[0] = Some(ref_pic.clone());
+            dpb.ref_list[0][0] = Some(0);
+            dpb.ref_list[1][0] = Some(0);
+
+            let mvs4: Vec<[i32; 2]> = (0..16).map(|k| [k * 3 - 8, k * 2 + 5]).collect();
+            let mut aff_y = vec![0 as Pel; 16 * 16];
+            let mut aff_u = vec![0 as Pel; 8 * 8];
+            mc_affine_block(
+                &dpb,
+                16,
+                16,
+                16,
+                16,
+                InterDir::L0,
+                [0, -1],
+                4,
+                &mvs4,
+                &[],
+                bd,
+                Some((&mut aff_y, 16)),
+                Some((&mut aff_u, 8)),
+                None,
+                &mut scratch,
+            );
+            // Subblock (2,1) (offset x=8, y=4) must match direct mc_luma_16pel
+            let mut direct_sb = vec![0 as Pel; 4 * 4];
+            mc_luma_16pel(
+                &ref_pic, 24, 20, 4, 4, mvs4[1 * 4 + 2], bd, &mut direct_sb, 4, &mut scratch.tmp_mc,
+            );
+            for sy in 0..4 {
+                assert_eq!(&aff_y[(4 + sy) * 16 + 8..(4 + sy) * 16 + 12], &direct_sb[sy * 4..sy * 4 + 4]);
+            }
+            // Chroma 4x4 top-right group (ti=2, tj=0) uses averaged MVs [2,3,6,7]
+            let avg_mv = [
+                (mvs4[2][0] + mvs4[3][0] + mvs4[6][0] + mvs4[7][0] + 2) >> 2,
+                (mvs4[2][1] + mvs4[3][1] + mvs4[6][1] + mvs4[7][1] + 2) >> 2,
+            ];
+            let mut direct_c = vec![0 as Pel; 4 * 4];
+            mc_chroma_32pel(
+                &ref_pic, COMP_U, 24, 16, 8, 8, avg_mv, bd, &mut direct_c, 4, &mut scratch.tmp_mc,
+            );
+            for cy in 0..4 {
+                assert_eq!(&aff_u[cy * 8 + 4..cy * 8 + 8], &direct_c[cy * 4..cy * 4 + 4]);
+            }
+
+            // Bi-pred 8x8 subblock path
+            let mvs8_0 = vec![[4, 8], [12, 4], [8, 12], [0, 0]];
+            let mvs8_1 = vec![[-4, -8], [-8, 4], [4, -4], [0, 0]];
+            let mut bi_y = vec![0 as Pel; 16 * 16];
+            let mut bi_u = vec![0 as Pel; 8 * 8];
+            mc_affine_block(
+                &dpb,
+                16,
+                16,
+                16,
+                16,
+                InterDir::Bi,
+                [0, 0],
+                4, // BI forces 8x8 per 9.8.2.1
+                &mvs8_0,
+                &mvs8_1,
+                bd,
+                Some((&mut bi_y, 16)),
+                Some((&mut bi_u, 8)),
+                None,
+                &mut scratch,
+            );
+            assert_ne!(bi_y, aff_y);
+        }
     }
 }

@@ -8,12 +8,14 @@ use std::collections::VecDeque;
 
 use crate::bitstream::Bitstream;
 use crate::cabac_syntax::{
-    cabac_encode_cu, cabac_encode_intra_chroma_mode, cabac_encode_intra_luma_mode,
-    cabac_encode_lcu_end, cabac_encode_lcu_hdr, cabac_encode_split, child_size_occur4,
-    cudqp_on_node, get_allowed_splits, need_cons_pred_mode, sbt_dir, sbt_info_pack, sbt_is_enabled,
-    sbt_pos, sbt_quad, CudqpState,
+    awp_index_max_val, cabac_encode_cu, cabac_encode_intra_chroma_mode,
+    cabac_encode_intra_luma_mode, cabac_encode_lcu_end, cabac_encode_lcu_hdr,
+    cabac_encode_lcu_loop_filter_flags, cabac_encode_split, child_size_occur4, cudqp_on_node,
+    get_allowed_splits, need_cons_pred_mode, sbt_dir, sbt_info_pack, sbt_is_enabled, sbt_pos,
+    sbt_quad, smvd_apply_flag, CudqpState,
 };
 use crate::deblock::deblock_pic;
+use crate::loop_filter::{alf_encode_picture, esao_encode_picture};
 use crate::dpb::{
     dpb_build_rpl_ldp, dpb_build_rpl_rab, dpb_init, dpb_insert_pic, dpb_pop_output,
     dpb_take_free_slot, dpb_update_before_pic,
@@ -27,7 +29,9 @@ use crate::ibc::{
     is_ibc_bv_valid, IntraHmvpTable,
 };
 use crate::inter_mc::{
-    inter_pred_cu_scratch, me_refine_bi_fast, me_search_uni_fast, mv_respects_max_ref_x, MeScratch,
+    awp_blend_chroma, awp_blend_luma, awp_derive_weights_into, inter_pred_cu_scratch,
+    mc_affine_block, me_refine_bi_fast, me_search_smvd_fast, me_search_uni_fast,
+    mv_respects_max_ref_x, MeScratch,
 };
 use crate::intra_pred::{
     chroma_mode_to_syntax, derive_mpm, get_chroma_ref, get_luma_ref, pred_chroma_with_ref,
@@ -36,22 +40,28 @@ use crate::intra_pred::{
 use crate::maec::{MaecEncoder, MaecRdoState};
 use crate::md5::md5_pic_coded_u16;
 use crate::mvp::{
-    apply_umve_offset, derive_mvp, derive_mvp_with_amvr, derive_skip_direct_cand_at,
-    derive_skip_direct_cands, derive_umve_bases, derive_umve_cand, store_cu_motion, HmvpTable,
-    MotionCand,
+    affine_amvr_shift, apply_umve_offset, awp_effective_index, check_affine_cand_memory_access,
+    check_affine_memory_access, derive_affine_merge_cands, derive_affine_mvp,
+    derive_affine_subblock_mvs, derive_awp_cand_list, derive_mvp, derive_mvp_with_amvr,
+    derive_skip_direct_cand_at, derive_skip_direct_cands, derive_umve_bases, derive_umve_cand,
+    resolve_awp_pair, store_cu_motion, store_cu_motion_affine, store_cu_motion_awp, AwpMotion,
+    HmvpTable, MotionCand,
 };
 use crate::preset::{resolve_threads, Preset, PresetParams};
-use crate::quant::{dequant_block, quant_block, recon_block, satd, sse, sub_block, tq_block};
+use crate::quant::{
+    dequant_block, quant_block, quant_block_rdoq, recon_block, satd, sse, sub_block, tq_block,
+};
 use crate::rc::RateControl;
 use crate::simd::{sad_u16, sad_u8};
 use crate::tables::derive_chroma_qp;
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{
-    clip3, clip_pel, is_inter_mode, is_intra_like, rounding_shift, Avs3Cfg, Avs3PatchHdr, Avs3Pic,
-    Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, Dpb, EncStat, InterDir, Mv, Pel, PicType,
-    PredMode, Res, SplitMode, TreeComp, AVS3_MAX_LCU_SIZE, CHROMA_BI, CHROMA_DC, CHROMA_DM,
-    CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_L, CHROMA_TSCPM_LT, CHROMA_TSCPM_T, CHROMA_VER, COMP_U,
-    COMP_V, INTRA_BI, INTRA_DC, INTRA_HOR, INTRA_PCM, INTRA_PLANE, INTRA_VER, NUM_INTRA_MODES,
+    clip3, clip_pel, is_inter_mode, is_intra_like, rounding_shift, AlfPicParam, Avs3Cfg,
+    Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, Dpb, EncStat,
+    EsaoPicParam, InterDir, Mv, Pel, PicType, PredMode, Res, SplitMode, TreeComp,
+    AVS3_MAX_LCU_SIZE, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_L,
+    CHROMA_TSCPM_LT, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, INTRA_BI, INTRA_DC, INTRA_HOR,
+    INTRA_PCM, INTRA_PLANE, INTRA_VER, NUM_INTRA_MODES,
 };
 use crate::yuv_io::{pic_pad_border, pic_pad_coded_area};
 
@@ -483,6 +493,17 @@ struct EncScratch {
     fwd_coeff: Vec<i32>,
     dq_coeff: Vec<Coeff>,
     me: MeScratch,
+    awp_w_y: Vec<u8>,
+    awp_w_uv: Vec<u8>,
+    awp_p0_y: Vec<Pel>,
+    awp_p1_y: Vec<Pel>,
+    awp_p0_u: Vec<Pel>,
+    awp_p1_u: Vec<Pel>,
+    awp_p0_v: Vec<Pel>,
+    awp_p1_v: Vec<Pel>,
+    awp_cand_y: Vec<Pel>,
+    affine_mv_l0: Vec<[i32; 2]>,
+    affine_mv_l1: Vec<[i32; 2]>,
 }
 
 impl EncScratch {
@@ -504,8 +525,26 @@ impl EncScratch {
             fwd_coeff: vec![0; 64 * 64],
             dq_coeff: vec![0; 64 * 64],
             me: MeScratch::new(),
+            awp_w_y: vec![0; 64 * 64],
+            awp_w_uv: vec![0; 32 * 32],
+            awp_p0_y: vec![0; 64 * 64],
+            awp_p1_y: vec![0; 64 * 64],
+            awp_p0_u: vec![0; 32 * 32],
+            awp_p1_u: vec![0; 32 * 32],
+            awp_p0_v: vec![0; 32 * 32],
+            awp_p1_v: vec![0; 32 * 32],
+            awp_cand_y: vec![0; 5 * 64 * 64],
+            affine_mv_l0: vec![[0; 2]; 32 * 32],
+            affine_mv_l1: vec![[0; 2]; 32 * 32],
         }
     }
+}
+
+/// Saved per-LCU finalized coding-tree plan for two-stage ESAO/ALF/EALF picture packaging.
+#[derive(Default)]
+struct PatchPlanBuf {
+    recs: Vec<PlanRec>,
+    lcu_ranges: Vec<(usize, usize)>,
 }
 
 /// Per-worker reusable resources for deterministic multi-patch `std::thread::scope` execution.
@@ -517,6 +556,7 @@ struct PatchWorker {
     scratch: EncScratch,
     rec_pic: Avs3Pic,
     patch_bs: Vec<(usize, Bitstream)>,
+    patch_plans: Vec<(usize, PatchPlanBuf)>,
 }
 
 impl PatchWorker {
@@ -535,6 +575,7 @@ impl PatchWorker {
                 true,
             ),
             patch_bs: Vec::new(),
+            patch_plans: Vec::new(),
         }
     }
 }
@@ -550,6 +591,7 @@ struct FrameWork<'a> {
     lambda_sse: f64,
     lambda_sad: f64,
     params: PresetParams,
+    rdoq_enable: bool,
     is_placebo: bool,
     pir_force_intra: bool,
     pir_max_ref_x: Option<i32>,
@@ -578,6 +620,8 @@ struct EncCore {
     seq_hdr_emitted: bool,
     arena: PlanArena,
     scratch: EncScratch,
+    replay_pic: Option<Avs3Pic>,
+    st_patch_plans: Vec<PatchPlanBuf>,
     workers: Vec<PatchWorker>,
 }
 
@@ -639,6 +683,8 @@ fn clear_scu_region(pic: &mut Avs3Pic, x0: usize, y0: usize, w: usize, h: usize)
             let idx = row + sx;
             pic.coded_flag[idx] = 0;
             pic.cu_id[idx] = 0;
+            pic.affine_flag[idx] = 0;
+            pic.cu_pos_size[idx] = (0, 0, 0, 0);
         }
     }
 }
@@ -792,13 +838,29 @@ fn tq_block_parity(
     tr_h: TrType,
     tr_v: TrType,
     parity: ParityReq,
+    rdoq_ctx: Option<(&MaecEncoder, f64, bool)>,
 ) -> usize {
     let n = w * h;
     let fwd = &mut fwd_coeff[..n];
     let dq = &mut dq_coeff[..n];
 
     fwd_trans_2d(res_in, res_in_stride, fwd, w, h, tr_h, tr_v);
-    let mut nnz = quant_block(fwd, qcoeff, w, h, qp, is_intra);
+    let mut nnz = if let Some((ae_ro, lambda_sse, srcc_is_intra)) = rdoq_ctx {
+        quant_block_rdoq(
+            fwd,
+            qcoeff,
+            w,
+            h,
+            qp,
+            is_intra,
+            false,
+            srcc_is_intra,
+            lambda_sse,
+            ae_ro,
+        )
+    } else {
+        quant_block(fwd, qcoeff, w, h, qp, is_intra)
+    };
 
     /* For IST DST-VII (PictureTsEnableFlag == 0), decoder forces IstTuFlag = 0 if
      * ScanRegionX >= 16 || ScanRegionY >= 16, so zero coeffs at x >= 16 || y >= 16. */
@@ -923,6 +985,63 @@ fn tq_block_parity(
     dequant_block(qcoeff, dq, w, h, qp, bit_depth);
     inv_trans_2d(dq, res_rec, res_rec_stride, w, h, bit_depth, tr_h, tr_v);
     nnz
+}
+
+/// Chroma DCT-II TQ helper using SRCC-coupled RDOQ when `rdoq_ctx` is `Some`,
+/// or dead-zone `tq_block` otherwise (zero overhead on fast presets).
+#[allow(clippy::too_many_arguments)]
+fn tq_chroma_block(
+    res_in: &[Res],
+    qcoeff: &mut [Coeff],
+    res_rec: &mut [Res],
+    fwd_coeff: &mut [i32],
+    dq_coeff: &mut [Coeff],
+    cw: usize,
+    ch: usize,
+    qp: i32,
+    bit_depth: i32,
+    is_intra: bool,
+    rdoq_ctx: Option<(&MaecEncoder, f64, bool)>,
+) -> usize {
+    if let Some((ae_ro, lambda_sse, srcc_is_intra)) = rdoq_ctx {
+        let n = cw * ch;
+        let fwd = &mut fwd_coeff[..n];
+        let dq = &mut dq_coeff[..n];
+        fwd_trans_2d(res_in, cw, fwd, cw, ch, TrType::Dct2, TrType::Dct2);
+        let nnz = quant_block_rdoq(
+            fwd,
+            qcoeff,
+            cw,
+            ch,
+            qp,
+            is_intra,
+            true,
+            srcc_is_intra,
+            lambda_sse,
+            ae_ro,
+        );
+        if nnz == 0 {
+            res_rec[..n].fill(0);
+            return 0;
+        }
+        dequant_block(qcoeff, dq, cw, ch, qp, bit_depth);
+        inv_trans_2d(dq, res_rec, cw, cw, ch, bit_depth, TrType::Dct2, TrType::Dct2);
+        nnz
+    } else {
+        tq_block(
+            res_in,
+            cw,
+            qcoeff,
+            Some((res_rec, cw)),
+            cw,
+            ch,
+            qp,
+            bit_depth,
+            is_intra,
+            TrType::Dct2,
+            TrType::Dct2,
+        )
+    }
 }
 
 /// Derive normative SBT subblock geometry and transform kernels (Table 35 & Section 9.6.3.2).
@@ -1074,6 +1193,9 @@ fn encode_and_commit_cu(
         let is_intra = is_intra_like(br_pm);
         cu.ctp_zero_flag = 0;
         cu.sbtmvp_flag = 0;
+        cu.smvd_flag = false;
+        cu.awp_flag = false;
+        cu.affine_flag = false;
 
         if is_intra {
             cu.pred_mode = PredMode::Intra;
@@ -1150,18 +1272,22 @@ fn encode_and_commit_cu(
             cw,
             ch,
         );
-        let nnz_u = tq_block(
+        let nnz_u = tq_chroma_block(
             &scratch.res_in[..area_c],
-            cw,
             &mut scratch.coeff_u[..area_c],
-            Some((&mut scratch.res_rec[..area_c], cw)),
+            &mut scratch.res_rec[..area_c],
+            &mut scratch.fwd_coeff,
+            &mut scratch.dq_coeff,
             cw,
             ch,
             cu.qp_cb,
             bd,
             is_intra,
-            TrType::Dct2,
-            TrType::Dct2,
+            if fw.rdoq_enable {
+                Some((ae, calc_lambda_sse(cu.qp_cb, fw.ph.pic_type), is_intra))
+            } else {
+                None
+            },
         );
         cu.cbf[1] = u8::from(nnz_u > 0);
         if nnz_u > 0 {
@@ -1192,18 +1318,22 @@ fn encode_and_commit_cu(
             cw,
             ch,
         );
-        let nnz_v = tq_block(
+        let nnz_v = tq_chroma_block(
             &scratch.res_in[..area_c],
-            cw,
             &mut scratch.coeff_v[..area_c],
-            Some((&mut scratch.res_rec[..area_c], cw)),
+            &mut scratch.res_rec[..area_c],
+            &mut scratch.fwd_coeff,
+            &mut scratch.dq_coeff,
             cw,
             ch,
             cu.qp_cr,
             bd,
             is_intra,
-            TrType::Dct2,
-            TrType::Dct2,
+            if fw.rdoq_enable {
+                Some((ae, calc_lambda_sse(cu.qp_cr, fw.ph.pic_type), is_intra))
+            } else {
+                None
+            },
         );
         cu.cbf[2] = u8::from(nnz_v > 0);
         if nnz_v > 0 {
@@ -1260,13 +1390,21 @@ fn encode_and_commit_cu(
     let orig_y = &fw.orig_pic.y_buf[fw.orig_pic.y_offset(x as isize, y as isize)..];
     let mut coeff_y_len = area_y;
     let hbvp_not_empty_before = state.intra_hmvp.hbvp_not_empty;
+    let mut awp_commit: Option<(u8, AwpMotion, AwpMotion)> = None;
+    let mut affine_commit: Option<(u8, usize)> = None;
 
     if cu.pred_mode == PredMode::Intra {
         cu.ctp_zero_flag = 0;
+        cu.awp_flag = false;
+        cu.affine_flag = false;
         cu.sbtmvp_flag = 0;
+        cu.smvd_flag = false;
+        cu.awp_flag = false;
+        cu.affine_flag = false;
         cu.sbt_info = 0;
         cu.umve_flag = 0;
         cu.amvr_idx = 0;
+        cu.smvd_flag = false;
         cu.mpm = derive_mpm(rec_pic, x, y, fw.patch_id);
 
         let luma_ref = get_luma_ref(rec_pic, x, y, w, h, fw.patch_id);
@@ -1312,7 +1450,13 @@ fn encode_and_commit_cu(
             tr_type,
             tr_type,
             parity,
+            if fw.rdoq_enable {
+                Some((ae, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), true))
+            } else {
+                None
+            },
         );
+        cu.smvd_flag = false;
         cu.cbf[0] = u8::from(nnz_y > 0);
         if nnz_y == 0 {
             cu.ist_tu_flag = 0;
@@ -1376,18 +1520,22 @@ fn encode_and_commit_cu(
                 cw,
                 ch,
             );
-            let nnz_u = tq_block(
+            let nnz_u = tq_chroma_block(
                 &scratch.res_in[..area_c],
-                cw,
                 &mut scratch.coeff_u[..area_c],
-                Some((&mut scratch.res_rec[..area_c], cw)),
+                &mut scratch.res_rec[..area_c],
+                &mut scratch.fwd_coeff,
+                &mut scratch.dq_coeff,
                 cw,
                 ch,
                 cu.qp_cb,
                 bd,
                 true,
-                TrType::Dct2,
-                TrType::Dct2,
+                if fw.rdoq_enable {
+                    Some((ae, calc_lambda_sse(cu.qp_cb, fw.ph.pic_type), true))
+                } else {
+                    None
+                },
             );
             cu.cbf[1] = u8::from(nnz_u > 0);
             if nnz_u > 0 {
@@ -1417,18 +1565,22 @@ fn encode_and_commit_cu(
                 cw,
                 ch,
             );
-            let nnz_v = tq_block(
+            let nnz_v = tq_chroma_block(
                 &scratch.res_in[..area_c],
-                cw,
                 &mut scratch.coeff_v[..area_c],
-                Some((&mut scratch.res_rec[..area_c], cw)),
+                &mut scratch.res_rec[..area_c],
+                &mut scratch.fwd_coeff,
+                &mut scratch.dq_coeff,
                 cw,
                 ch,
                 cu.qp_cr,
                 bd,
                 true,
-                TrType::Dct2,
-                TrType::Dct2,
+                if fw.rdoq_enable {
+                    Some((ae, calc_lambda_sse(cu.qp_cr, fw.ph.pic_type), true))
+                } else {
+                    None
+                },
             );
             cu.cbf[2] = u8::from(nnz_v > 0);
             if nnz_v > 0 {
@@ -1456,10 +1608,14 @@ fn encode_and_commit_cu(
         /* Section 9.5.6.4 & 9.7.2: Intra Block Copy (IBC) */
         cu.ctp_zero_flag = 0;
         cu.sbtmvp_flag = 0;
+        cu.smvd_flag = false;
+        cu.awp_flag = false;
+        cu.affine_flag = false;
         cu.sbt_info = 0;
         cu.ist_tu_flag = 0;
         cu.umve_flag = 0;
         cu.amvr_idx = 0;
+        cu.smvd_flag = false;
 
         let (cbvps, use_pred) = derive_cbvp_all(
             &state.intra_hmvp,
@@ -1521,6 +1677,11 @@ fn encode_and_commit_cu(
             TrType::Dct2,
             TrType::Dct2,
             ParityReq::Any,
+            if fw.rdoq_enable {
+                Some((ae, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), false))
+            } else {
+                None
+            },
         );
         cu.cbf[0] = u8::from(nnz_y > 0);
         if nnz_y > 0 {
@@ -1578,18 +1739,22 @@ fn encode_and_commit_cu(
                 cw,
                 ch,
             );
-            let nnz_u = tq_block(
+            let nnz_u = tq_chroma_block(
                 &scratch.res_in[..area_c],
-                cw,
                 &mut scratch.coeff_u[..area_c],
-                Some((&mut scratch.res_rec[..area_c], cw)),
+                &mut scratch.res_rec[..area_c],
+                &mut scratch.fwd_coeff,
+                &mut scratch.dq_coeff,
                 cw,
                 ch,
                 cu.qp_cb,
                 bd,
                 false,
-                TrType::Dct2,
-                TrType::Dct2,
+                if fw.rdoq_enable {
+                    Some((ae, calc_lambda_sse(cu.qp_cb, fw.ph.pic_type), false))
+                } else {
+                    None
+                },
             );
             cu.cbf[1] = u8::from(nnz_u > 0);
             if nnz_u > 0 {
@@ -1619,18 +1784,22 @@ fn encode_and_commit_cu(
                 cw,
                 ch,
             );
-            let nnz_v = tq_block(
+            let nnz_v = tq_chroma_block(
                 &scratch.res_in[..area_c],
-                cw,
                 &mut scratch.coeff_v[..area_c],
-                Some((&mut scratch.res_rec[..area_c], cw)),
+                &mut scratch.res_rec[..area_c],
+                &mut scratch.fwd_coeff,
+                &mut scratch.dq_coeff,
                 cw,
                 ch,
                 cu.qp_cr,
                 bd,
                 false,
-                TrType::Dct2,
-                TrType::Dct2,
+                if fw.rdoq_enable {
+                    Some((ae, calc_lambda_sse(cu.qp_cr, fw.ph.pic_type), false))
+                } else {
+                    None
+                },
             );
             cu.cbf[2] = u8::from(nnz_v > 0);
             if nnz_v > 0 {
@@ -1660,11 +1829,128 @@ fn encode_and_commit_cu(
             cu.ctp_zero_flag = 1;
         }
     } else {
-        /* Inter / Skip / Direct (including Enhanced UMVE & AMVR) */
+        /* Inter / Skip / Direct (including Enhanced UMVE, AMVR, SMVD, AWP & Affine) */
         if cu.pred_mode == PredMode::Skip || cu.pred_mode == PredMode::Direct {
             cu.amvr_idx = 0;
-            let cand = if cu.umve_flag != 0 {
-                derive_umve_cand(
+            cu.smvd_flag = false;
+            if cu.awp_flag {
+                cu.umve_flag = 0;
+                cu.affine_flag = false;
+                cu.sbtmvp_flag = 0;
+                let awp_cands = derive_awp_cand_list(
+                    sqh,
+                    fw.ph,
+                    fw.pht,
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    fw.patch_id,
+                );
+                let (m0, m1) = resolve_awp_pair(&awp_cands, cu.awp_cand_idx);
+                let awp_eff = awp_effective_index(fw.ph.pic_type, w, h, cu.awp_index);
+
+                let mut tmp0 = CuInfo::default();
+                tmp0.x = x;
+                tmp0.y = y;
+                tmp0.w = w;
+                tmp0.h = h;
+                tmp0.tree_comp = cu.tree_comp;
+                tmp0.inter_dir = m0.dir;
+                tmp0.ref_idx = m0.ref_idx;
+                tmp0.mv = m0.mv;
+                inter_pred_cu_scratch(
+                    fw.dpb,
+                    &tmp0,
+                    bd,
+                    Some((&mut scratch.awp_p0_y[..area_y], w)),
+                    if has_chroma {
+                        Some((&mut scratch.awp_p0_u[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    if has_chroma {
+                        Some((&mut scratch.awp_p0_v[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    &mut scratch.me,
+                );
+
+                let mut tmp1 = tmp0;
+                tmp1.inter_dir = m1.dir;
+                tmp1.ref_idx = m1.ref_idx;
+                tmp1.mv = m1.mv;
+                inter_pred_cu_scratch(
+                    fw.dpb,
+                    &tmp1,
+                    bd,
+                    Some((&mut scratch.awp_p1_y[..area_y], w)),
+                    if has_chroma {
+                        Some((&mut scratch.awp_p1_u[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    if has_chroma {
+                        Some((&mut scratch.awp_p1_v[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    &mut scratch.me,
+                );
+
+                awp_derive_weights_into(
+                    awp_eff,
+                    w,
+                    h,
+                    fw.ph.pic_type,
+                    fw.ph.picture_awp_refine_index,
+                    &mut scratch.awp_w_y[..area_y],
+                    &mut scratch.awp_w_uv[..area_c],
+                );
+                awp_blend_luma(
+                    &scratch.awp_p0_y[..area_y],
+                    w,
+                    &scratch.awp_p1_y[..area_y],
+                    w,
+                    &mut scratch.pred_y[..area_y],
+                    w,
+                    &scratch.awp_w_y[..area_y],
+                    w,
+                    h,
+                );
+                if has_chroma {
+                    awp_blend_chroma(
+                        &scratch.awp_p0_u[..area_c],
+                        cw,
+                        &scratch.awp_p1_u[..area_c],
+                        cw,
+                        &mut scratch.pred_u[..area_c],
+                        cw,
+                        &scratch.awp_w_uv[..area_c],
+                        cw,
+                        ch,
+                    );
+                    awp_blend_chroma(
+                        &scratch.awp_p0_v[..area_c],
+                        cw,
+                        &scratch.awp_p1_v[..area_c],
+                        cw,
+                        &mut scratch.pred_v[..area_c],
+                        cw,
+                        &scratch.awp_w_uv[..area_c],
+                        cw,
+                        ch,
+                    );
+                }
+                awp_commit = Some((awp_eff, m0, m1));
+            } else if cu.affine_flag {
+                cu.umve_flag = 0;
+                cu.awp_flag = false;
+                cu.sbtmvp_flag = 0;
+                let aff_cands = derive_affine_merge_cands(
                     sqh,
                     fw.ph,
                     rec_pic,
@@ -1674,46 +1960,147 @@ fn encode_and_commit_cu(
                     w,
                     h,
                     fw.patch_id,
-                    cu.umve_mv_idx as usize,
-                    cu.umve_step_idx as usize,
-                    cu.umve_dir_idx as usize,
-                )
+                );
+                let cand = aff_cands[(cu.affine_cand_idx as usize).min(4)];
+                cu.inter_dir = cand.inter_dir;
+                cu.ref_idx = cand.ref_idx;
+                let sub_size =
+                    if cand.inter_dir == InterDir::Bi || fw.ph.affine_subblock_size_flag != 0 {
+                        8usize
+                    } else {
+                        4usize
+                    };
+                let n_sb = (w / sub_size) * (h / sub_size);
+                if cand.inter_dir != InterDir::L1 {
+                    derive_affine_subblock_mvs(
+                        w,
+                        h,
+                        sub_size,
+                        cand.num_cp,
+                        &cand.cpmv[0],
+                        &mut scratch.affine_mv_l0[..n_sb],
+                    );
+                }
+                if cand.inter_dir != InterDir::L0 {
+                    derive_affine_subblock_mvs(
+                        w,
+                        h,
+                        sub_size,
+                        cand.num_cp,
+                        &cand.cpmv[1],
+                        &mut scratch.affine_mv_l1[..n_sb],
+                    );
+                }
+                mc_affine_block(
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cand.inter_dir,
+                    cand.ref_idx,
+                    sub_size,
+                    &scratch.affine_mv_l0[..n_sb],
+                    &scratch.affine_mv_l1[..n_sb],
+                    bd,
+                    Some((&mut scratch.pred_y[..area_y], w)),
+                    if has_chroma {
+                        Some((&mut scratch.pred_u[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    if has_chroma {
+                        Some((&mut scratch.pred_v[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    &mut scratch.me,
+                );
+                affine_commit = Some((cand.num_cp, sub_size));
             } else {
-                derive_skip_direct_cand_at(
-                    sqh,
-                    fw.ph,
-                    rec_pic,
+                cu.awp_flag = false;
+                cu.affine_flag = false;
+                let cand = if cu.umve_flag != 0 {
+                    derive_umve_cand(
+                        sqh,
+                        fw.ph,
+                        rec_pic,
+                        fw.dpb,
+                        x,
+                        y,
+                        w,
+                        h,
+                        fw.patch_id,
+                        cu.umve_mv_idx as usize,
+                        cu.umve_step_idx as usize,
+                        cu.umve_dir_idx as usize,
+                    )
+                } else {
+                    derive_skip_direct_cand_at(
+                        sqh,
+                        fw.ph,
+                        rec_pic,
+                        fw.dpb,
+                        &state.hmvp,
+                        x,
+                        y,
+                        w,
+                        h,
+                        fw.patch_id,
+                        cu.skip_idx as usize,
+                    )
+                };
+                cu.sbtmvp_flag = u8::from(cand.is_sbtmvp);
+                cu.inter_dir = cand.inter_dir;
+                cu.ref_idx = cand.ref_idx;
+                cu.mv = cand.mv;
+                if cand.is_sbtmvp {
+                    cu.sub_ref_idx = cand.sub_ref_idx;
+                    cu.sub_mv = cand.sub_mv;
+                }
+                inter_pred_cu_scratch(
                     fw.dpb,
-                    &state.hmvp,
-                    x,
-                    y,
-                    w,
-                    h,
-                    fw.patch_id,
-                    cu.skip_idx as usize,
-                )
-            };
-            cu.sbtmvp_flag = u8::from(cand.is_sbtmvp);
-            cu.inter_dir = cand.inter_dir;
-            cu.ref_idx = cand.ref_idx;
-            cu.mv = cand.mv;
-            if cand.is_sbtmvp {
-                cu.sub_ref_idx = cand.sub_ref_idx;
-                cu.sub_mv = cand.sub_mv;
+                    &cu,
+                    bd,
+                    Some((&mut scratch.pred_y[..area_y], w)),
+                    if has_chroma {
+                        Some((&mut scratch.pred_u[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    if has_chroma {
+                        Some((&mut scratch.pred_v[..area_c], cw))
+                    } else {
+                        None
+                    },
+                    &mut scratch.me,
+                );
             }
-        } else {
-            /* PredMode::Inter: derive exact AMVR-rounded spatial MVP & shifted MVD */
+        } else if cu.affine_flag {
+            /* PredMode::Inter + Affine 4-parameter AMVP (Sec 9.5.7.6.3 & 9.5.7.7.3) */
             cu.sbtmvp_flag = 0;
             cu.umve_flag = 0;
-            let amvr = if sqh.amvr_enable_flag != 0 {
-                cu.amvr_idx.min(4)
+            cu.awp_flag = false;
+            cu.smvd_flag = false;
+            cu.amvr_idx = 0;
+            let aff_amvr = if sqh.amvr_enable_flag != 0 {
+                cu.affine_amvr_idx.min(2)
             } else {
                 0
             };
-            cu.amvr_idx = amvr;
+            cu.affine_amvr_idx = aff_amvr;
+            let mvr = affine_amvr_shift(aff_amvr);
+
+            let sub_size =
+                if cu.inter_dir == InterDir::Bi || fw.ph.affine_subblock_size_flag != 0 {
+                    8usize
+                } else {
+                    4usize
+                };
+            let n_sb = (w / sub_size) * (h / sub_size);
 
             if cu.inter_dir == InterDir::L0 || cu.inter_dir == InterDir::Bi {
-                cu.mvp[0] = derive_mvp_with_amvr(
+                let mvp0 = derive_affine_mvp(
                     rec_pic,
                     fw.dpb,
                     x,
@@ -1723,31 +2110,37 @@ fn encode_and_commit_cu(
                     0,
                     cu.ref_idx[0],
                     fw.patch_id,
-                    amvr,
+                    aff_amvr,
                 );
-                let dx_q = clip3(
-                    -32768,
-                    32767,
-                    rounding_shift(cu.mv[0].x as i32 - cu.mvp[0].x as i32, amvr),
+                for cp in 0..2 {
+                    for axis in 0..2 {
+                        let dq = rounding_shift(cu.affine_cpmv[0][cp][axis] - mvp0[cp][axis], mvr);
+                        cu.affine_mvd[0][cp][axis] = dq;
+                        cu.affine_cpmv[0][cp][axis] =
+                            clip3(-131072, 131071, mvp0[cp][axis] + (dq << mvr));
+                    }
+                }
+                let cpmv0 = [cu.affine_cpmv[0][0], cu.affine_cpmv[0][1], [0, 0]];
+                debug_assert!(
+                    check_affine_memory_access(w, h, 2, &cpmv0),
+                    "Affine Inter L0 violated MemoryAccess!"
                 );
-                let dy_q = clip3(
-                    -32768,
-                    32767,
-                    rounding_shift(cu.mv[0].y as i32 - cu.mvp[0].y as i32, amvr),
-                );
-                cu.mvd[0] = Mv::new(dx_q as i16, dy_q as i16);
-                cu.mv[0] = Mv::new(
-                    clip3(-32768, 32767, cu.mvp[0].x as i32 + (dx_q << amvr)) as i16,
-                    clip3(-32768, 32767, cu.mvp[0].y as i32 + (dy_q << amvr)) as i16,
+                derive_affine_subblock_mvs(
+                    w,
+                    h,
+                    sub_size,
+                    2,
+                    &cpmv0,
+                    &mut scratch.affine_mv_l0[..n_sb],
                 );
             } else {
                 cu.ref_idx[0] = -1;
-                cu.mv[0] = Mv::ZERO;
-                cu.mvd[0] = Mv::ZERO;
-                cu.mvp[0] = Mv::ZERO;
+                cu.affine_cpmv[0] = [[0; 2]; 2];
+                cu.affine_mvd[0] = [[0; 2]; 2];
             }
+
             if cu.inter_dir == InterDir::L1 || cu.inter_dir == InterDir::Bi {
-                cu.mvp[1] = derive_mvp_with_amvr(
+                let mvp1 = derive_affine_mvp(
                     rec_pic,
                     fw.dpb,
                     x,
@@ -1757,48 +2150,216 @@ fn encode_and_commit_cu(
                     1,
                     cu.ref_idx[1],
                     fw.patch_id,
-                    amvr,
+                    aff_amvr,
                 );
-                let dx_q = clip3(
-                    -32768,
-                    32767,
-                    rounding_shift(cu.mv[1].x as i32 - cu.mvp[1].x as i32, amvr),
+                for cp in 0..2 {
+                    for axis in 0..2 {
+                        let dq = rounding_shift(cu.affine_cpmv[1][cp][axis] - mvp1[cp][axis], mvr);
+                        cu.affine_mvd[1][cp][axis] = dq;
+                        cu.affine_cpmv[1][cp][axis] =
+                            clip3(-131072, 131071, mvp1[cp][axis] + (dq << mvr));
+                    }
+                }
+                let cpmv1 = [cu.affine_cpmv[1][0], cu.affine_cpmv[1][1], [0, 0]];
+                debug_assert!(
+                    check_affine_memory_access(w, h, 2, &cpmv1),
+                    "Affine Inter L1 violated MemoryAccess!"
                 );
-                let dy_q = clip3(
-                    -32768,
-                    32767,
-                    rounding_shift(cu.mv[1].y as i32 - cu.mvp[1].y as i32, amvr),
-                );
-                cu.mvd[1] = Mv::new(dx_q as i16, dy_q as i16);
-                cu.mv[1] = Mv::new(
-                    clip3(-32768, 32767, cu.mvp[1].x as i32 + (dx_q << amvr)) as i16,
-                    clip3(-32768, 32767, cu.mvp[1].y as i32 + (dy_q << amvr)) as i16,
+                derive_affine_subblock_mvs(
+                    w,
+                    h,
+                    sub_size,
+                    2,
+                    &cpmv1,
+                    &mut scratch.affine_mv_l1[..n_sb],
                 );
             } else {
                 cu.ref_idx[1] = -1;
-                cu.mv[1] = Mv::ZERO;
-                cu.mvd[1] = Mv::ZERO;
-                cu.mvp[1] = Mv::ZERO;
+                cu.affine_cpmv[1] = [[0; 2]; 2];
+                cu.affine_mvd[1] = [[0; 2]; 2];
             }
-        }
 
-        inter_pred_cu_scratch(
-            fw.dpb,
-            &cu,
-            bd,
-            Some((&mut scratch.pred_y[..area_y], w)),
-            if has_chroma {
-                Some((&mut scratch.pred_u[..area_c], cw))
+            mc_affine_block(
+                fw.dpb,
+                x,
+                y,
+                w,
+                h,
+                cu.inter_dir,
+                cu.ref_idx,
+                sub_size,
+                &scratch.affine_mv_l0[..n_sb],
+                &scratch.affine_mv_l1[..n_sb],
+                bd,
+                Some((&mut scratch.pred_y[..area_y], w)),
+                if has_chroma {
+                    Some((&mut scratch.pred_u[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.pred_v[..area_c], cw))
+                } else {
+                    None
+                },
+                &mut scratch.me,
+            );
+            affine_commit = Some((2, sub_size));
+        } else {
+            /* PredMode::Inter: derive exact AMVR-rounded spatial MVP & shifted MVD (incl. SMVD) */
+            cu.sbtmvp_flag = 0;
+            cu.umve_flag = 0;
+            cu.awp_flag = false;
+            cu.affine_flag = false;
+            let amvr = if sqh.amvr_enable_flag != 0 {
+                cu.amvr_idx.min(4)
             } else {
-                None
-            },
-            if has_chroma {
-                Some((&mut scratch.pred_v[..area_c], cw))
+                0
+            };
+            cu.amvr_idx = amvr;
+
+            let use_smvd = cu.smvd_flag
+                && sqh.smvd_enable_flag != 0
+                && smvd_apply_flag(fw.ph)
+                && cu.inter_dir == InterDir::Bi;
+            cu.smvd_flag = use_smvd;
+
+            if use_smvd {
+                cu.ref_idx = [0, 0];
+                cu.mvp[0] = derive_mvp_with_amvr(
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    0,
+                    fw.patch_id,
+                    amvr,
+                );
+                cu.mvp[1] = derive_mvp_with_amvr(
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    1,
+                    0,
+                    fw.patch_id,
+                    amvr,
+                );
+                let dx0 = clip3(
+                    -32768,
+                    32767,
+                    rounding_shift(cu.mv[0].x as i32 - cu.mvp[0].x as i32, amvr),
+                );
+                let dy0 = clip3(
+                    -32768,
+                    32767,
+                    rounding_shift(cu.mv[0].y as i32 - cu.mvp[0].y as i32, amvr),
+                );
+                cu.mvd[0] = Mv::new(dx0 as i16, dy0 as i16);
+                cu.mv[0] = Mv::new(
+                    clip3(-32768, 32767, cu.mvp[0].x as i32 + (dx0 << amvr)) as i16,
+                    clip3(-32768, 32767, cu.mvp[0].y as i32 + (dy0 << amvr)) as i16,
+                );
+                let dx1 = clip3(-32768, 32767, -dx0);
+                let dy1 = clip3(-32768, 32767, -dy0);
+                cu.mvd[1] = Mv::new(dx1 as i16, dy1 as i16);
+                cu.mv[1] = Mv::new(
+                    clip3(-32768, 32767, cu.mvp[1].x as i32 + (dx1 << amvr)) as i16,
+                    clip3(-32768, 32767, cu.mvp[1].y as i32 + (dy1 << amvr)) as i16,
+                );
             } else {
-                None
-            },
-            &mut scratch.me,
-        );
+                if cu.inter_dir == InterDir::L0 || cu.inter_dir == InterDir::Bi {
+                    cu.mvp[0] = derive_mvp_with_amvr(
+                        rec_pic,
+                        fw.dpb,
+                        x,
+                        y,
+                        w,
+                        h,
+                        0,
+                        cu.ref_idx[0],
+                        fw.patch_id,
+                        amvr,
+                    );
+                    let dx_q = clip3(
+                        -32768,
+                        32767,
+                        rounding_shift(cu.mv[0].x as i32 - cu.mvp[0].x as i32, amvr),
+                    );
+                    let dy_q = clip3(
+                        -32768,
+                        32767,
+                        rounding_shift(cu.mv[0].y as i32 - cu.mvp[0].y as i32, amvr),
+                    );
+                    cu.mvd[0] = Mv::new(dx_q as i16, dy_q as i16);
+                    cu.mv[0] = Mv::new(
+                        clip3(-32768, 32767, cu.mvp[0].x as i32 + (dx_q << amvr)) as i16,
+                        clip3(-32768, 32767, cu.mvp[0].y as i32 + (dy_q << amvr)) as i16,
+                    );
+                } else {
+                    cu.ref_idx[0] = -1;
+                    cu.mv[0] = Mv::ZERO;
+                    cu.mvd[0] = Mv::ZERO;
+                    cu.mvp[0] = Mv::ZERO;
+                }
+                if cu.inter_dir == InterDir::L1 || cu.inter_dir == InterDir::Bi {
+                    cu.mvp[1] = derive_mvp_with_amvr(
+                        rec_pic,
+                        fw.dpb,
+                        x,
+                        y,
+                        w,
+                        h,
+                        1,
+                        cu.ref_idx[1],
+                        fw.patch_id,
+                        amvr,
+                    );
+                    let dx_q = clip3(
+                        -32768,
+                        32767,
+                        rounding_shift(cu.mv[1].x as i32 - cu.mvp[1].x as i32, amvr),
+                    );
+                    let dy_q = clip3(
+                        -32768,
+                        32767,
+                        rounding_shift(cu.mv[1].y as i32 - cu.mvp[1].y as i32, amvr),
+                    );
+                    cu.mvd[1] = Mv::new(dx_q as i16, dy_q as i16);
+                    cu.mv[1] = Mv::new(
+                        clip3(-32768, 32767, cu.mvp[1].x as i32 + (dx_q << amvr)) as i16,
+                        clip3(-32768, 32767, cu.mvp[1].y as i32 + (dy_q << amvr)) as i16,
+                    );
+                } else {
+                    cu.ref_idx[1] = -1;
+                    cu.mv[1] = Mv::ZERO;
+                    cu.mvd[1] = Mv::ZERO;
+                    cu.mvp[1] = Mv::ZERO;
+                }
+            }
+            inter_pred_cu_scratch(
+                fw.dpb,
+                &cu,
+                bd,
+                Some((&mut scratch.pred_y[..area_y], w)),
+                if has_chroma {
+                    Some((&mut scratch.pred_u[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.pred_v[..area_c], cw))
+                } else {
+                    None
+                },
+                &mut scratch.me,
+            );
+        }
 
         let force_zero_res =
             cu.pred_mode == PredMode::Skip || cu.ctp_zero_flag != 0 || w > 64 || h > 64;
@@ -1862,6 +2423,11 @@ fn encode_and_commit_cu(
                     tr_h,
                     tr_v,
                     parity,
+                    if fw.rdoq_enable {
+                        Some((ae, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), false))
+                    } else {
+                        None
+                    },
                 );
                 cu.cbf[0] = u8::from(nnz_y > 0);
                 scratch.rec_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
@@ -1913,6 +2479,11 @@ fn encode_and_commit_cu(
                     tr_type,
                     tr_type,
                     parity,
+                    if fw.rdoq_enable {
+                        Some((ae, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), false))
+                    } else {
+                        None
+                    },
                 );
                 cu.cbf[0] = u8::from(nnz_y > 0);
                 if nnz_y == 0 {
@@ -1949,18 +2520,22 @@ fn encode_and_commit_cu(
                     cw,
                     ch,
                 );
-                let nnz_u = tq_block(
+                let nnz_u = tq_chroma_block(
                     &scratch.res_in[..area_c],
-                    cw,
                     &mut scratch.coeff_u[..area_c],
-                    Some((&mut scratch.res_rec[..area_c], cw)),
+                    &mut scratch.res_rec[..area_c],
+                    &mut scratch.fwd_coeff,
+                    &mut scratch.dq_coeff,
                     cw,
                     ch,
                     cu.qp_cb,
                     bd,
                     false,
-                    TrType::Dct2,
-                    TrType::Dct2,
+                    if fw.rdoq_enable {
+                        Some((ae, calc_lambda_sse(cu.qp_cb, fw.ph.pic_type), false))
+                    } else {
+                        None
+                    },
                 );
                 cu.cbf[1] = u8::from(nnz_u > 0);
                 if nnz_u > 0 {
@@ -1990,18 +2565,22 @@ fn encode_and_commit_cu(
                     cw,
                     ch,
                 );
-                let nnz_v = tq_block(
+                let nnz_v = tq_chroma_block(
                     &scratch.res_in[..area_c],
-                    cw,
                     &mut scratch.coeff_v[..area_c],
-                    Some((&mut scratch.res_rec[..area_c], cw)),
+                    &mut scratch.res_rec[..area_c],
+                    &mut scratch.fwd_coeff,
+                    &mut scratch.dq_coeff,
                     cw,
                     ch,
                     cu.qp_cr,
                     bd,
                     false,
-                    TrType::Dct2,
-                    TrType::Dct2,
+                    if fw.rdoq_enable {
+                        Some((ae, calc_lambda_sse(cu.qp_cr, fw.ph.pic_type), false))
+                    } else {
+                        None
+                    },
                 );
                 cu.cbf[2] = u8::from(nnz_v > 0);
                 if nnz_v > 0 {
@@ -2104,13 +2683,30 @@ fn encode_and_commit_cu(
             }
         }
     }
-    store_cu_motion(rec_pic, &cu);
+    if let Some((awp_eff, m0, m1)) = awp_commit {
+        store_cu_motion_awp(rec_pic, &cu, awp_eff, m0, m1);
+    } else if let Some((num_cp, sub_size)) = affine_commit {
+        store_cu_motion_affine(
+            rec_pic,
+            &cu,
+            num_cp,
+            sub_size,
+            &scratch.affine_mv_l0,
+            &scratch.affine_mv_l1,
+        );
+    } else {
+        store_cu_motion(rec_pic, &cu);
+    }
     state.last_luma_cu_qp = cu.qp_y;
 
-    /* Section 9.5.6.4.4 / 9.5.7.9: Update Intra-HMVP for IBC, Inter-HMVP for non-SbTMVP Inter */
+    /* Section 9.5.6.4.4 / 9.5.7.9: Update Intra-HMVP for IBC, Inter-HMVP for regular Inter (NOT SbTMVP/AWP/Affine!) */
     if cu.pred_mode == PredMode::Ibc {
         state.intra_hmvp.update(cu.bv, x, y, w, h);
-    } else if is_inter_mode(cu.pred_mode as u8) && cu.sbtmvp_flag == 0 {
+    } else if is_inter_mode(cu.pred_mode as u8)
+        && cu.sbtmvp_flag == 0
+        && !cu.awp_flag
+        && !cu.affine_flag
+    {
         state.hmvp.update(cu.inter_dir, cu.mv, cu.ref_idx);
     }
 
@@ -2666,6 +3262,11 @@ fn search_intra_cu(
                         tr_type,
                         tr_type,
                         parity,
+                        if fw.rdoq_enable {
+                            Some((ae_rdo, calc_lambda_sse(cand.qp_y, fw.ph.pic_type), true))
+                        } else {
+                            None
+                        },
                     );
                     if nnz_tmp > 0 {
                         recon_block(
@@ -2823,6 +3424,242 @@ fn cand_respects_pir(x: usize, w: usize, cand: &MotionCand, max_ref_x: Option<i3
         return false;
     }
     true
+}
+
+#[inline]
+fn awp_motion_respects_pir(x: usize, w: usize, m: &AwpMotion, max_ref_x: Option<i32>) -> bool {
+    if max_ref_x.is_none() {
+        return true;
+    }
+    let mv = if m.dir == InterDir::L1 { m.mv[1] } else { m.mv[0] };
+    mv_respects_max_ref_x(x, w, mv, max_ref_x)
+}
+
+#[inline]
+fn affine_subblocks_respect_pir(
+    x: usize,
+    w: usize,
+    h: usize,
+    sub_size: usize,
+    mvs: &[[i32; 2]],
+    max_ref_x: Option<i32>,
+) -> bool {
+    let Some(max_x) = max_ref_x else {
+        return true;
+    };
+    let sb_cols = w / sub_size;
+    let sb_rows = h / sub_size;
+    for sy in 0..sb_rows {
+        for sx in 0..sb_cols {
+            let mx16 = mvs[sy * sb_cols + sx][0];
+            let mx_pel = (mx16 + 15) >> 4;
+            if (x + sx * sub_size + sub_size) as i32 + mx_pel + 4 > max_x {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn est_mvd_bits_i32(v: i32) -> f64 {
+    let a = v.unsigned_abs();
+    if a == 0 {
+        1.0
+    } else {
+        let bits = 32 - (a + 1).leading_zeros();
+        (2 * bits) as f64
+    }
+}
+
+#[inline]
+fn awp_blended_sad(
+    orig: &[Pel],
+    orig_stride: usize,
+    p0: &[Pel],
+    p1: &[Pel],
+    w_y: &[u8],
+    w: usize,
+    h: usize,
+) -> u64 {
+    let mut sum = 0u64;
+    for j in 0..h {
+        let orow = j * orig_stride;
+        let prow = j * w;
+        for i in 0..w {
+            let wt = i32::from(w_y[prow + i]);
+            let pred = ((i32::from(p0[prow + i]) * wt
+                + i32::from(p1[prow + i]) * (8 - wt)
+                + 4)
+                >> 3) as i32;
+            sum += (i32::from(orig[orow + i]) - pred).unsigned_abs() as u64;
+        }
+    }
+    sum
+}
+
+/// Fast 4-parameter Affine Inter AMVP uni-directional CPMV search (L0 or L1).
+/// Returns `Some((best_cpmv, best_screen_cost))` strictly satisfying `check_affine_memory_access`
+/// and PIR `max_ref_x`.
+#[allow(clippy::too_many_arguments)]
+fn search_affine_inter_uni(
+    fw: &FrameWork<'_>,
+    rec_pic: &Avs3Pic,
+    scratch: &mut EncScratch,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    list: usize,
+    ref_idx: i8,
+    seed_mv_qpel: Mv,
+    extra_seed: Option<[[i32; 2]; 2]>,
+    affine_amvr_idx: u8,
+) -> Option<([[i32; 2]; 2], f64)> {
+    let mvp = derive_affine_mvp(
+        rec_pic,
+        fw.dpb,
+        x,
+        y,
+        w,
+        h,
+        list,
+        ref_idx,
+        fw.patch_id,
+        affine_amvr_idx,
+    );
+    let mvr = affine_amvr_shift(affine_amvr_idx);
+    let step = 1i32 << mvr;
+    let sub_size = if fw.ph.affine_subblock_size_flag != 0 {
+        8usize
+    } else {
+        4usize
+    };
+    let n_sb = (w / sub_size) * (h / sub_size);
+    let area = w * h;
+    let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+    let o_stride = fw.orig_pic.stride_y;
+    let dir = if list == 0 {
+        InterDir::L0
+    } else {
+        InterDir::L1
+    };
+    let refs = if list == 0 {
+        [ref_idx, -1]
+    } else {
+        [-1, ref_idx]
+    };
+
+    let eval_cp = |raw_cp: [[i32; 2]; 2], scratch: &mut EncScratch| -> Option<([[i32; 2]; 2], f64)> {
+        let mut snapped = [[0i32; 2]; 2];
+        let mut mvd_bits = 0.0_f64;
+        for cp in 0..2 {
+            for axis in 0..2 {
+                let dq = rounding_shift(raw_cp[cp][axis] - mvp[cp][axis], mvr);
+                snapped[cp][axis] = clip3(-131072, 131071, mvp[cp][axis] + (dq << mvr));
+                mvd_bits += est_mvd_bits_i32(dq);
+            }
+        }
+        let cp3 = [snapped[0], snapped[1], [0, 0]];
+        if !check_affine_memory_access(w, h, 2, &cp3) {
+            return None;
+        }
+        let sb_buf = if list == 0 {
+            &mut scratch.affine_mv_l0[..n_sb]
+        } else {
+            &mut scratch.affine_mv_l1[..n_sb]
+        };
+        derive_affine_subblock_mvs(w, h, sub_size, 2, &cp3, sb_buf);
+        if !affine_subblocks_respect_pir(x, w, h, sub_size, sb_buf, fw.pir_max_ref_x) {
+            return None;
+        }
+        mc_affine_block(
+            fw.dpb,
+            x,
+            y,
+            w,
+            h,
+            dir,
+            refs,
+            sub_size,
+            &scratch.affine_mv_l0[..n_sb],
+            &scratch.affine_mv_l1[..n_sb],
+            fw.sqh.bit_depth,
+            Some((&mut scratch.pred_y[..area], w)),
+            None,
+            None,
+            &mut scratch.me,
+        );
+        let dist = sad_u16(
+            &fw.orig_pic.y_buf[o_base..],
+            o_stride,
+            &scratch.pred_y[..area],
+            w,
+            w,
+            h,
+        ) as f64;
+        Some((snapped, dist + fw.lambda_sad * mvd_bits))
+    };
+
+    let seed16 = [(seed_mv_qpel.x as i32) << 2, (seed_mv_qpel.y as i32) << 2];
+    let mut best_cp = [[0i32; 2]; 2];
+    let mut best_cost = 1e30_f64;
+    let mut found = false;
+
+    let seeds: [Option<[[i32; 2]; 2]>; 3] = [Some([seed16, seed16]), Some(mvp), extra_seed];
+    for s in seeds.into_iter().flatten() {
+        if let Some((cp, c)) = eval_cp(s, scratch) {
+            if c < best_cost {
+                best_cost = c;
+                best_cp = cp;
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+
+    /* Fast multi-scale coordinate descent on cp1 (discovers rotation/zoom/shear) and cp0 */
+    let scales: &[i32] = if mvr >= 4 {
+        &[2 * step, step]
+    } else if mvr == 2 {
+        &[4 * step, 2 * step, step]
+    } else {
+        &[4 * step, 2 * step, step]
+    };
+    const OFFSETS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+    for &d in scales {
+        /* Refine CP1 first (gradient/rotation/scale relative to CP0) */
+        let base_cp = best_cp;
+        for &(ox, oy) in &OFFSETS {
+            let mut trial = base_cp;
+            trial[1][0] += ox * d;
+            trial[1][1] += oy * d;
+            if let Some((cp, c)) = eval_cp(trial, scratch) {
+                if c < best_cost {
+                    best_cost = c;
+                    best_cp = cp;
+                }
+            }
+        }
+        /* Refine CP0 jointly */
+        let base_cp0 = best_cp;
+        for &(ox, oy) in &OFFSETS {
+            let mut trial = base_cp0;
+            trial[0][0] += ox * d;
+            trial[0][1] += oy * d;
+            if let Some((cp, c)) = eval_cp(trial, scratch) {
+                if c < best_cost {
+                    best_cost = c;
+                    best_cp = cp;
+                }
+            }
+        }
+    }
+
+    Some((best_cp, best_cost))
 }
 
 #[inline]
@@ -3388,6 +4225,426 @@ fn search_inter_and_intra_cu(
                 best_is_last = false;
             }
         }
+
+        /* 1c. AWP (Angular Weighted Prediction) Skip/Direct RDO (Sec 9.5.7.8.9 & 9.8.3.4) */
+        if sqh.awp_enable_flag != 0 && (8..=64).contains(&w) && (8..=64).contains(&h) {
+            let awp_cands = derive_awp_cand_list(
+                sqh,
+                fw.ph,
+                fw.pht,
+                rec_pic,
+                fw.dpb,
+                x,
+                y,
+                w,
+                h,
+                fw.patch_id,
+            );
+            let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+            let o_stride = fw.orig_pic.stride_y;
+            let orig_y = &fw.orig_pic.y_buf[o_base..];
+
+            let mut valid_cands = [(0u8, u64::MAX); 5];
+            let mut n_valid = 0usize;
+            for (ci, m) in awp_cands.iter().enumerate() {
+                if !awp_motion_respects_pir(x, w, m, fw.pir_max_ref_x) {
+                    continue;
+                }
+                let mut tmp = CuInfo::default();
+                tmp.x = x;
+                tmp.y = y;
+                tmp.w = w;
+                tmp.h = h;
+                tmp.tree_comp = TreeComp::Luma;
+                tmp.inter_dir = m.dir;
+                tmp.ref_idx = m.ref_idx;
+                tmp.mv = m.mv;
+                let dst = &mut scratch.awp_cand_y[ci * area..(ci + 1) * area];
+                inter_pred_cu_scratch(
+                    fw.dpb,
+                    &tmp,
+                    sqh.bit_depth,
+                    Some((dst, w)),
+                    None,
+                    None,
+                    &mut scratch.me,
+                );
+                let s = sad_u16(orig_y, o_stride, dst, w, w, h) as u64;
+                valid_cands[n_valid] = (ci as u8, s);
+                n_valid += 1;
+            }
+
+            if n_valid >= 2 {
+                /* Stable sort by single-cand SAD (tie-break by index for determinism) */
+                valid_cands[..n_valid].sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let pair_k = if fw.is_placebo || fw.params.umve_max_steps >= 5 {
+                    n_valid.min(4)
+                } else {
+                    n_valid.min(3)
+                };
+                let max_awp = awp_index_max_val(fw.ph.pic_type, w, h);
+                let awp_step = if fw.ph.pic_type == PicType::P || fw.is_placebo {
+                    1usize
+                } else if fw.params.umve_max_steps >= 5 {
+                    2usize
+                } else {
+                    4usize
+                };
+                let awp_rdo_k = if fw.params.umve_max_steps >= 5 {
+                    2usize
+                } else {
+                    1usize
+                };
+                let mut top_awp = [(0u8, 0u8, 1u8); 2];
+                let mut top_awp_cost = [1e30_f64; 2];
+                let mut top_awp_cnt = 0usize;
+
+                let mut coded_idx = 0usize;
+                while coded_idx < max_awp {
+                    let awp_eff = awp_effective_index(fw.ph.pic_type, w, h, coded_idx as u8);
+                    awp_derive_weights_into(
+                        awp_eff,
+                        w,
+                        h,
+                        fw.ph.pic_type,
+                        fw.ph.picture_awp_refine_index,
+                        &mut scratch.awp_w_y[..area],
+                        &mut scratch.awp_w_uv[..area >> 2],
+                    );
+                    let w_y = &scratch.awp_w_y[..area];
+
+                    for a in 0..pair_k {
+                        let c0 = valid_cands[a].0;
+                        let p1 = &scratch.awp_cand_y[(c0 as usize) * area..((c0 as usize) + 1) * area];
+                        for b in 0..pair_k {
+                            if a == b {
+                                continue;
+                            }
+                            let c1 = valid_cands[b].0;
+                            /* Awp0 = cands[c1] gets weight wt; Awp1 = cands[c0] gets (8 - wt) */
+                            let p0 = &scratch.awp_cand_y[(c1 as usize) * area..((c1 as usize) + 1) * area];
+                            let dist = awp_blended_sad(orig_y, o_stride, p0, p1, w_y, w, h) as f64;
+                            let est_bits = 8.0 + (c0 as f64) + (c1 as f64);
+                            let scost = dist + fw.lambda_sad * est_bits;
+                            if top_awp_cnt < awp_rdo_k || scost < top_awp_cost[top_awp_cnt - 1] {
+                                let pos = if top_awp_cnt < awp_rdo_k {
+                                    let p = top_awp_cnt;
+                                    top_awp_cnt += 1;
+                                    p
+                                } else {
+                                    awp_rdo_k - 1
+                                };
+                                top_awp[pos] = (coded_idx as u8, c0, c1);
+                                top_awp_cost[pos] = scost;
+                                if pos == 1 && top_awp_cost[1] < top_awp_cost[0] {
+                                    top_awp.swap(0, 1);
+                                    top_awp_cost.swap(0, 1);
+                                }
+                            }
+                        }
+                    }
+                    coded_idx += awp_step;
+                }
+
+                let mut best_awp_skip: Option<(u8, u8, u8)> = None;
+                let mut best_awp_skip_cost = 1e30_f64;
+
+                for &(a_idx, c0, c1) in &top_awp[..top_awp_cnt] {
+                    let mut cand = CuInfo::default();
+                    cand.x = x;
+                    cand.y = y;
+                    cand.w = w;
+                    cand.h = h;
+                    cand.depth = depth;
+                    cand.tree_comp = tree_comp;
+                    cand.cons_pred = cons_pred;
+                    cand.pred_mode = PredMode::Skip;
+                    cand.awp_flag = true;
+                    cand.awp_index = a_idx;
+                    cand.awp_cand_idx = [c0, c1];
+
+                    let b0 = st_base.frac_bits_q8;
+                    let (cost, dist) = eval_inter_cand(
+                        fw,
+                        ae_rdo,
+                        &st_base,
+                        state,
+                        &state_saved,
+                        scratch,
+                        rec_pic,
+                        &cand,
+                    );
+                    let dbits = ae_rdo.bits_q8() - b0;
+                    has_valid_inter = true;
+                    if cost < best_awp_skip_cost {
+                        best_awp_skip_cost = cost;
+                        best_awp_skip = Some((a_idx, c0, c1));
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_inter_sse = dist;
+                        best_bits_q8 = dbits;
+                        best_cu = cand;
+                        best_is_last = true;
+                    } else {
+                        best_is_last = false;
+                    }
+                }
+
+                if !side_gt_64 {
+                    if let Some((a_idx, c0, c1)) = best_awp_skip {
+                        let mut cand = CuInfo::default();
+                        cand.x = x;
+                        cand.y = y;
+                        cand.w = w;
+                        cand.h = h;
+                        cand.depth = depth;
+                        cand.tree_comp = tree_comp;
+                        cand.cons_pred = cons_pred;
+                        cand.pred_mode = PredMode::Direct;
+                        cand.awp_flag = true;
+                        cand.awp_index = a_idx;
+                        cand.awp_cand_idx = [c0, c1];
+                        cand.qp_delta = cu_qp_delta;
+
+                        let b0 = st_base.frac_bits_q8;
+                        let (cost, dist) = eval_inter_cand(
+                            fw,
+                            ae_rdo,
+                            &st_base,
+                            state,
+                            &state_saved,
+                            scratch,
+                            rec_pic,
+                            &cand,
+                        );
+                        let dbits = ae_rdo.bits_q8() - b0;
+                        if best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                            best_res_inter = Some((cand, cost));
+                        }
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_inter_sse = dist;
+                            best_bits_q8 = dbits;
+                            best_cu = cand;
+                            best_is_last = true;
+                        } else {
+                            best_is_last = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 1d. Affine Skip/Direct (Merge) RDO (Sec 9.5.7.8.7, requires W >= 16 && H >= 16) */
+        if sqh.affine_enable_flag != 0 && w >= 16 && h >= 16 {
+            let aff_cands = derive_affine_merge_cands(
+                sqh,
+                fw.ph,
+                rec_pic,
+                fw.dpb,
+                x,
+                y,
+                w,
+                h,
+                fw.patch_id,
+            );
+            let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+            let o_stride = fw.orig_pic.stride_y;
+            let aff_rdo_k = if fw.params.umve_max_steps >= 5 {
+                2usize
+            } else {
+                1usize
+            };
+            let mut top_aff = [0u8; 2];
+            let mut top_aff_cost = [1e30_f64; 2];
+            let mut top_aff_cnt = 0usize;
+
+            for (idx, ac) in aff_cands.iter().enumerate() {
+                if !check_affine_cand_memory_access(w, h, ac) {
+                    continue;
+                }
+                let sub_size =
+                    if ac.inter_dir == InterDir::Bi || fw.ph.affine_subblock_size_flag != 0 {
+                        8usize
+                    } else {
+                        4usize
+                    };
+                let n_sb = (w / sub_size) * (h / sub_size);
+                let mut pir_ok = true;
+                if ac.inter_dir != InterDir::L1 {
+                    derive_affine_subblock_mvs(
+                        w,
+                        h,
+                        sub_size,
+                        ac.num_cp,
+                        &ac.cpmv[0],
+                        &mut scratch.affine_mv_l0[..n_sb],
+                    );
+                    if !affine_subblocks_respect_pir(
+                        x,
+                        w,
+                        h,
+                        sub_size,
+                        &scratch.affine_mv_l0[..n_sb],
+                        fw.pir_max_ref_x,
+                    ) {
+                        pir_ok = false;
+                    }
+                }
+                if pir_ok && ac.inter_dir != InterDir::L0 {
+                    derive_affine_subblock_mvs(
+                        w,
+                        h,
+                        sub_size,
+                        ac.num_cp,
+                        &ac.cpmv[1],
+                        &mut scratch.affine_mv_l1[..n_sb],
+                    );
+                    if !affine_subblocks_respect_pir(
+                        x,
+                        w,
+                        h,
+                        sub_size,
+                        &scratch.affine_mv_l1[..n_sb],
+                        fw.pir_max_ref_x,
+                    ) {
+                        pir_ok = false;
+                    }
+                }
+                if !pir_ok {
+                    continue;
+                }
+
+                mc_affine_block(
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    ac.inter_dir,
+                    ac.ref_idx,
+                    sub_size,
+                    &scratch.affine_mv_l0[..n_sb],
+                    &scratch.affine_mv_l1[..n_sb],
+                    sqh.bit_depth,
+                    Some((&mut scratch.pred_y[..area], w)),
+                    None,
+                    None,
+                    &mut scratch.me,
+                );
+                let dist = sad_u16(
+                    &fw.orig_pic.y_buf[o_base..],
+                    o_stride,
+                    &scratch.pred_y[..area],
+                    w,
+                    w,
+                    h,
+                ) as f64;
+                let scost = dist + fw.lambda_sad * (3.0 + (idx as f64));
+                if top_aff_cnt < aff_rdo_k || scost < top_aff_cost[top_aff_cnt - 1] {
+                    let pos = if top_aff_cnt < aff_rdo_k {
+                        let p = top_aff_cnt;
+                        top_aff_cnt += 1;
+                        p
+                    } else {
+                        aff_rdo_k - 1
+                    };
+                    top_aff[pos] = idx as u8;
+                    top_aff_cost[pos] = scost;
+                    if pos == 1 && top_aff_cost[1] < top_aff_cost[0] {
+                        top_aff.swap(0, 1);
+                        top_aff_cost.swap(0, 1);
+                    }
+                }
+            }
+
+            let mut best_aff_skip: Option<u8> = None;
+            let mut best_aff_skip_cost = 1e30_f64;
+
+            for &a_idx in &top_aff[..top_aff_cnt] {
+                let mut cand = CuInfo::default();
+                cand.x = x;
+                cand.y = y;
+                cand.w = w;
+                cand.h = h;
+                cand.depth = depth;
+                cand.tree_comp = tree_comp;
+                cand.cons_pred = cons_pred;
+                cand.pred_mode = PredMode::Skip;
+                cand.affine_flag = true;
+                cand.affine_cand_idx = a_idx;
+
+                let b0 = st_base.frac_bits_q8;
+                let (cost, dist) = eval_inter_cand(
+                    fw,
+                    ae_rdo,
+                    &st_base,
+                    state,
+                    &state_saved,
+                    scratch,
+                    rec_pic,
+                    &cand,
+                );
+                let dbits = ae_rdo.bits_q8() - b0;
+                has_valid_inter = true;
+                if cost < best_aff_skip_cost {
+                    best_aff_skip_cost = cost;
+                    best_aff_skip = Some(a_idx);
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_inter_sse = dist;
+                    best_bits_q8 = dbits;
+                    best_cu = cand;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+
+            if !side_gt_64 {
+                if let Some(a_idx) = best_aff_skip {
+                    let mut cand = CuInfo::default();
+                    cand.x = x;
+                    cand.y = y;
+                    cand.w = w;
+                    cand.h = h;
+                    cand.depth = depth;
+                    cand.tree_comp = tree_comp;
+                    cand.cons_pred = cons_pred;
+                    cand.pred_mode = PredMode::Direct;
+                    cand.affine_flag = true;
+                    cand.affine_cand_idx = a_idx;
+                    cand.qp_delta = cu_qp_delta;
+
+                    let b0 = st_base.frac_bits_q8;
+                    let (cost, dist) = eval_inter_cand(
+                        fw,
+                        ae_rdo,
+                        &st_base,
+                        state,
+                        &state_saved,
+                        scratch,
+                        rec_pic,
+                        &cand,
+                    );
+                    let dbits = ae_rdo.bits_q8() - b0;
+                    if best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                        best_res_inter = Some((cand, cost));
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_inter_sse = dist;
+                        best_bits_q8 = dbits;
+                        best_cu = cand;
+                        best_is_last = true;
+                    } else {
+                        best_is_last = false;
+                    }
+                }
+            }
+        }
     }
 
     /* 2. Inter AMVP + Motion Estimation (L0, L1, and Bi) */
@@ -3612,6 +4869,8 @@ fn search_inter_and_intra_cu(
     }
 
     /* Bi-prediction (only in B-frame when area >= 64 per Appendix B.2) */
+    let mut bi_seed0 = best_mv0;
+    let mut bi_seed1 = best_mv1;
     if is_b
         && area >= 64
         && num_act0 > 0
@@ -3644,6 +4903,8 @@ fn search_inter_and_intra_cu(
                     &mut scratch.me,
                 );
             }
+            bi_seed0 = bi0;
+            bi_seed1 = bi1;
 
             let (n_amvr, amvr_cands) = screen_amvr_cands(
                 fw,
@@ -3698,6 +4959,443 @@ fn search_inter_and_intra_cu(
                     best_is_last = true;
                 } else {
                     best_is_last = false;
+                }
+            }
+        }
+    }
+
+    /* Symmetric MVD (SMVD) Bi-prediction (Table 35, Sec 7.2.6, coexists with AMVR) */
+    if is_b
+        && area >= 64
+        && sqh.smvd_enable_flag != 0
+        && smvd_apply_flag(fw.ph)
+        && num_act0 > 0
+        && num_act1 > 0
+    {
+        if let (Some(ref0), Some(ref1)) = (fw.dpb.ref_pic(0, 0), fw.dpb.ref_pic(1, 0)) {
+            let modes: &[u8] = if sqh.amvr_enable_flag != 0 {
+                amvr_mode_list(fw.params.amvr_max_modes)
+            } else {
+                &[0u8]
+            };
+            let rdo_k = if sqh.amvr_enable_flag != 0 && fw.params.amvr_max_modes >= 5 {
+                2usize
+            } else {
+                1usize
+            };
+            let mut top_smvd = [(0u8, [Mv::ZERO; 2]); 2];
+            let mut top_cost = [1e30_f64; 2];
+            let mut top_cnt = 0usize;
+
+            for &amvr in modes {
+                let mvp0 = derive_mvp_with_amvr(
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    0,
+                    fw.patch_id,
+                    amvr,
+                );
+                let mvp1 = derive_mvp_with_amvr(
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    1,
+                    0,
+                    fw.patch_id,
+                    amvr,
+                );
+                let d0x = bi_seed0.x as i32 - mvp0.x as i32;
+                let d0y = bi_seed0.y as i32 - mvp0.y as i32;
+                let d1x = bi_seed1.x as i32 - mvp1.x as i32;
+                let d1y = bi_seed1.y as i32 - mvp1.y as i32;
+                let seeds = [
+                    (rounding_shift((d0x - d1x) >> 1, amvr), rounding_shift((d0y - d1y) >> 1, amvr)),
+                    (rounding_shift(d0x, amvr), rounding_shift(d0y, amvr)),
+                    (rounding_shift(-d1x, amvr), rounding_shift(-d1y, amvr)),
+                ];
+                let refine_iters = fw.params.bi_refine_iters.max(1);
+                let Some((smv0, smv1, scost)) = me_search_smvd_fast(
+                    fw.orig_pic,
+                    ref0,
+                    ref1,
+                    x,
+                    y,
+                    w,
+                    h,
+                    mvp0,
+                    mvp1,
+                    amvr,
+                    &seeds,
+                    sqh.bit_depth,
+                    fw.lambda_sad,
+                    refine_iters,
+                    fw.pir_max_ref_x,
+                    &mut scratch.me,
+                ) else {
+                    continue;
+                };
+                let amvr_pen = if sqh.amvr_enable_flag != 0 {
+                    ((amvr as f64) + if amvr < 4 { 1.0 } else { 0.0 }) * fw.lambda_sad
+                } else {
+                    0.0
+                };
+                let tot = scost as f64 + amvr_pen;
+                if top_cnt < rdo_k || tot < top_cost[top_cnt - 1] {
+                    let mut pos = if top_cnt < rdo_k {
+                        let p = top_cnt;
+                        top_cnt += 1;
+                        p
+                    } else {
+                        rdo_k - 1
+                    };
+                    top_smvd[pos] = (amvr, [smv0, smv1]);
+                    top_cost[pos] = tot;
+                    while pos > 0 && top_cost[pos] < top_cost[pos - 1] {
+                        top_cost.swap(pos, pos - 1);
+                        top_smvd.swap(pos, pos - 1);
+                        pos -= 1;
+                    }
+                }
+            }
+
+            for &(amvr_idx, mv_pair) in &top_smvd[..top_cnt] {
+                let mut cand = CuInfo::default();
+                cand.x = x;
+                cand.y = y;
+                cand.w = w;
+                cand.h = h;
+                cand.depth = depth;
+                cand.tree_comp = tree_comp;
+                cand.cons_pred = cons_pred;
+                cand.pred_mode = PredMode::Inter;
+                cand.inter_dir = InterDir::Bi;
+                cand.ref_idx = [0, 0];
+                cand.mv = mv_pair;
+                cand.amvr_idx = amvr_idx;
+                cand.smvd_flag = true;
+                cand.ctp_zero_flag = u8::from(side_gt_64);
+                cand.qp_delta = cu_qp_delta;
+
+                let b0 = st_base.frac_bits_q8;
+                let (cost, dist) = eval_inter_cand(
+                    fw,
+                    ae_rdo,
+                    &st_base,
+                    state,
+                    &state_saved,
+                    scratch,
+                    rec_pic,
+                    &cand,
+                );
+                let dbits = ae_rdo.bits_q8() - b0;
+                has_valid_inter = true;
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                    best_res_inter = Some((cand, cost));
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_inter_sse = dist;
+                    best_bits_q8 = dbits;
+                    best_cu = cand;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+        }
+    }
+
+    /* 2a-aff. Affine Inter AMVP (4-Parameter L0/L1/Bi, requires W >= 16 && H >= 16) */
+    if sqh.affine_enable_flag != 0 && w >= 16 && h >= 16 {
+        let aff_amvr_modes: &[u8] = if sqh.amvr_enable_flag == 0 {
+            &[0u8]
+        } else if fw.params.amvr_max_modes >= 5 {
+            &[0u8, 1, 2]
+        } else if fw.params.amvr_max_modes >= 3 {
+            &[0u8, 2]
+        } else {
+            &[0u8]
+        };
+
+        let mut best_aff_l0: Option<(u8, [[i32; 2]; 2], f64)> = None;
+        if num_act0 > 0 && fw.dpb.ref_pic(0, best_r0).is_some() {
+            for &amvr_i in aff_amvr_modes {
+                if let Some((cp, sc)) = search_affine_inter_uni(
+                    fw,
+                    rec_pic,
+                    scratch,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    best_r0 as i8,
+                    best_mv0,
+                    None,
+                    amvr_i,
+                ) {
+                    let amvr_pen = if sqh.amvr_enable_flag != 0 {
+                        ((amvr_i as f64) + 1.0) * fw.lambda_sad
+                    } else {
+                        0.0
+                    };
+                    let tot = sc + amvr_pen;
+                    if best_aff_l0.is_none_or(|(_, _, bc)| tot < bc) {
+                        best_aff_l0 = Some((amvr_i, cp, tot));
+                    }
+                }
+            }
+            if let Some((amvr_i, cp0, _)) = best_aff_l0 {
+                let mut cand = CuInfo::default();
+                cand.x = x;
+                cand.y = y;
+                cand.w = w;
+                cand.h = h;
+                cand.depth = depth;
+                cand.tree_comp = tree_comp;
+                cand.cons_pred = cons_pred;
+                cand.pred_mode = PredMode::Inter;
+                cand.inter_dir = InterDir::L0;
+                cand.ref_idx = [best_r0 as i8, -1];
+                cand.affine_flag = true;
+                cand.affine_amvr_idx = amvr_i;
+                cand.affine_cpmv[0] = cp0;
+                cand.smvd_flag = false;
+                cand.ctp_zero_flag = u8::from(side_gt_64);
+                cand.qp_delta = cu_qp_delta;
+
+                let b0 = st_base.frac_bits_q8;
+                let (cost, dist) = eval_inter_cand(
+                    fw,
+                    ae_rdo,
+                    &st_base,
+                    state,
+                    &state_saved,
+                    scratch,
+                    rec_pic,
+                    &cand,
+                );
+                let dbits = ae_rdo.bits_q8() - b0;
+                has_valid_inter = true;
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                    best_res_inter = Some((cand, cost));
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_inter_sse = dist;
+                    best_bits_q8 = dbits;
+                    best_cu = cand;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+        }
+
+        let mut best_aff_l1: Option<(u8, [[i32; 2]; 2], f64)> = None;
+        if is_b && num_act1 > 0 && fw.dpb.ref_pic(1, best_r1).is_some() {
+            for &amvr_i in aff_amvr_modes {
+                if let Some((cp, sc)) = search_affine_inter_uni(
+                    fw,
+                    rec_pic,
+                    scratch,
+                    x,
+                    y,
+                    w,
+                    h,
+                    1,
+                    best_r1 as i8,
+                    best_mv1,
+                    None,
+                    amvr_i,
+                ) {
+                    let amvr_pen = if sqh.amvr_enable_flag != 0 {
+                        ((amvr_i as f64) + 1.0) * fw.lambda_sad
+                    } else {
+                        0.0
+                    };
+                    let tot = sc + amvr_pen;
+                    if best_aff_l1.is_none_or(|(_, _, bc)| tot < bc) {
+                        best_aff_l1 = Some((amvr_i, cp, tot));
+                    }
+                }
+            }
+            if let Some((amvr_i, cp1, _)) = best_aff_l1 {
+                let mut cand = CuInfo::default();
+                cand.x = x;
+                cand.y = y;
+                cand.w = w;
+                cand.h = h;
+                cand.depth = depth;
+                cand.tree_comp = tree_comp;
+                cand.cons_pred = cons_pred;
+                cand.pred_mode = PredMode::Inter;
+                cand.inter_dir = InterDir::L1;
+                cand.ref_idx = [-1, best_r1 as i8];
+                cand.affine_flag = true;
+                cand.affine_amvr_idx = amvr_i;
+                cand.affine_cpmv[1] = cp1;
+                cand.smvd_flag = false;
+                cand.ctp_zero_flag = u8::from(side_gt_64);
+                cand.qp_delta = cu_qp_delta;
+
+                let b0 = st_base.frac_bits_q8;
+                let (cost, dist) = eval_inter_cand(
+                    fw,
+                    ae_rdo,
+                    &st_base,
+                    state,
+                    &state_saved,
+                    scratch,
+                    rec_pic,
+                    &cand,
+                );
+                let dbits = ae_rdo.bits_q8() - b0;
+                has_valid_inter = true;
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                    best_res_inter = Some((cand, cost));
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_inter_sse = dist;
+                    best_bits_q8 = dbits;
+                    best_cu = cand;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+        }
+
+        /* Bi-pred 4-parameter Affine Inter AMVP (uses 8x8 subblocks per Sec 9.5.7.4.2) */
+        if is_b && area >= 64 {
+            if let (Some((amvr0, raw_cp0, _)), Some((_, raw_cp1, _))) = (best_aff_l0, best_aff_l1) {
+                let bi_amvr = amvr0;
+                let mvr = affine_amvr_shift(bi_amvr);
+                let mvp0 = derive_affine_mvp(
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    best_r0 as i8,
+                    fw.patch_id,
+                    bi_amvr,
+                );
+                let mvp1 = derive_affine_mvp(
+                    rec_pic,
+                    fw.dpb,
+                    x,
+                    y,
+                    w,
+                    h,
+                    1,
+                    best_r1 as i8,
+                    fw.patch_id,
+                    bi_amvr,
+                );
+                let mut cp0 = [[0i32; 2]; 2];
+                let mut cp1 = [[0i32; 2]; 2];
+                for cp in 0..2 {
+                    for axis in 0..2 {
+                        let d0 = rounding_shift(raw_cp0[cp][axis] - mvp0[cp][axis], mvr);
+                        cp0[cp][axis] = clip3(-131072, 131071, mvp0[cp][axis] + (d0 << mvr));
+                        let d1 = rounding_shift(raw_cp1[cp][axis] - mvp1[cp][axis], mvr);
+                        cp1[cp][axis] = clip3(-131072, 131071, mvp1[cp][axis] + (d1 << mvr));
+                    }
+                }
+                let cp0_3 = [cp0[0], cp0[1], [0, 0]];
+                let cp1_3 = [cp1[0], cp1[1], [0, 0]];
+                if check_affine_memory_access(w, h, 2, &cp0_3)
+                    && check_affine_memory_access(w, h, 2, &cp1_3)
+                {
+                    let n_sb = (w / 8) * (h / 8);
+                    derive_affine_subblock_mvs(
+                        w,
+                        h,
+                        8,
+                        2,
+                        &cp0_3,
+                        &mut scratch.affine_mv_l0[..n_sb],
+                    );
+                    derive_affine_subblock_mvs(
+                        w,
+                        h,
+                        8,
+                        2,
+                        &cp1_3,
+                        &mut scratch.affine_mv_l1[..n_sb],
+                    );
+                    if affine_subblocks_respect_pir(
+                        x,
+                        w,
+                        h,
+                        8,
+                        &scratch.affine_mv_l0[..n_sb],
+                        fw.pir_max_ref_x,
+                    ) && affine_subblocks_respect_pir(
+                        x,
+                        w,
+                        h,
+                        8,
+                        &scratch.affine_mv_l1[..n_sb],
+                        fw.pir_max_ref_x,
+                    ) {
+                        let mut cand = CuInfo::default();
+                        cand.x = x;
+                        cand.y = y;
+                        cand.w = w;
+                        cand.h = h;
+                        cand.depth = depth;
+                        cand.tree_comp = tree_comp;
+                        cand.cons_pred = cons_pred;
+                        cand.pred_mode = PredMode::Inter;
+                        cand.inter_dir = InterDir::Bi;
+                        cand.ref_idx = [best_r0 as i8, best_r1 as i8];
+                        cand.affine_flag = true;
+                        cand.affine_amvr_idx = bi_amvr;
+                        cand.affine_cpmv[0] = cp0;
+                        cand.affine_cpmv[1] = cp1;
+                        cand.smvd_flag = false;
+                        cand.ctp_zero_flag = u8::from(side_gt_64);
+                        cand.qp_delta = cu_qp_delta;
+
+                        let b0 = st_base.frac_bits_q8;
+                        let (cost, dist) = eval_inter_cand(
+                            fw,
+                            ae_rdo,
+                            &st_base,
+                            state,
+                            &state_saved,
+                            scratch,
+                            rec_pic,
+                            &cand,
+                        );
+                        let dbits = ae_rdo.bits_q8() - b0;
+                        has_valid_inter = true;
+                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                            best_res_inter = Some((cand, cost));
+                        }
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_inter_sse = dist;
+                            best_bits_q8 = dbits;
+                            best_cu = cand;
+                            best_is_last = true;
+                        } else {
+                            best_is_last = false;
+                        }
+                    }
                 }
             }
         }
@@ -5080,6 +6778,8 @@ fn copy_patch_region(dst: &mut Avs3Pic, src: &Avs3Pic, pht: &Avs3PatchHdr, lcu_s
         dst.ref_idx[0][row_d..row_d + sw].copy_from_slice(&src.ref_idx[0][row_s..row_s + sw]);
         dst.ref_idx[1][row_d..row_d + sw].copy_from_slice(&src.ref_idx[1][row_s..row_s + sw]);
         dst.bv[row_d..row_d + sw].copy_from_slice(&src.bv[row_s..row_s + sw]);
+        dst.affine_flag[row_d..row_d + sw].copy_from_slice(&src.affine_flag[row_s..row_s + sw]);
+        dst.cu_pos_size[row_d..row_d + sw].copy_from_slice(&src.cu_pos_size[row_s..row_s + sw]);
     }
 }
 
@@ -5096,6 +6796,7 @@ fn encode_single_patch(
     lambda_sse: f64,
     lambda_sad: f64,
     params: PresetParams,
+    rdoq_enable: bool,
     is_placebo: bool,
     pir_refresh_col: Option<usize>,
     rc: &RateControl,
@@ -5108,15 +6809,23 @@ fn encode_single_patch(
     arena: &mut PlanArena,
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
+    mut save_plan: Option<&mut PatchPlanBuf>,
 ) {
     let lcu_size = sqh.lcu_size;
-    write_patch_hdr(bs, sqh, ph, pht);
+    let emit_bs = save_plan.is_none();
+    let use_single_pass = params.single_pass_commit && emit_bs;
+    if emit_bs {
+        write_patch_hdr(bs, sqh, ph, pht);
+    } else if let Some(pb) = save_plan.as_deref_mut() {
+        pb.recs.clear();
+        pb.lcu_ranges.clear();
+    }
     if rec_pic.bit_depth == 8 && rec_pic.y_buf_u8.len() == rec_pic.y_buf.len() {
         rec_pic.y_u8_valid = true;
     }
 
     ae_real.reset(ph.pic_type);
-    if !params.single_pass_commit {
+    if !use_single_pass {
         ae_rdo.reset_rdo(ph.pic_type);
     }
     /* Disjoint per-patch CU ID space guarantees identical DBF decisions under MT & ST */
@@ -5140,6 +6849,7 @@ fn encode_single_patch(
         lambda_sse,
         lambda_sad,
         params,
+        rdoq_enable,
         is_placebo,
         pir_force_intra: false,
         pir_max_ref_x: None,
@@ -5194,7 +6904,7 @@ fn encode_single_patch(
                 None,
             );
 
-            if params.single_pass_commit {
+            if use_single_pass {
                 /* Single-pass direct commit (ultrafast / zl-ultrafast): zero ae_rdo/replay overhead */
                 patch_bits_est += encode_lcu_single_pass(
                     &fw,
@@ -5239,6 +6949,12 @@ fn encode_single_patch(
                 );
                 patch_bits_est += (ae_rdo.bits_q8().saturating_sub(b_lcu_start) >> 8) as u64;
 
+                if let Some(pb) = save_plan.as_deref_mut() {
+                    let start = pb.recs.len();
+                    pb.recs.extend_from_slice(&arena.cur_plan[..arena.cur_plan_len]);
+                    pb.lcu_ranges.push((start, arena.cur_plan_len));
+                }
+
                 /* Phase 2: Deterministic commit into real MAEC & rec_pic */
                 *state = state_lcu;
                 clear_scu_region(rec_pic, x0, y0, lcu_size, lcu_size);
@@ -5262,6 +6978,118 @@ fn encode_single_patch(
                     &mut cursor,
                 );
             }
+
+            cabac_encode_lcu_end(ae_real, is_last_lcu);
+        }
+    }
+
+    if emit_bs {
+        ae_real.finish(bs);
+        write_patch_end(bs);
+    }
+}
+
+/// Stage 3 deterministic patch emission for two-stage ESAO/ALF/EALF picture packaging.
+/// Emits exact LCU loop-filter enable flags (`CTX_ESAO_LCU_ENABLE=398`, `CTX_ALF_LCU_ENABLE=9`,
+/// disjoint from all CU/SRCC contexts) right before replaying each saved LCU `PlanRec` tree into
+/// `replay_pic` (keeping post-DBF/ESAO/ALF `rec_pic` intact for MD5 and DPB).
+#[allow(clippy::too_many_arguments)]
+fn replay_single_patch_with_lf(
+    sqh: &Avs3Sqh,
+    dpb: &Dpb,
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    orig_pic: &Avs3Pic,
+    patch_id: u16,
+    lambda_sse: f64,
+    lambda_sad: f64,
+    params: PresetParams,
+    rdoq_enable: bool,
+    is_placebo: bool,
+    plan_buf: &PatchPlanBuf,
+    bs: &mut Bitstream,
+    ae_real: &mut MaecEncoder,
+    state: &mut TreeState,
+    scratch: &mut EncScratch,
+    replay_pic: &mut Avs3Pic,
+) {
+    let lcu_size = sqh.lcu_size;
+    write_patch_hdr(bs, sqh, ph, pht);
+    if replay_pic.bit_depth == 8 && replay_pic.y_buf_u8.len() == replay_pic.y_buf.len() {
+        replay_pic.y_u8_valid = true;
+    }
+
+    ae_real.reset(ph.pic_type);
+    state.next_cu_id = (patch_id as u32) << 20;
+    state.last_luma_cu_qp = pht.patch_qp as i32;
+    let mut prev_delta_qp = 0i32;
+
+    let total_lcus = pht.lcu_w * pht.lcu_h;
+    let mut lcu_done = 0usize;
+
+    let fw = FrameWork {
+        sqh,
+        dpb,
+        ph,
+        pht,
+        orig_pic,
+        patch_id,
+        lambda_sse,
+        lambda_sad,
+        params,
+        rdoq_enable,
+        is_placebo,
+        pir_force_intra: false,
+        pir_max_ref_x: None,
+        rc_lcu_qp_off: 0,
+        cutree_qp_map: None,
+        cutree_bw: 0,
+    };
+
+    for ly in pht.lcu_y..(pht.lcu_y + pht.lcu_h) {
+        state.hmvp.reset(sqh.num_of_hmvp_cand as usize);
+        state.intra_hmvp.reset(sqh.num_of_intra_hmvp_cand as usize);
+
+        for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
+            let x0 = lx * lcu_size;
+            let y0 = ly * lcu_size;
+            let lcu_idx = ly * sqh.pic_width_in_lcu + lx;
+            let (start, _len) = plan_buf.lcu_ranges[lcu_done];
+
+            lcu_done += 1;
+            let is_last_lcu = lcu_done == total_lcus;
+
+            cabac_encode_lcu_hdr(
+                ae_real,
+                sqh,
+                ph,
+                Some(pht),
+                0,
+                Some(&mut prev_delta_qp),
+                None,
+                None,
+                None,
+            );
+            cabac_encode_lcu_loop_filter_flags(ae_real, sqh, ph, lcu_idx);
+
+            let mut cursor = start;
+            replay_tree_node(
+                &fw,
+                ae_real,
+                state,
+                scratch,
+                replay_pic,
+                x0,
+                y0,
+                lcu_size,
+                lcu_size,
+                0,
+                true,
+                TreeComp::LumaChroma,
+                ConsPred::None,
+                &plan_buf.recs,
+                &mut cursor,
+            );
 
             cabac_encode_lcu_end(ae_real, is_last_lcu);
         }
@@ -5394,6 +7222,7 @@ impl EncCore {
 
         let mut after_pic_hdr_len = 0usize;
         let mut patch_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_patches);
+        let two_stage_lf = self.sqh.esao_enable_flag != 0 || self.sqh.alf_enable_flag != 0;
 
         /* Deterministic CBR/VBV Underflow Re-encode Guard (runs once unless BBV budget exceeded) */
         let max_attempts = if use_bbv_delay && (self.rc.enabled || self.rc.vbv_capped) {
@@ -5410,136 +7239,390 @@ impl EncCore {
                 }
                 rec_pic.clear_maps();
                 rec_pic.patch_id.fill(u16::MAX);
+                ph.esao = EsaoPicParam::default();
+                ph.alf = AlfPicParam::default();
+                ph.alf.is_ealf = self.sqh.ealf_enable_flag != 0;
+                ph.alf.luma_filter_num = 1;
+                ph.picture_alf_enable_flag = [0; 3];
             }
             rec_pic.qp = ph.picture_qp as i32;
             let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, pic_type);
             let lambda_sad = lambda_sse.sqrt();
+            let rdoq_enable = self.cfg.rdoq_enable && (!self.params.single_pass_commit || two_stage_lf);
 
-            /* Emit Picture Header (0xB3 for I, 0xB6 for P/B) with fixed ph.bbv_delay */
-            if pic_type == PicType::I {
-                write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph);
-            } else {
-                write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph);
-            }
-            after_pic_hdr_len = self.bs.byte_count();
-            patch_ranges.clear();
+            if !two_stage_lf {
+                /* Direct zero-overhead path (ESAO & ALF/EALF disabled) */
+                if pic_type == PicType::I {
+                    write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                } else {
+                    write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                }
+                after_pic_hdr_len = self.bs.byte_count();
+                patch_ranges.clear();
 
-            /* Patch Loop (Section 7.1.4 & 9.3): Deterministic ST or Multi-Patch MT */
-            if num_patches <= 1 || self.eff_threads <= 1 {
-                for p in 0..num_patches {
-                    let pht = patch_hdr_init(&self.sqh, &ph, p);
-                    let p_start = self.bs.byte_count();
-                    encode_single_patch(
-                        &self.sqh,
-                        &self.dpb,
-                        &ph,
-                        &pht,
-                        orig_pic,
-                        p as u16,
-                        lambda_sse,
-                        lambda_sad,
-                        self.params,
-                        self.is_placebo,
-                        pir_refresh_col,
-                        &self.rc,
-                        cutree_qp_map,
-                        cutree_bw,
-                        &mut self.bs,
-                        &mut self.ae_real,
-                        &mut self.ae_rdo,
-                        &mut self.state,
-                        &mut self.arena,
-                        &mut self.scratch,
-                        &mut rec_pic,
-                    );
-                    let p_end = self.bs.byte_count();
-                    patch_ranges.push((p_start, p_end));
+                if num_patches <= 1 || self.eff_threads <= 1 {
+                    for p in 0..num_patches {
+                        let pht = patch_hdr_init(&self.sqh, &ph, p);
+                        let p_start = self.bs.byte_count();
+                        encode_single_patch(
+                            &self.sqh,
+                            &self.dpb,
+                            &ph,
+                            &pht,
+                            orig_pic,
+                            p as u16,
+                            lambda_sse,
+                            lambda_sad,
+                            self.params,
+                            rdoq_enable,
+                            self.is_placebo,
+                            pir_refresh_col,
+                            &self.rc,
+                            cutree_qp_map,
+                            cutree_bw,
+                            &mut self.bs,
+                            &mut self.ae_real,
+                            &mut self.ae_rdo,
+                            &mut self.state,
+                            &mut self.arena,
+                            &mut self.scratch,
+                            &mut rec_pic,
+                            None,
+                        );
+                        let p_end = self.bs.byte_count();
+                        patch_ranges.push((p_start, p_end));
+                    }
+                } else {
+                    let num_workers = self.eff_threads.min(num_patches);
+                    while self.workers.len() < num_workers {
+                        self.workers.push(PatchWorker::new(&self.sqh));
+                    }
+                    let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
+                        .map(|p| patch_hdr_init(&self.sqh, &ph, p))
+                        .collect();
+
+                    let sqh_ref = &self.sqh;
+                    let dpb_ref = &self.dpb;
+                    let ph_ref = &ph;
+                    let patch_hdrs_ref = &patch_hdrs;
+                    let rc_ref = &self.rc;
+                    let params = self.params;
+                    let is_placebo = self.is_placebo;
+
+                    std::thread::scope(|scope| {
+                        for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
+                            worker.rec_pic.doi = doi;
+                            worker.rec_pic.doi_mod = ph_ref.decode_order_index as i32;
+                            worker.rec_pic.poi = poi;
+                            worker.rec_pic.temporal_id = temporal_id;
+                            worker.rec_pic.pic_type = pic_type;
+                            worker.rec_pic.qp = ph_ref.picture_qp as i32;
+                            worker.rec_pic.coded_flag.fill(0);
+                            worker.rec_pic.patch_id.fill(u16::MAX);
+
+                            scope.spawn(move || {
+                                let mut p = wid;
+                                let mut slot = 0usize;
+                                while p < num_patches {
+                                    if slot >= worker.patch_bs.len() {
+                                        worker.patch_bs.push((p, Bitstream::with_capacity(16384)));
+                                    }
+                                    worker.patch_bs[slot].0 = p;
+                                    worker.patch_bs[slot].1.reset();
+                                    encode_single_patch(
+                                        sqh_ref,
+                                        dpb_ref,
+                                        ph_ref,
+                                        &patch_hdrs_ref[p],
+                                        orig_pic,
+                                        p as u16,
+                                        lambda_sse,
+                                        lambda_sad,
+                                        params,
+                                        rdoq_enable,
+                                        is_placebo,
+                                        pir_refresh_col,
+                                        rc_ref,
+                                        cutree_qp_map,
+                                        cutree_bw,
+                                        &mut worker.patch_bs[slot].1,
+                                        &mut worker.ae_real,
+                                        &mut worker.ae_rdo,
+                                        &mut worker.state,
+                                        &mut worker.arena,
+                                        &mut worker.scratch,
+                                        &mut worker.rec_pic,
+                                        None,
+                                    );
+                                    p += num_workers;
+                                    slot += 1;
+                                }
+                            });
+                        }
+                    });
+
+                    for p in 0..num_patches {
+                        let wid = p % num_workers;
+                        let slot = p / num_workers;
+                        let (pid, ref pbs) = self.workers[wid].patch_bs[slot];
+                        debug_assert_eq!(pid, p);
+                        let slice = pbs.as_slice();
+                        let p_start = self.bs.byte_count();
+                        self.bs.write_raw_bytes(slice);
+                        let p_end = self.bs.byte_count();
+                        patch_ranges.push((p_start, p_end));
+                        copy_patch_region(
+                            &mut rec_pic,
+                            &self.workers[wid].rec_pic,
+                            &patch_hdrs[p],
+                            lcu_size,
+                        );
+                    }
                 }
             } else {
-                /* Deterministic parallel multi-patch execution via std::thread::scope (100% safe Rust) */
-                let num_workers = self.eff_threads.min(num_patches);
-                while self.workers.len() < num_workers {
-                    self.workers.push(PatchWorker::new(&self.sqh));
-                }
+                /* Two-Stage Picture Packaging for ESAO + ALF/EALF:
+                 * Stage 1: Encode all patches (saving per-LCU PlanRecs) & merge rec_pic
+                 * Stage 1.5/2: Run DBF -> ESAO -> ALF/EALF on rec_pic & populate ph.{esao,alf}
+                 * Stage 3: Emit PicHdr with final LF params + replay patches with LCU LF flags */
                 let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
                     .map(|p| patch_hdr_init(&self.sqh, &ph, p))
                     .collect();
 
-                let sqh_ref = &self.sqh;
-                let dpb_ref = &self.dpb;
-                let ph_ref = &ph;
-                let patch_hdrs_ref = &patch_hdrs;
-                let rc_ref = &self.rc;
-                let params = self.params;
-                let is_placebo = self.is_placebo;
-
-                std::thread::scope(|scope| {
-                    for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
-                        worker.rec_pic.doi = doi;
-                        worker.rec_pic.doi_mod = ph_ref.decode_order_index as i32;
-                        worker.rec_pic.poi = poi;
-                        worker.rec_pic.temporal_id = temporal_id;
-                        worker.rec_pic.pic_type = pic_type;
-                        worker.rec_pic.qp = ph_ref.picture_qp as i32;
-                        worker.rec_pic.coded_flag.fill(0);
-                        worker.rec_pic.patch_id.fill(u16::MAX);
-
-                        scope.spawn(move || {
-                            let mut p = wid;
-                            let mut slot = 0usize;
-                            while p < num_patches {
-                                if slot >= worker.patch_bs.len() {
-                                    worker.patch_bs.push((p, Bitstream::with_capacity(16384)));
-                                }
-                                worker.patch_bs[slot].0 = p;
-                                worker.patch_bs[slot].1.reset();
-                                encode_single_patch(
-                                    sqh_ref,
-                                    dpb_ref,
-                                    ph_ref,
-                                    &patch_hdrs_ref[p],
-                                    orig_pic,
-                                    p as u16,
-                                    lambda_sse,
-                                    lambda_sad,
-                                    params,
-                                    is_placebo,
-                                    pir_refresh_col,
-                                    rc_ref,
-                                    cutree_qp_map,
-                                    cutree_bw,
-                                    &mut worker.patch_bs[slot].1,
-                                    &mut worker.ae_real,
-                                    &mut worker.ae_rdo,
-                                    &mut worker.state,
-                                    &mut worker.arena,
-                                    &mut worker.scratch,
-                                    &mut worker.rec_pic,
-                                );
-                                p += num_workers;
-                                slot += 1;
-                            }
-                        });
+                if num_patches <= 1 || self.eff_threads <= 1 {
+                    while self.st_patch_plans.len() < num_patches {
+                        self.st_patch_plans.push(PatchPlanBuf::default());
                     }
-                });
+                    for p in 0..num_patches {
+                        encode_single_patch(
+                            &self.sqh,
+                            &self.dpb,
+                            &ph,
+                            &patch_hdrs[p],
+                            orig_pic,
+                            p as u16,
+                            lambda_sse,
+                            lambda_sad,
+                            self.params,
+                            rdoq_enable,
+                            self.is_placebo,
+                            pir_refresh_col,
+                            &self.rc,
+                            cutree_qp_map,
+                            cutree_bw,
+                            &mut self.bs,
+                            &mut self.ae_real,
+                            &mut self.ae_rdo,
+                            &mut self.state,
+                            &mut self.arena,
+                            &mut self.scratch,
+                            &mut rec_pic,
+                            Some(&mut self.st_patch_plans[p]),
+                        );
+                    }
+                } else {
+                    let num_workers = self.eff_threads.min(num_patches);
+                    while self.workers.len() < num_workers {
+                        self.workers.push(PatchWorker::new(&self.sqh));
+                    }
+                    let sqh_ref = &self.sqh;
+                    let dpb_ref = &self.dpb;
+                    let ph_ref = &ph;
+                    let patch_hdrs_ref = &patch_hdrs;
+                    let rc_ref = &self.rc;
+                    let params = self.params;
+                    let is_placebo = self.is_placebo;
 
-                /* Deterministic merge in ascending patch index order 0..num_patches */
-                for p in 0..num_patches {
-                    let wid = p % num_workers;
-                    let slot = p / num_workers;
-                    let (pid, ref pbs) = self.workers[wid].patch_bs[slot];
-                    debug_assert_eq!(pid, p);
-                    let slice = pbs.as_slice();
-                    let p_start = self.bs.byte_count();
-                    self.bs.write_raw_bytes(slice);
-                    let p_end = self.bs.byte_count();
-                    patch_ranges.push((p_start, p_end));
-                    copy_patch_region(
-                        &mut rec_pic,
-                        &self.workers[wid].rec_pic,
-                        &patch_hdrs[p],
-                        lcu_size,
-                    );
+                    std::thread::scope(|scope| {
+                        for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
+                            worker.rec_pic.doi = doi;
+                            worker.rec_pic.doi_mod = ph_ref.decode_order_index as i32;
+                            worker.rec_pic.poi = poi;
+                            worker.rec_pic.temporal_id = temporal_id;
+                            worker.rec_pic.pic_type = pic_type;
+                            worker.rec_pic.qp = ph_ref.picture_qp as i32;
+                            worker.rec_pic.coded_flag.fill(0);
+                            worker.rec_pic.patch_id.fill(u16::MAX);
+
+                            scope.spawn(move || {
+                                let mut p = wid;
+                                let mut slot = 0usize;
+                                while p < num_patches {
+                                    if slot >= worker.patch_bs.len() {
+                                        worker.patch_bs.push((p, Bitstream::with_capacity(16384)));
+                                    }
+                                    if slot >= worker.patch_plans.len() {
+                                        worker.patch_plans.push((p, PatchPlanBuf::default()));
+                                    }
+                                    worker.patch_bs[slot].0 = p;
+                                    worker.patch_plans[slot].0 = p;
+                                    encode_single_patch(
+                                        sqh_ref,
+                                        dpb_ref,
+                                        ph_ref,
+                                        &patch_hdrs_ref[p],
+                                        orig_pic,
+                                        p as u16,
+                                        lambda_sse,
+                                        lambda_sad,
+                                        params,
+                                        rdoq_enable,
+                                        is_placebo,
+                                        pir_refresh_col,
+                                        rc_ref,
+                                        cutree_qp_map,
+                                        cutree_bw,
+                                        &mut worker.patch_bs[slot].1,
+                                        &mut worker.ae_real,
+                                        &mut worker.ae_rdo,
+                                        &mut worker.state,
+                                        &mut worker.arena,
+                                        &mut worker.scratch,
+                                        &mut worker.rec_pic,
+                                        Some(&mut worker.patch_plans[slot].1),
+                                    );
+                                    p += num_workers;
+                                    slot += 1;
+                                }
+                            });
+                        }
+                    });
+
+                    for p in 0..num_patches {
+                        let wid = p % num_workers;
+                        copy_patch_region(
+                            &mut rec_pic,
+                            &self.workers[wid].rec_pic,
+                            &patch_hdrs[p],
+                            lcu_size,
+                        );
+                    }
+                }
+
+                /* Stage 1.5: In-Loop Deblocking Filter (Sec 9.10) */
+                deblock_pic(&mut rec_pic, &self.sqh, &ph, Some(&self.dpb));
+
+                /* Stage 2: Solve & Apply ESAO (Sec 9.11.2) -> ALF/EALF (Sec 9.12) */
+                if self.sqh.esao_enable_flag != 0 {
+                    esao_encode_picture(orig_pic, &mut rec_pic, &self.sqh, &mut ph, lambda_sse);
+                }
+                if self.sqh.alf_enable_flag != 0 {
+                    alf_encode_picture(orig_pic, &mut rec_pic, &self.sqh, &mut ph, lambda_sse);
+                }
+
+                /* Stage 3: Emit Final PicHdr (with solved ESAO/ALF params) + Patch Replay */
+                self.bs.reset();
+                if emit_sqh {
+                    write_sqh(&mut self.bs, &self.sqh);
+                }
+                if pic_type == PicType::I {
+                    write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                } else {
+                    write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                }
+                after_pic_hdr_len = self.bs.byte_count();
+                patch_ranges.clear();
+
+                if num_patches <= 1 || self.eff_threads <= 1 {
+                    let replay_pic = self.replay_pic.get_or_insert_with(|| {
+                        Avs3Pic::new(
+                            self.sqh.horizontal_size as usize,
+                            self.sqh.vertical_size as usize,
+                            self.sqh.lcu_size,
+                            self.sqh.bit_depth,
+                            true,
+                        )
+                    });
+                    replay_pic.doi = doi;
+                    replay_pic.doi_mod = ph.decode_order_index as i32;
+                    replay_pic.poi = poi;
+                    replay_pic.temporal_id = temporal_id;
+                    replay_pic.pic_type = pic_type;
+                    replay_pic.qp = ph.picture_qp as i32;
+                    replay_pic.clear_maps();
+                    replay_pic.patch_id.fill(u16::MAX);
+
+                    for p in 0..num_patches {
+                        let p_start = self.bs.byte_count();
+                        replay_single_patch_with_lf(
+                            &self.sqh,
+                            &self.dpb,
+                            &ph,
+                            &patch_hdrs[p],
+                            orig_pic,
+                            p as u16,
+                            lambda_sse,
+                            lambda_sad,
+                            self.params,
+                            rdoq_enable,
+                            self.is_placebo,
+                            &self.st_patch_plans[p],
+                            &mut self.bs,
+                            &mut self.ae_real,
+                            &mut self.state,
+                            &mut self.scratch,
+                            replay_pic,
+                        );
+                        let p_end = self.bs.byte_count();
+                        patch_ranges.push((p_start, p_end));
+                    }
+                } else {
+                    let num_workers = self.eff_threads.min(num_patches);
+                    let sqh_ref = &self.sqh;
+                    let dpb_ref = &self.dpb;
+                    let ph_ref = &ph;
+                    let patch_hdrs_ref = &patch_hdrs;
+                    let params = self.params;
+                    let is_placebo = self.is_placebo;
+
+                    std::thread::scope(|scope| {
+                        for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
+                            worker.rec_pic.clear_maps();
+                            worker.rec_pic.patch_id.fill(u16::MAX);
+
+                            scope.spawn(move || {
+                                let mut p = wid;
+                                let mut slot = 0usize;
+                                while p < num_patches {
+                                    debug_assert_eq!(worker.patch_plans[slot].0, p);
+                                    worker.patch_bs[slot].0 = p;
+                                    worker.patch_bs[slot].1.reset();
+                                    replay_single_patch_with_lf(
+                                        sqh_ref,
+                                        dpb_ref,
+                                        ph_ref,
+                                        &patch_hdrs_ref[p],
+                                        orig_pic,
+                                        p as u16,
+                                        lambda_sse,
+                                        lambda_sad,
+                                        params,
+                                        rdoq_enable,
+                                        is_placebo,
+                                        &worker.patch_plans[slot].1,
+                                        &mut worker.patch_bs[slot].1,
+                                        &mut worker.ae_real,
+                                        &mut worker.state,
+                                        &mut worker.scratch,
+                                        &mut worker.rec_pic,
+                                    );
+                                    p += num_workers;
+                                    slot += 1;
+                                }
+                            });
+                        }
+                    });
+
+                    for p in 0..num_patches {
+                        let wid = p % num_workers;
+                        let slot = p / num_workers;
+                        let (pid, ref pbs) = self.workers[wid].patch_bs[slot];
+                        debug_assert_eq!(pid, p);
+                        let slice = pbs.as_slice();
+                        let p_start = self.bs.byte_count();
+                        self.bs.write_raw_bytes(slice);
+                        let p_end = self.bs.byte_count();
+                        patch_ranges.push((p_start, p_end));
+                    }
                 }
             }
 
@@ -5568,8 +7651,10 @@ impl EncCore {
             on_patch(p, &final_raw[s..e]);
         }
 
-        /* Section 9.10: In-loop Deblocking Filter (no-op if disabled) */
-        deblock_pic(&mut rec_pic, &self.sqh, &ph, Some(&self.dpb));
+        /* Section 9.10: In-loop Deblocking Filter (already ran in Stage 1.5 if two_stage_lf) */
+        if !two_stage_lf {
+            deblock_pic(&mut rec_pic, &self.sqh, &ph, Some(&self.dpb));
+        }
 
         /* Table 13 extension_and_user_data(1): Picture MD5 user_data (0xB2) */
         let md5_user_data = if self.cfg.emit_md5 {
@@ -5709,6 +7794,8 @@ impl Avs3Encoder {
                 seq_hdr_emitted: false,
                 arena: PlanArena::new(),
                 scratch: EncScratch::new(),
+                replay_pic: None,
+                st_patch_plans: Vec::new(),
                 workers,
             },
             next_doi: 0,
@@ -6637,5 +8724,310 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_m7_rdoq_and_smvd_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_b_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let sx = (x + t * 4) as i32;
+                    let sy = (y + t * 2) as i32;
+                    row[x] = ((sx * 3 + sy * 5 + ((sx ^ sy) >> 2)) & 255) as Pel;
+                }
+            }
+            for y in 0..64 {
+                let u = pic.u_row_mut(y as isize);
+                for x in 0..128 {
+                    u[x] = (100 + ((x + y + t * 2) & 63)) as Pel;
+                }
+                let v = pic.v_row_mut(y as isize);
+                for x in 0..128 {
+                    v[x] = (150 - ((x + y + t) & 63)) as Pel;
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_w1 = |threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.qp = 28;
+            cfg.intra_period = 16;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.rdoq_enable = true;
+            cfg.smvd_enable = true;
+            cfg.amvr_enable = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create w1 enc");
+            let mut bs = Vec::new();
+            let mut rec_y = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..5 {
+                let p = make_b_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_y)
+        };
+
+        let (bs_s1, rec_s1) = run_w1(1, true);
+        let (bs_s0, rec_s0) = run_w1(1, false);
+        let (bs_t2, rec_t2) = run_w1(2, true);
+        assert!(!bs_s1.is_empty());
+        assert_eq!(bs_s1, bs_s0, "Wave 1 RDOQ+SMVD SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_s1, rec_s0, "Wave 1 RDOQ+SMVD SIMD vs scalar recon mismatch");
+        assert_eq!(bs_s1, bs_t2, "Wave 1 RDOQ+SMVD MT vs ST bitstream mismatch");
+        assert_eq!(rec_s1, rec_t2, "Wave 1 RDOQ+SMVD MT vs ST recon mismatch");
+    }
+
+    #[test]
+    fn test_m7_wave2_esao_alf_ealf_two_stage_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let sx = (x + t * 5) as i32;
+                    let sy = (y + t * 3) as i32;
+                    row[x] = ((sx * 3 + sy * 5 + ((sx ^ sy) >> 2)) & 255) as Pel;
+                }
+            }
+            for y in 0..64 {
+                let u = pic.u_row_mut(y as isize);
+                for x in 0..128 {
+                    u[x] = (100 + ((x + y + t * 2) & 63)) as Pel;
+                }
+                let v = pic.v_row_mut(y as isize);
+                for x in 0..128 {
+                    v[x] = (150 - ((x + y + t) & 63)) as Pel;
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_w2 = |threads: usize, simd: bool, esao: bool, alf: bool, ealf: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.qp = 28;
+            cfg.intra_period = 16;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.esao_enable = esao;
+            cfg.alf_enable = alf;
+            cfg.ealf_enable = ealf;
+            cfg.rdoq_enable = true;
+            cfg.smvd_enable = true;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create w2 enc");
+            let mut bs = Vec::new();
+            let mut rec_y = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..5 {
+                let p = make_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_y)
+        };
+
+        let (bs_none, rec_none) = run_w2(1, true, false, false, false);
+        let (bs_t1, rec_t1) = run_w2(1, true, true, true, true);
+        let (bs_t2, rec_t2) = run_w2(2, true, true, true, true);
+        let (bs_s0, rec_s0) = run_w2(1, false, true, true, true);
+        assert_ne!(bs_none, bs_t1, "ESAO+EALF must activate and modify bitstream");
+        assert_ne!(rec_none, rec_t1, "ESAO+EALF must modify reconstructed samples");
+        assert_eq!(bs_t1, bs_t2, "Wave 2 ESAO+EALF MT vs ST bitstream mismatch");
+        assert_eq!(rec_t1, rec_t2, "Wave 2 ESAO+EALF MT vs ST recon mismatch");
+        assert_eq!(bs_t1, bs_s0, "Wave 2 ESAO+EALF SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_t1, rec_s0, "Wave 2 ESAO+EALF SIMD vs scalar recon mismatch");
+    }
+
+    #[test]
+    fn test_m7_wave3_awp_affine_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        /* Synthetic rotating/zooming + diagonal split scene to trigger both AWP and Affine */
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            let angle = (t as f64) * 0.04;
+            let cos_a = angle.cos();
+            let sin_a = angle.sin();
+            let scale = 1.0 + (t as f64) * 0.015;
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let v = if x + y < 180 + t * 4 {
+                        /* Region 1: mild rotation + zoom (favors Affine) */
+                        let dx = (x as f64 - 64.0) * scale;
+                        let dy = (y as f64 - 64.0) * scale;
+                        let rx = (dx * cos_a - dy * sin_a) as i32;
+                        let ry = (dx * sin_a + dy * cos_a) as i32;
+                        ((rx * 3 + ry * 5 + ((rx ^ ry) & 31)) & 255) as Pel
+                    } else {
+                        /* Region 2: contrasting diagonal translation (favors AWP across boundary) */
+                        let sx = (x as i32) - (t as i32) * 3;
+                        let sy = (y as i32) + (t as i32) * 2;
+                        (((sx * 7 - sy * 4) + 128) & 255) as Pel
+                    };
+                    row[x] = v;
+                }
+            }
+            for y in 0..64 {
+                let u = pic.u_row_mut(y as isize);
+                for x in 0..128 {
+                    u[x] = (100 + ((x + y + t * 2) & 63)) as Pel;
+                }
+                let v = pic.v_row_mut(y as isize);
+                for x in 0..128 {
+                    v[x] = (150 - ((x + y + t) & 63)) as Pel;
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_w3 = |threads: usize, simd: bool, awp: bool, affine: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Medium, Tune::Default);
+            cfg.qp = 28;
+            cfg.intra_period = 16;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.awp_enable = awp;
+            cfg.affine_enable = affine;
+            cfg.amvr_enable = true;
+            cfg.umve_enable = true;
+            cfg.rdoq_enable = true;
+            cfg.smvd_enable = true;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create w3 enc");
+            let mut bs = Vec::new();
+            let mut rec_y = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..5 {
+                let p = make_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_y.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_y)
+        };
+
+        let (bs_base, _) = run_w3(1, true, false, false);
+        let (bs_t1, rec_t1) = run_w3(1, true, true, true);
+        let (bs_t2, rec_t2) = run_w3(2, true, true, true);
+        let (bs_s0, rec_s0) = run_w3(1, false, true, true);
+        assert_ne!(bs_base, bs_t1, "AWP+Affine must modify bitstream");
+        assert_eq!(bs_t1, bs_t2, "Wave 3 AWP+Affine MT vs ST bitstream mismatch");
+        assert_eq!(rec_t1, rec_t2, "Wave 3 AWP+Affine MT vs ST recon mismatch");
+        assert_eq!(bs_t1, bs_s0, "Wave 3 AWP+Affine SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_t1, rec_s0, "Wave 3 AWP+Affine SIMD vs scalar recon mismatch");
     }
 }

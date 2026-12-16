@@ -5,13 +5,14 @@
 use crate::bitstream::Bitstream;
 use crate::tables::{
     find_level_by_id, fps_to_frame_rate_code, frame_rate_code_to_fps, level_max_dpb,
-    select_level_id_with_bbv,
+    select_level_id_with_bbv, AVS3_ESAO_TABLE_UV,
 };
 use crate::types::{
-    align_up, avs3_log2, clip3, Avs3Cfg, Avs3PatchHdr, Avs3PicHdr, Avs3Sqh, PicType, Rpl,
-    AVS3_MAX_DPB_SIZE, AVS3_MAX_HMVP_CAND, AVS3_MAX_INTRA_HMVP_CAND, AVS3_MAX_PATCHES,
-    AVS3_MINI_SIZE, AVS3_MIN_CU_SIZE, AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8, AVS3_SC_INTER_PIC,
-    AVS3_SC_INTRA_PIC, AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START, AVS3_SC_USER_DATA,
+    align_up, avs3_log2, clip3, AlfPicParam, Avs3Cfg, Avs3PatchHdr, Avs3PicHdr, Avs3Sqh,
+    EsaoPicParam, PicType, Rpl, AVS3_MAX_DPB_SIZE, AVS3_MAX_HMVP_CAND, AVS3_MAX_INTRA_HMVP_CAND,
+    AVS3_MAX_PATCHES, AVS3_MINI_SIZE, AVS3_MIN_CU_SIZE, AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8,
+    AVS3_SC_INTER_PIC, AVS3_SC_INTRA_PIC, AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START,
+    AVS3_SC_USER_DATA,
 };
 
 /* =========================================================================
@@ -307,6 +308,11 @@ pub fn sqh_init(cfg: &Avs3Cfg) -> Result<Avs3Sqh, String> {
     sqh.maec_enable_flag = 1;
 
     /* Optional Tools (configurable via Avs3Cfg; all 0 in M1 default) */
+    sqh.smvd_enable_flag = u8::from(cfg.smvd_enable);
+    sqh.affine_enable_flag = u8::from(cfg.affine_enable);
+    sqh.asr_enable_flag = 0;
+    sqh.awp_enable_flag = u8::from(cfg.awp_enable);
+    sqh.affine_umve_enable_flag = sqh.affine_enable_flag; // Mandatory 1 in HP when Affine enabled (Table 14 p.36)
     sqh.amvr_enable_flag = u8::from(cfg.amvr_enable);
     sqh.num_of_hmvp_cand = cfg.num_hmvp_cand.min(AVS3_MAX_HMVP_CAND) as u8;
     sqh.umve_enable_flag = u8::from(cfg.umve_enable);
@@ -318,8 +324,8 @@ pub fn sqh_init(cfg: &Avs3Cfg) -> Result<Avs3Sqh, String> {
     sqh.sbt_enable_flag = u8::from(cfg.sbt_enable);
     sqh.esao_enable_flag = u8::from(cfg.esao_enable);
     sqh.sao_enable_flag = 0; // Mutually exclusive with ESAO
-    sqh.alf_enable_flag = u8::from(cfg.alf_enable);
-    sqh.ealf_enable_flag = u8::from(cfg.alf_enable && cfg.ealf_enable);
+    sqh.alf_enable_flag = u8::from(cfg.alf_enable || cfg.ealf_enable);
+    sqh.ealf_enable_flag = u8::from(cfg.ealf_enable);
     sqh.ibc_enable_flag = u8::from(cfg.ibc_enable);
     sqh.num_of_intra_hmvp_cand = if cfg.ibc_enable {
         cfg.num_intra_hmvp_cand.min(AVS3_MAX_INTRA_HMVP_CAND) as u8
@@ -390,6 +396,12 @@ pub fn pic_hdr_init(
      * enhanced_ts_flag syntax (Table 35), NOT IST/SBT (which use IstEnableFlag
      * / SbtEnableFlag directly). Keep 0 unless Transform Skip is used. */
     ph.picture_ts_enable_flag = 0;
+    ph.affine_subblock_size_flag = 0; // 0 = 4x4 uni-pred / 8x8 bi-pred
+    ph.picture_awp_refine_index = 0;
+    ph.esao = EsaoPicParam::default();
+    ph.alf = AlfPicParam::default();
+    ph.alf.is_ealf = sqh.ealf_enable_flag != 0;
+    ph.alf.luma_filter_num = 1;
     ph.picture_ibc_enable_flag = sqh.ibc_enable_flag;
     ph.picture_umve_step_set_index = if sqh.umve_enhancement_enable_flag != 0 {
         cfg.umve_step_set.min(1)
@@ -635,6 +647,101 @@ fn write_pic_rpl(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
     }
 }
 
+pub fn write_esao_pic_hdr(bs: &mut Bitstream, ph: &Avs3PicHdr) {
+    for comp in 0..3 {
+        let en = ph.esao.pic_enable[comp];
+        bs.write1(u32::from(en));
+        if en {
+            let lcu_ctrl = ph.esao.lcu_ctrl[comp];
+            bs.write1(u32::from(lcu_ctrl));
+            let set_num = if lcu_ctrl {
+                let sn = ph.esao.set_num[comp].clamp(1, 2);
+                bs.write1(u32::from(sn - 1));
+                sn as usize
+            } else {
+                1
+            };
+            for s in 0..set_num {
+                let (start_idx, num_coeff) = if comp == 0 {
+                    let param_m1 = ph.esao.luma_param_minus1[s].min(15);
+                    let luma_type = ph.esao.luma_type[s] & 1;
+                    bs.write_bits(u32::from(param_m1), 4);
+                    bs.write1(u32::from(luma_type));
+                    let classes = if luma_type != 0 { 9usize } else { 17usize };
+                    (0usize, classes * ((param_m1 as usize) + 1))
+                } else {
+                    let cidx = comp - 1;
+                    let param_idx = ph.esao.chroma_param_idx[cidx][s].min(95);
+                    let band_mode = ph.esao.chroma_band_mode[cidx][s];
+                    bs.write_bits(u32::from(param_idx), 7);
+                    bs.write1(u32::from(band_mode));
+                    if band_mode {
+                        let start_b = ph.esao.chroma_start_band[cidx][s];
+                        let band_n = ph.esao.chroma_band_num[cidx][s];
+                        bs.write_ue(u32::from(start_b));
+                        bs.write_ue(u32::from(band_n));
+                        (start_b as usize, band_n as usize)
+                    } else {
+                        (0usize, AVS3_ESAO_TABLE_UV[param_idx as usize])
+                    }
+                };
+                for i in start_idx..(start_idx + num_coeff) {
+                    bs.write_se(i32::from(ph.esao.coeff[comp][s][i]));
+                }
+            }
+        }
+    }
+}
+
+pub fn write_alf_pic_hdr(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    let en0 = ph.alf.pic_enable[0] || ph.picture_alf_enable_flag[0] != 0;
+    let en1 = ph.alf.pic_enable[1] || ph.picture_alf_enable_flag[1] != 0;
+    let en2 = ph.alf.pic_enable[2] || ph.picture_alf_enable_flag[2] != 0;
+    bs.write1(u32::from(en0));
+    bs.write1(u32::from(en1));
+    bs.write1(u32::from(en2));
+    if en0 || en1 || en2 {
+        let is_ealf = sqh.ealf_enable_flag != 0;
+        let coeff_num = if is_ealf { 15usize } else { 9usize };
+        let max_filters = if is_ealf { 64usize } else { 16usize };
+        if en0 {
+            let f_num = ph.alf.luma_filter_num.clamp(1, max_filters);
+            let f_num_m1 = f_num - 1;
+            bs.write_ue(f_num_m1 as u32);
+            if is_ealf {
+                bs.write_bits(u32::from(ph.alf.region_order_index & 0x3), 2);
+            }
+            for i in 0..f_num {
+                if i > 0 && f_num_m1 != (max_filters - 1) {
+                    bs.write_ue(u32::from(ph.alf.region_distance[i]));
+                }
+                for j in 0..coeff_num {
+                    bs.write_se(i32::from(ph.alf.luma_coeff[i][j]));
+                }
+                if is_ealf {
+                    bs.write_se(i32::from(ph.alf.luma_shift_minus6[i].clamp(-1, 1)));
+                }
+            }
+        }
+        if en1 {
+            for j in 0..coeff_num {
+                bs.write_se(i32::from(ph.alf.chroma_coeff[0][j]));
+            }
+            if is_ealf {
+                bs.write_se(i32::from(ph.alf.chroma_shift_minus6[0].clamp(-1, 1)));
+            }
+        }
+        if en2 {
+            for j in 0..coeff_num {
+                bs.write_se(i32::from(ph.alf.chroma_coeff[1][j]));
+            }
+            if is_ealf {
+                bs.write_se(i32::from(ph.alf.chroma_shift_minus6[1].clamp(-1, 1)));
+            }
+        }
+    }
+}
+
 fn write_pic_dbf_and_chroma_qp(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
     let is_hp = sqh.profile_id == AVS3_PROFILE_HIGH_8 || sqh.profile_id == AVS3_PROFILE_HIGH_10;
 
@@ -666,18 +773,14 @@ fn write_pic_dbf_and_chroma_qp(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHd
         bs.write1(ph.picture_weight_quant_enable_flag as u32);
     }
     if sqh.esao_enable_flag != 0 {
-        bs.write1(0);
-        bs.write1(0);
-        bs.write1(0);
+        write_esao_pic_hdr(bs, ph);
     }
     if sqh.ccsao_enable_flag != 0 {
         bs.write1(0);
         bs.write1(0);
     }
     if sqh.alf_enable_flag != 0 {
-        for c in 0..3 {
-            bs.write1(ph.picture_alf_enable_flag[c] as u32);
-        }
+        write_alf_pic_hdr(bs, sqh, ph);
     }
 }
 
@@ -1115,5 +1218,120 @@ mod tests {
         let parsed_delay_p = ((w >> 31) & 0xFFFF_FFFF) as u32;
         assert_eq!((w >> 63) & 1, 1);
         assert_eq!(parsed_delay_p, test_delay_p);
+    }
+
+    #[test]
+    fn test_m7_smvd_sqh_flag() {
+        let mut cfg_off = Avs3Cfg::default();
+        cfg_off.width = 256;
+        cfg_off.height = 128;
+        let sqh_off = sqh_init(&cfg_off).expect("sqh_init default smvd=0");
+        assert_eq!(sqh_off.smvd_enable_flag, 0);
+
+        let mut cfg_on = cfg_off.clone();
+        cfg_on.low_delay = false;
+        cfg_on.smvd_enable = true;
+        let sqh_on = sqh_init(&cfg_on).expect("sqh_init smvd=1");
+        assert_eq!(sqh_on.smvd_enable_flag, 1);
+    }
+
+    #[test]
+    fn test_m7_wave2_esao_alf_ealf_hls() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.esao_enable = true;
+        cfg.ealf_enable = true; // Must imply alf_enable_flag = 1
+        let sqh = sqh_init(&cfg).expect("sqh_init esao + ealf");
+        assert_eq!(sqh.sao_enable_flag, 0);
+        assert_eq!(sqh.esao_enable_flag, 1);
+        assert_eq!(sqh.alf_enable_flag, 1);
+        assert_eq!(sqh.ealf_enable_flag, 1);
+
+        let mut ph = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 28);
+        assert!(ph.alf.is_ealf);
+        ph.esao.pic_enable = [true, true, false];
+        ph.esao.lcu_ctrl = [true, false, false];
+        ph.esao.set_num[0] = 1;
+        ph.esao.luma_param_minus1[0] = 1; // param = 2
+        ph.esao.luma_type[0] = 1; // 9 classes -> 18 coeffs
+        ph.esao.coeff[0][0][0] = 3;
+        ph.esao.coeff[0][0][17] = -2;
+        ph.esao.chroma_param_idx[0][0] = 0; // EsaoTableUV[0] = 2 coeffs
+        ph.esao.coeff[1][0][0] = 1;
+        ph.esao.coeff[1][0][1] = -1;
+
+        ph.alf.pic_enable = [true, true, true];
+        ph.alf.luma_filter_num = 2;
+        ph.alf.region_order_index = 2;
+        ph.alf.region_distance[1] = 8;
+        ph.alf.luma_coeff[0][14] = 64;
+        ph.alf.luma_shift_minus6[0] = 1;
+        ph.alf.luma_coeff[1][14] = 64;
+        ph.alf.luma_shift_minus6[1] = -1;
+        ph.alf.chroma_coeff[0][14] = 64;
+        ph.alf.chroma_coeff[1][14] = 64;
+
+        let mut bs = Bitstream::new();
+        write_intra_pic_hdr(&mut bs, &sqh, &ph);
+        assert_eq!(&bs.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB3]);
+        assert!(bs.byte_count() > 16);
+
+        // Non-EALF 9-tap ALF path
+        let mut cfg_alf = cfg.clone();
+        cfg_alf.ealf_enable = false;
+        cfg_alf.alf_enable = true;
+        cfg_alf.low_delay = false;
+        let sqh_alf = sqh_init(&cfg_alf).expect("sqh_init esao + alf");
+        assert_eq!(sqh_alf.alf_enable_flag, 1);
+        assert_eq!(sqh_alf.ealf_enable_flag, 0);
+        let mut ph_p = pic_hdr_init(&sqh_alf, &cfg_alf, PicType::P, 1, 1, 28);
+        ph_p.alf.pic_enable = [true, false, false];
+        ph_p.alf.luma_filter_num = 1;
+        ph_p.alf.luma_coeff[0][8] = 64;
+        bs.reset();
+        write_inter_pic_hdr(&mut bs, &sqh_alf, &ph_p);
+        assert_eq!(&bs.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+    }
+
+    #[test]
+    fn test_m7_wave3_awp_affine_hls_and_tables() {
+        use crate::tables::{
+            AVS3_AWP_IDX_P, AVS3_AWP_MAX_VAL_P, AVS3_CHROMA_FILTER_32, AVS3_LUMA_FILTER_16,
+        };
+
+        for wi in 0..4 {
+            for hi in 0..4 {
+                assert_eq!(AVS3_AWP_IDX_P[wi][hi].len(), AVS3_AWP_MAX_VAL_P[wi][hi] as usize);
+            }
+        }
+        for row in AVS3_LUMA_FILTER_16 {
+            assert_eq!(row.iter().sum::<i32>(), 64);
+        }
+        for row in AVS3_CHROMA_FILTER_32 {
+            assert_eq!(row.iter().sum::<i32>(), 64);
+        }
+
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.awp_enable = true;
+        cfg.affine_enable = true;
+        let sqh = sqh_init(&cfg).expect("sqh_init awp + affine");
+        assert_eq!(sqh.awp_enable_flag, 1);
+        assert_eq!(sqh.affine_enable_flag, 1);
+        assert_eq!(sqh.asr_enable_flag, 0);
+        assert_eq!(sqh.affine_umve_enable_flag, 1);
+
+        let ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+        let ph_b = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 1, 28);
+        let mut bs_p = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_p, &sqh, &ph_p);
+        let mut bs_b = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_b, &sqh, &ph_b);
+        // P pic omits picture_awp_refine_index while B pic emits it (+1 bit)
+        assert_eq!(bs_p.as_slice()[0..4], [0x00, 0x00, 0x01, 0xB6]);
+        assert_eq!(bs_b.as_slice()[0..4], [0x00, 0x00, 0x01, 0xB6]);
     }
 }
