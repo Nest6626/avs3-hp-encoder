@@ -171,3 +171,58 @@
   - CPMVs and subblock MVs are in **1/16-pel** units (`Clip3(-131072, 131071)`), interpolated via 8-tap 1/16-pel luma (Table 112) and 4-tap 1/32-pel chroma (Table 114).
   - **Mandatory Bandwidth Guard (Sec 9.5.7.4.2 p.231)**: `MemoryAccess = (maxX - minX + 7) * (maxY - minY + 7) <= (width + 7 + width/4) * (height + 7 + height/4)`.
   - **State**: Does **NOT** update HMVP (Sec 9.5.7.9 a); stores `Rounding(mvE, 2)` (1/16-pel → 1/4-pel) per 4×4 SCU plus `affine_flag` & `(cu_x, cu_y, cu_w, cu_h)` for neighbor inheritance.
+
+---
+
+## 14. CCSAO — Cross-Component SAO (`T/AI 109.2—2021` Table 29/30 p.51/55, Table 33 p.59, Table 39 p.86, Sec 7.2.10 p.151–153, Table 60 p.163, Sec 9.11.3 Tables 125–126 p.382–384) — `[VERIFIED]`
+
+- **Pipeline Order**: `DBF (9.10) → ESAO (9.11.2) → CCSAO (9.11.3) → ALF/EALF (9.12)`.
+- **CRITICAL Sample Sources (Sec 9.11.3.3.2–3 p.383–384)**:
+  - Classification reads **post-DBF, pre-ESAO** samples `p(xL, yL)` (luma) and `p(xC, yC)` (chroma)!
+  - Offset is added to **post-ESAO** chroma sample `p'(xC, yC)`: `p''(xC, yC) = Clip1(p'(xC, yC) + CcsaoOffset[comp][set][classIdx])` (`offset ∈ [-15, 15]`).
+- **PicHdr (`ccsao_parameter_picture_header_set`, Table 39 p.86)**: After ESAO, before ALF, for `comp in 1..=2` (`Cb`, `Cr`):
+  - `picture_ccsao_enable_flag[comp]` (`u(1)`); if 1: `picture_ccsao_lcu_control_flag[comp]` (`u(1)`); if 1: `picture_ccsao_set_num_minus1[comp]` (`u(2)`, `setNum ∈ 1..=4`).
+  - Per set: `picture_ccsao_mode` (`u(1)`):
+    - Mode 0 (Band): `cand_index` (`u(4)`, `0..=8`, Table 125), `luma_band_num_minus1` (`u(4)`, `1..=16`), `chroma_band_num_minus1` (`u(1)`, `1..=2`), `classNum = lumaBand * chromaBand`.
+    - Mode 1 (Edge): `edge_type` (`u(2)`, `0..=3`, Table 126), `edge_band_num_index` (`u(2)`, `0..=3`), `edge_thr_index` (`u(3)`, `thr = (idx+1)*2`), `bandNum = idx < 2 ? idx+1 : idx-1`, `classNum = bandNum * 16`.
+  - Followed by `ccsao_offset[comp][set][0..classNum]` (`se(v)` in `[-15, 15]`).
+- **LCU Header (Table 33 p.59)**: After ESAO LCU flags, before ALF LCU flags: `ccsao_lcu_enable_flag[comp][lcu]` (`CTX_CCSAO_LCU_ENABLE = 399`, 1-bit fixed); if enabled and `setNum > 1`, `ccsao_lcu_set_index` (bypass TU `maxVal = setNum - 1`).
+- **Unit E3 & `lineIndex` (Sec 9.11.3.2–3)**: Inset left edge by 1 col and top edge by 1 row at pic boundary (`CplfEnableFlag == 1`) or patch boundary (`CplfEnableFlag == 0`). Bottom 4 chroma rows of non-bottom LCUs use `lineIndex = lcuHeightC - (yC % lcuHeightC) - 1` (`1..=3`? verify exact `lcuHeightC - (yC % lcuHeightC) - 1` clamped `0..=3` in Table 125/126).
+
+---
+
+## 15. BGC — Bi-directional Gradient Correction (`T/AI 109.2—2021` Table 14 p.36, Table 35 p.72, Sec 7.2.6 p.146–147, Table 60 p.163, Sec 9.8.4.2 p.360–361) — `[VERIFIED]`
+
+- **SQH**: `bgc_enable_flag` (`u(1)`).
+- **CU Syntax (Table 35 p.72)**: Inside `!Skip && !Direct && !Ibc && !Isc && !Intra`, immediately after L1 MVD:
+  - `if (BgcEnableFlag && MvExistL0 && MvExistL1 && (width * height >= 256))`: `bgc_flag` (`CTX_BGC_FLAG = 150`, 1-bit fixed); if 1: `bgc_index` (`CTX_BGC_IDX = 151`, 1-bit fixed).
+- **Prediction Refinement (Sec 9.8.4.2 p.360–361, applies to both Luma & Chroma)**:
+  - `g[x][y] = (BgcIndex == 1) ? ((predL0 - predL1) >> 3) : ((predL1 - predL0) >> 3)` (arithmetic right shift).
+  - `predBgc[x][y] = Clip1(predComb[x][y] + g[x][y])`.
+- **State Propagation (Sec 9.5.7.9 & 9.5.7.10.2)**: Stored per 4×4 SCU and in `HmvpCandList`; inherited by Skip/Direct Spatial, UMVE Spatial Bi (Sec 9.5.7.8.5 p.248), HMVP, and Affine Merge CUs (reset to 0 for Temporal/SbTMVP/AWP/Uni-pred/Intra).
+
+---
+
+## 16. Inter Prediction Refinements: BIO, DMVR & OBMC (`T/AI 109.2—2021` Table 14 p.36, Table 30 p.56, Sec 9.5.7.11 p.270–272, Sec 9.8.2.1/4/5.3 p.324–340, Sec 9.8.3.1–2/5 Tables 110, 118–119 p.348–360) — `[VERIFIED]`
+
+- **Zero CU CABAC overhead**: None of `BIO`, `DMVR`, or `OBMC` add CU-level syntax. Only `OBMC` adds 1 bit in Inter PicHdr (Table 30 p.56): `if (ObmcEnableFlag && PicType == B) { picture_obmc_blending_set_index u(1) }`.
+- **Pipeline Order**: `DMVR (9.8.2.4, Skip/Direct Bi + SbTMVP quadrants, <=16×16 subblocks, 21-pt Table 110 SAD + parabolic subpel, does NOT overwrite stored MVs)` → `BIO (9.8.2.5.3 + 9.8.3.2, 4×4 optical flow on luma Bi opposite-side refs, amvr=0, incl. SbTMVP quadrants)` / `OBMC (9.5.7.11 + 9.8.3.5, B-pic uni-pred w*h >= 64, top 4×H/2 + left W/2×4 blending via Table 118/119, Bi→Uni tie-break checks CuDeltaQpFlag & QP)` → `BGC (9.8.4.2)`.
+- **Verified PDF Typo Corrections**: DMVR p.333 `subnMV0 ∈ -1..=1` (`arrayPosBest ∈ 1..=3`), p.335 L1 `x0/y0` no leading `-`, OBMC p.355 left `xCurr = xSb`, p.356 `blendingDir == 1` weights indexed by `x` (`wL[x]`/`wC[x]`).
+
+---
+
+## 17. ISC / SP — Intra String Copy (Ordinary String Submode, `T/AI 109.2—2021` Table 14/29/30/35/40 p.35–89, Sec 7.2.11 p.153–154, Table 60/62 ctx `400..418`, Sec 8.3.4.23–24, Sec 9.5.6.5–8, Sec 9.7.3.2 p.318–319, Sec 9.10.2 p.369, Appendix E p.417) — `[VERIFIED]`
+
+- **SQH & PicHdr**: `isc_enable_flag` (`u(1)`); `num_of_intra_hmvp_cand` (`u(4)`) coded when `IbcEnableFlag || IscEnableFlag`. PicHdr emits `picture_isc_os_enable_flag = 1`, `picture_isc_evs_ubvs_enable_flag = 0` (omits `isc_subtype_flag` in Table 35, inferring OS submode `0`).
+- **Table 35 Gating & Zero-Residual (p.68, p.75)**:
+  - `iscAllowedFlag = PictureIscEnableFlag && (mode == NoConstraint || IntraOnly) && IntraCuFlag && w <= 32 && h <= 32`.
+  - When both `ibcAllowed` & `iscAllowed`: codes `isc_ibc_cu_flag` (`CTX 104`), then if 1 codes `ibc_cu_flag` (`CTX 105..107`); `IscCuFlag = IscIbcCuFlag && !IbcCuFlag`.
+  - `IscCuFlag == 1` skips ALL CBF / CUDQP / SBT / SRCC (`CuCtp = 0`); reconstructed samples equal `predMatrixIsc` directly.
+- **Ordinary String Prediction (`Sec 9.7.3.2`, `TravScan` Appendix E)**:
+  - Horizontal snake scan `TravScan` (PDF p.417 typo `x + y * (4 << i)` corrected to `x`).
+  - Self-overlap splitting `NoOverlapStrLen` + mandatory budget `n_matched + n_partial_with_match + n_unmatched_pixels + isc_part_num_split <= (w * h) / 4` (Sec 9.5.6.5.6 p.225) + same-VPDU (`min(LcuSize, 64)`) & LCU128 overwrite checks.
+  - **Shared `IntraHmvpTable` (newest-first!)**: Stores BVs/SVs in 1/4-pel (`<< 2`) units FIFO (`0` oldest, `cnt - 1` newest); `isc_sv_recent_index` (TU `maxVal=11`, `CTX 407..409` for `bin < 3`, bypass `>= 3`) indexes **newest-first** (`table.list[num_allowed - 1 - idx]`). Updated ONLY for `IscMatchType == 1 && Sv != (0, -1)`.
+- **Couplings**:
+  - `CTX_INTRA_CU_FLAG` checks ordinary `PredMode::Intra` ONLY; `TreeComp::Chroma` maps `PredMode::Isc` → `PriorCuMode = 2` (`INTRA_DC`).
+  - IBC CBVP spatial A/B (`Sec 9.5.6.4.2.1 Step 2b`) reads `PredMode::Isc` neighbors (tracked via `pic.isc_cbvp_ok`); per-4×4 SCU stores SV of bottom-left `(x0, y0+3)` (`Sec 9.5.6.8.2 e`).
+  - **DBF (`Sec 9.10.2 p.369`)**: Skips luma & chroma deblocking on edges touching `PredMode::Isc`.

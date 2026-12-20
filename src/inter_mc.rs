@@ -2,12 +2,15 @@
 //! synthesis, and 4-subblock SbTMVP per T/AI 109.2-2021 Section 9.8) and Fast
 //! Motion Estimation (multi-scale diamond + preset-driven subpel refinement).
 
+use crate::mvp::ObmcUniMotion;
 use crate::preset::MeSubpel;
 use crate::simd::{
     bi_pred_avg, mc_chroma_2d, mc_chroma_h, mc_chroma_v, mc_luma_2d, mc_luma_h, mc_luma_v, sad_u16,
     sad_u8,
 };
-use crate::tables::{AVS3_CHROMA_FILTER_32, AVS3_LUMA_FILTER_16};
+use crate::tables::{
+    obmc_weight_table, AVS3_CHROMA_FILTER_32, AVS3_DMVR_SEARCH_POS, AVS3_LUMA_FILTER_16,
+};
 use crate::types::{
     clip3, Avs3Pic, CuInfo, Dpb, InterDir, Mv, Pel, PicType, TreeComp, AVS3_MAX_LCU_SIZE, COMP_U,
     COMP_V,
@@ -24,6 +27,10 @@ pub struct MeScratch {
     pub cand_buf: Vec<Pel>,
     pub bi_tmp: Vec<Pel>,
     pub tmp_mc: Vec<i32>,
+    pub grad_x0: Vec<i32>,
+    pub grad_y0: Vec<i32>,
+    pub grad_x1: Vec<i32>,
+    pub grad_y1: Vec<i32>,
 }
 
 impl Default for MeScratch {
@@ -43,6 +50,10 @@ impl MeScratch {
             cand_buf: vec![0; max_y],
             bi_tmp: vec![0; max_y],
             tmp_mc: vec![0; max_tmp],
+            grad_x0: vec![0; max_y],
+            grad_y0: vec![0; max_y],
+            grad_x1: vec![0; max_y],
+            grad_y1: vec![0; max_y],
         }
     }
 }
@@ -496,6 +507,7 @@ fn inter_pred_rect_scratch(
     dir: InterDir,
     ref_idx: [i8; 2],
     mv: [Mv; 2],
+    bgc_idx: Option<u8>,
     bit_depth: i32,
     mut pred_y: Option<(&mut [Pel], usize)>,
     mut pred_u: Option<(&mut [Pel], usize)>,
@@ -628,7 +640,11 @@ fn inter_pred_rect_scratch(
                     w,
                     &mut scratch.tmp_mc,
                 );
-                bi_pred_avg(py, *sy, buf1, w, w, h);
+                if let Some(bidx) = bgc_idx {
+                    bi_pred_avg_bgc(py, *sy, buf1, w, w, h, bidx, bit_depth);
+                } else {
+                    bi_pred_avg(py, *sy, buf1, w, w, h);
+                }
             }
 
             let cw = w >> 1;
@@ -662,7 +678,11 @@ fn inter_pred_rect_scratch(
                     cw,
                     &mut scratch.tmp_mc,
                 );
-                bi_pred_avg(pu, *su, cbuf1, cw, cw, ch);
+                if let Some(bidx) = bgc_idx {
+                    bi_pred_avg_bgc(pu, *su, cbuf1, cw, cw, ch, bidx, bit_depth);
+                } else {
+                    bi_pred_avg(pu, *su, cbuf1, cw, cw, ch);
+                }
             }
             if let Some((pv, sv)) = pred_v.as_mut() {
                 let cbuf1 = &mut scratch.cand_buf[..carea];
@@ -692,7 +712,11 @@ fn inter_pred_rect_scratch(
                     cw,
                     &mut scratch.tmp_mc,
                 );
-                bi_pred_avg(pv, *sv, cbuf1, cw, cw, ch);
+                if let Some(bidx) = bgc_idx {
+                    bi_pred_avg_bgc(pv, *sv, cbuf1, cw, cw, ch, bidx, bit_depth);
+                } else {
+                    bi_pred_avg(pv, *sv, cbuf1, cw, cw, ch);
+                }
             }
         }
     }
@@ -709,6 +733,11 @@ pub fn inter_pred_cu_scratch(
     scratch: &mut MeScratch,
 ) {
     if cu.tree_comp == TreeComp::Chroma || cu.sbtmvp_flag == 0 {
+        let bgc_opt = if cu.inter_dir == InterDir::Bi && cu.bgc_flag != 0 {
+            Some(cu.bgc_idx)
+        } else {
+            None
+        };
         inter_pred_rect_scratch(
             dpb,
             cu.x,
@@ -718,6 +747,7 @@ pub fn inter_pred_cu_scratch(
             cu.inter_dir,
             cu.ref_idx,
             cu.mv,
+            bgc_opt,
             bit_depth,
             pred_y,
             pred_u,
@@ -766,6 +796,7 @@ pub fn inter_pred_cu_scratch(
             sdir,
             cu.sub_ref_idx[sb],
             cu.sub_mv[sb],
+            None,
             bit_depth,
             sub_y,
             sub_u,
@@ -953,6 +984,1333 @@ pub fn awp_blend_chroma(
     ch: usize,
 ) {
     awp_blend_plane(pred0, s0, pred1, s1, dst, ds, weights_uv, cw, ch);
+}
+
+/* =========================================================================
+ * BGC — Bi-directional Gradient Correction (Section 9.8.4.2)
+ * ========================================================================= */
+
+/// Section 9.8.4.2: Apply BGC correction in-place to strided `pred_comb` using `pred_l0` & `pred_l1`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_bgc_block_strided(
+    pred_l0: &[Pel],
+    s0: usize,
+    pred_l1: &[Pel],
+    s1: usize,
+    pred_comb: &mut [Pel],
+    sc: usize,
+    w: usize,
+    h: usize,
+    bgc_idx: u8,
+    bit_depth: i32,
+) {
+    let max_pel = (1i32 << bit_depth) - 1;
+    let idx1 = (bgc_idx & 1) != 0;
+    for y in 0..h {
+        let r0 = y * s0;
+        let r1 = y * s1;
+        let rc = y * sc;
+        for x in 0..w {
+            let p0 = i32::from(pred_l0[r0 + x]);
+            let p1 = i32::from(pred_l1[r1 + x]);
+            let g = if idx1 {
+                (p0 - p1) >> 3
+            } else {
+                (p1 - p0) >> 3
+            };
+            pred_comb[rc + x] = clip3(0, max_pel, i32::from(pred_comb[rc + x]) + g) as Pel;
+        }
+    }
+}
+
+/// Section 9.8.4.2: Apply BGC correction in-place to contiguous `w x h` `pred_comb`.
+pub fn apply_bgc_block(
+    pred_l0: &[Pel],
+    pred_l1: &[Pel],
+    pred_comb: &mut [Pel],
+    w: usize,
+    h: usize,
+    bgc_idx: u8,
+    bit_depth: i32,
+) {
+    apply_bgc_block_strided(pred_l0, w, pred_l1, w, pred_comb, w, w, h, bgc_idx, bit_depth);
+}
+
+/// Fused normative Bi-pred averaging (`(p0 + p1 + 1) >> 1`) + BGC correction (`Sec 9.8.4.2`)
+/// writing in-place to `dst_p0` without needing a separate buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn bi_pred_avg_bgc(
+    dst_p0: &mut [Pel],
+    s0: usize,
+    p1_buf: &[Pel],
+    s1: usize,
+    w: usize,
+    h: usize,
+    bgc_idx: u8,
+    bit_depth: i32,
+) {
+    let max_pel = (1i32 << bit_depth) - 1;
+    let idx1 = (bgc_idx & 1) != 0;
+    for y in 0..h {
+        let r0 = y * s0;
+        let r1 = y * s1;
+        for x in 0..w {
+            let p0 = i32::from(dst_p0[r0 + x]);
+            let p1 = i32::from(p1_buf[r1 + x]);
+            let comb = (p0 + p1 + 1) >> 1;
+            let g = if idx1 {
+                (p0 - p1) >> 3
+            } else {
+                (p1 - p0) >> 3
+            };
+            dst_p0[r0 + x] = clip3(0, max_pel, comb + g) as Pel;
+        }
+    }
+}
+
+/* =========================================================================
+ * BIO — Bi-directional Optical Flow (Sections 9.8.2.5.3 & 9.8.3.2)
+ * ========================================================================= */
+
+/// Section 9.8.2.5.3: 8-tap luma spatial gradient filter coefficients for `frac in 0..4`.
+const BIO_GRAD_FILTER: [[i32; 8]; 4] = [
+    [-4, 11, -39, -1, 41, -14, 8, -2],
+    [-2, 6, -19, -31, 53, -12, 7, -2],
+    [0, -1, 0, -50, 50, 0, 1, 0],
+    [2, -7, 12, -53, 31, 19, -6, 2],
+];
+
+/// Return `true` iff L0 and L1 reference POIs lie strictly on opposite sides of `cur_poi`.
+#[inline]
+pub fn refs_opposite_sides(poi0: i32, poi1: i32, cur_poi: i32) -> bool {
+    let d0 = i64::from(poi0) - i64::from(cur_poi);
+    let d1 = i64::from(poi1) - i64::from(cur_poi);
+    (d0 < 0 && d1 > 0) || (d0 > 0 && d1 < 0)
+}
+
+/// Return `true` iff L0 and L1 reference POIs are on opposite sides and equidistant from `cur_poi`.
+#[inline]
+pub fn refs_dmvr_symmetric(poi0: i32, poi1: i32, cur_poi: i32) -> bool {
+    let d0 = i64::from(poi0) - i64::from(cur_poi);
+    let d1 = i64::from(poi1) - i64::from(cur_poi);
+    d0 != 0 && d0 == -d1
+}
+
+/// Internal clamped 8-tap luma gradient filter (`Sec 9.8.2.5.3`) operating on any plane/window.
+#[allow(clippy::too_many_arguments)]
+fn bio_grad_from_plane(
+    src: &[Pel],
+    src_stride: usize,
+    src_origin: usize,
+    src_w: i32,
+    src_h: i32,
+    fx: i32,
+    fy: i32,
+    w: usize,
+    h: usize,
+    grad_x: &mut [i32],
+    grad_y: &mut [i32],
+    grad_stride: usize,
+    tmp_mc: &mut [i32],
+) {
+    let ix = fx >> 2;
+    let iy = fy >> 2;
+    let xf = (fx & 3) as usize;
+    let yf = (fy & 3) as usize;
+    let tmp_h = h + 7;
+    let tmp = &mut tmp_mc[..tmp_h * w];
+
+    // 1) Horizontal gradient `gradXL` (grad filter in X, luma filter in Y)
+    let gx_f = &BIO_GRAD_FILTER[xf];
+    for j in 0..tmp_h {
+        let ry = clip3(0, src_h - 1, iy + j as i32 - 3) as usize;
+        let row_off = src_origin + ry * src_stride;
+        let trow = j * w;
+        for i in 0..w {
+            let mut sum = 0i32;
+            for (k, &fk) in gx_f.iter().enumerate() {
+                if fk != 0 {
+                    let rx = clip3(0, src_w - 1, ix + i as i32 + k as i32 - 3) as usize;
+                    sum += fk * i32::from(src[row_off + rx]);
+                }
+            }
+            tmp[trow + i] = (sum + 2) >> 2;
+        }
+    }
+    if yf == 0 {
+        for j in 0..h {
+            let drow = j * grad_stride;
+            let trow = (j + 3) * w;
+            for i in 0..w {
+                grad_x[drow + i] = (64 * tmp[trow + i] + 8192) >> 14;
+            }
+        }
+    } else {
+        let fv = &LUMA_FILTER[yf];
+        for j in 0..h {
+            let drow = j * grad_stride;
+            let tbase = j * w;
+            for i in 0..w {
+                let t = tbase + i;
+                let sum = fv[0] * tmp[t]
+                    + fv[1] * tmp[t + w]
+                    + fv[2] * tmp[t + 2 * w]
+                    + fv[3] * tmp[t + 3 * w]
+                    + fv[4] * tmp[t + 4 * w]
+                    + fv[5] * tmp[t + 5 * w]
+                    + fv[6] * tmp[t + 6 * w]
+                    + fv[7] * tmp[t + 7 * w];
+                grad_x[drow + i] = (sum + 8192) >> 14;
+            }
+        }
+    }
+
+    // 2) Vertical gradient `gradYL` (luma filter in X, grad filter in Y)
+    if xf == 0 {
+        for j in 0..tmp_h {
+            let ry = clip3(0, src_h - 1, iy + j as i32 - 3) as usize;
+            let row_off = src_origin + ry * src_stride;
+            let trow = j * w;
+            for i in 0..w {
+                let rx = clip3(0, src_w - 1, ix + i as i32) as usize;
+                tmp[trow + i] = (64 * i32::from(src[row_off + rx]) + 2) >> 2;
+            }
+        }
+    } else {
+        let fh = &LUMA_FILTER[xf];
+        for j in 0..tmp_h {
+            let ry = clip3(0, src_h - 1, iy + j as i32 - 3) as usize;
+            let row_off = src_origin + ry * src_stride;
+            let trow = j * w;
+            for i in 0..w {
+                let mut sum = 0i32;
+                for (k, &fk) in fh.iter().enumerate() {
+                    let rx = clip3(0, src_w - 1, ix + i as i32 + k as i32 - 3) as usize;
+                    sum += fk * i32::from(src[row_off + rx]);
+                }
+                tmp[trow + i] = (sum + 2) >> 2;
+            }
+        }
+    }
+    let gy_f = &BIO_GRAD_FILTER[yf];
+    for j in 0..h {
+        let drow = j * grad_stride;
+        let tbase = j * w;
+        for i in 0..w {
+            let t = tbase + i;
+            let sum = gy_f[0] * tmp[t]
+                + gy_f[1] * tmp[t + w]
+                + gy_f[2] * tmp[t + 2 * w]
+                + gy_f[3] * tmp[t + 3 * w]
+                + gy_f[4] * tmp[t + 4 * w]
+                + gy_f[5] * tmp[t + 5 * w]
+                + gy_f[6] * tmp[t + 6 * w]
+                + gy_f[7] * tmp[t + 7 * w];
+            grad_y[drow + i] = (sum + 8192) >> 14;
+        }
+    }
+}
+
+/// Section 9.8.2.5.3: Compute 1/4-pel luma spatial gradients `(grad_x, grad_y)` for BIO.
+#[allow(clippy::too_many_arguments)]
+pub fn mc_luma_bio_grad(
+    ref_pic: &Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+    grad_x: &mut [i32],
+    grad_y: &mut [i32],
+    grad_stride: usize,
+    tmp_mc: &mut [i32],
+) {
+    let fx = ((x as i32) << 2) + i32::from(mv.x);
+    let fy = ((y as i32) << 2) + i32::from(mv.y);
+    bio_grad_from_plane(
+        &ref_pic.y_buf,
+        ref_pic.stride_y,
+        ref_pic.y_origin,
+        ref_pic.coded_w as i32,
+        ref_pic.coded_h as i32,
+        fx,
+        fy,
+        w,
+        h,
+        grad_x,
+        grad_y,
+        grad_stride,
+        tmp_mc,
+    );
+}
+
+/// Section 9.8.3.2: Bi-directional optical flow synthesis over 4x4 subblocks.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_bio_block(
+    pred_l0: &[Pel],
+    s0: usize,
+    pred_l1: &[Pel],
+    s1: usize,
+    grad_x_l0: &[i32],
+    grad_y_l0: &[i32],
+    grad_x_l1: &[i32],
+    grad_y_l1: &[i32],
+    grad_stride: usize,
+    dst: &mut [Pel],
+    dst_stride: usize,
+    w: usize,
+    h: usize,
+    bit_depth: i32,
+) {
+    const LIMIT_BIO: i64 = 768;
+    const DENOM_BIO: i64 = 2;
+    let max_pel = (1i32 << bit_depth) - 1;
+
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let mut t1 = 0i64;
+            let mut t2 = 0i64;
+            let mut t3 = 0i64;
+            let mut t4 = 0i64;
+            let mut t5 = 0i64;
+
+            for j in by..(by + 4) {
+                let r0 = j * s0;
+                let r1 = j * s1;
+                let rg = j * grad_stride;
+                for i in bx..(bx + 4) {
+                    let t = i64::from(pred_l0[r0 + i]) - i64::from(pred_l1[r1 + i]);
+                    let gx = i64::from(grad_x_l0[rg + i]) + i64::from(grad_x_l1[rg + i]);
+                    let gy = i64::from(grad_y_l0[rg + i]) + i64::from(grad_y_l1[rg + i]);
+                    t1 += gx * gx;
+                    t2 += gx * gy;
+                    t3 += -gx * t;
+                    t4 += gy * gy;
+                    t5 += -gy * t;
+                }
+            }
+
+            let vx = if t1 > DENOM_BIO {
+                let sh = 63 - ((t1 + DENOM_BIO) as u64).leading_zeros();
+                ((t3 << 5) >> sh).clamp(-LIMIT_BIO, LIMIT_BIO)
+            } else {
+                0
+            };
+            let vy = if t4 > DENOM_BIO {
+                let sh = 63 - (((t4 + DENOM_BIO) << 1) as u64).leading_zeros();
+                (((t5 << 6) - vx * t2) >> sh).clamp(-LIMIT_BIO, LIMIT_BIO)
+            } else {
+                0
+            };
+
+            for j in by..(by + 4) {
+                let r0 = j * s0;
+                let r1 = j * s1;
+                let rg = j * grad_stride;
+                let rd = j * dst_stride;
+                for i in bx..(bx + 4) {
+                    let dgx = i64::from(grad_x_l0[rg + i]) - i64::from(grad_x_l1[rg + i]);
+                    let dgy = i64::from(grad_y_l0[rg + i]) - i64::from(grad_y_l1[rg + i]);
+                    let raw_b = vx * dgx + vy * dgy;
+                    let b = if raw_b > 0 {
+                        (raw_b + 32) >> 6
+                    } else {
+                        -((-raw_b + 32) >> 6)
+                    };
+                    let val =
+                        (i64::from(pred_l0[r0 + i]) + i64::from(pred_l1[r1 + i]) + b + 1) >> 1;
+                    dst[rd + i] = clip3(0, max_pel, val as i32) as Pel;
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * DMVR — Decoder-side Motion Vector Refinement (Section 9.8.2.4, Table 110)
+ * ========================================================================= */
+
+/// Section 9.8.2.4.2 Step 1: Derive rounded integer-pel starting MV (`sMV0`/`sMV1`).
+#[inline]
+fn dmvr_start_mv_comp(v: i16) -> i32 {
+    let mv = i32::from(v);
+    let sign = if mv >= 0 { 1 } else { -1 };
+    let abs_mv = mv.abs().clamp(0, 32763);
+    let frac = abs_mv & 3;
+    let s = (((abs_mv >> 2) << 2) + if frac > 2 { 4 } else { 0 }) * sign;
+    clip3(-32760, 32756, s)
+}
+
+/// Section 9.8.2.4.5: Parabolic subpel offset refinement (`deltaMv >> 2`).
+#[inline]
+fn dmvr_subpel_refine(sad0: i32, sad1: i32, sad2: i32) -> i32 {
+    let mut i_num = (sad0 - sad2) << 4;
+    let mut i_denom = sad0 + sad2 - (sad1 << 1);
+    if i_denom == 0 {
+        return 0;
+    }
+    let delta_mv = if sad0 != sad1 && sad2 != sad1 {
+        let sign = i_num < 0;
+        if sign {
+            i_num = -i_num;
+        }
+        let mut q = 0i32;
+        i_denom <<= 3;
+        if i_num >= i_denom {
+            i_num -= i_denom;
+            q += 1;
+        }
+        q <<= 1;
+        i_denom >>= 1;
+        if i_num >= i_denom {
+            i_num -= i_denom;
+            q += 1;
+        }
+        q <<= 1;
+        if i_num >= (i_denom >> 1) {
+            q += 1;
+        }
+        if sign { -q } else { q }
+    } else if sad0 == sad1 {
+        -8
+    } else {
+        8
+    };
+    delta_mv >> 2
+}
+
+#[inline]
+fn dmvr_clip_axis(ssub_mv: i32, subn: i32, subq: i32, min_lim: i32, max_lim: i32) -> (i32, i32) {
+    let tmp = (subn << 2) + subq + ssub_mv;
+    if tmp < min_lim || tmp > max_lim {
+        let clipped = clip3(min_lim, max_lim, tmp);
+        let q = clipped & 3;
+        let n = clip3(-2, 2, (clipped >> 2) - (ssub_mv >> 2));
+        (n, q)
+    } else {
+        (subn, subq)
+    }
+}
+
+/// Clamped 1/4-pel 8-tap luma MC from a compact `src_w x src_h` search window (Sec 9.8.2.5.2).
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_from_window(
+    win: &[Pel],
+    win_w: usize,
+    win_h: usize,
+    fx: i32,
+    fy: i32,
+    w: usize,
+    h: usize,
+    bit_depth: i32,
+    dst: &mut [Pel],
+    dst_stride: usize,
+    tmp_mc: &mut [i32],
+) {
+    let ix = fx >> 2;
+    let iy = fy >> 2;
+    let xf = (fx & 3) as usize;
+    let yf = (fy & 3) as usize;
+    let max_x = win_w as i32 - 1;
+    let max_y = win_h as i32 - 1;
+    let max_pel = (1i32 << bit_depth) - 1;
+
+    if xf == 0 && yf == 0 {
+        for j in 0..h {
+            let ry = clip3(0, max_y, iy + j as i32) as usize;
+            let srow = ry * win_w;
+            let drow = j * dst_stride;
+            for i in 0..w {
+                let rx = clip3(0, max_x, ix + i as i32) as usize;
+                dst[drow + i] = win[srow + rx];
+            }
+        }
+        return;
+    }
+    if yf == 0 {
+        let f = &LUMA_FILTER[xf];
+        for j in 0..h {
+            let ry = clip3(0, max_y, iy + j as i32) as usize;
+            let srow = ry * win_w;
+            let drow = j * dst_stride;
+            for i in 0..w {
+                let mut sum = 0i32;
+                for (k, &fk) in f.iter().enumerate() {
+                    let rx = clip3(0, max_x, ix + i as i32 + k as i32 - 3) as usize;
+                    sum += fk * i32::from(win[srow + rx]);
+                }
+                dst[drow + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+            }
+        }
+        return;
+    }
+    if xf == 0 {
+        let f = &LUMA_FILTER[yf];
+        for j in 0..h {
+            let drow = j * dst_stride;
+            let mut rys = [0usize; 8];
+            for (k, slot) in rys.iter_mut().enumerate() {
+                *slot = (clip3(0, max_y, iy + j as i32 + k as i32 - 3) as usize) * win_w;
+            }
+            for i in 0..w {
+                let rx = clip3(0, max_x, ix + i as i32) as usize;
+                let mut sum = 0i32;
+                for k in 0..8 {
+                    sum += f[k] * i32::from(win[rys[k] + rx]);
+                }
+                dst[drow + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+            }
+        }
+        return;
+    }
+
+    let fh = &LUMA_FILTER[xf];
+    let fv = &LUMA_FILTER[yf];
+    let tmp_h = h + 7;
+    let shift1 = bit_depth - 8;
+    let offset1 = (1i32 << shift1) >> 1;
+    let shift2 = 20 - bit_depth;
+    let offset2 = 1i32 << (19 - bit_depth);
+    let tmp = &mut tmp_mc[..tmp_h * w];
+
+    for j in 0..tmp_h {
+        let ry = clip3(0, max_y, iy + j as i32 - 3) as usize;
+        let srow = ry * win_w;
+        let trow = j * w;
+        for i in 0..w {
+            let mut sum = 0i32;
+            for (k, &fk) in fh.iter().enumerate() {
+                let rx = clip3(0, max_x, ix + i as i32 + k as i32 - 3) as usize;
+                sum += fk * i32::from(win[srow + rx]);
+            }
+            tmp[trow + i] = (sum + offset1) >> shift1;
+        }
+    }
+    for j in 0..h {
+        let drow = j * dst_stride;
+        let tbase = j * w;
+        for i in 0..w {
+            let t = tbase + i;
+            let sum = fv[0] * tmp[t]
+                + fv[1] * tmp[t + w]
+                + fv[2] * tmp[t + 2 * w]
+                + fv[3] * tmp[t + 3 * w]
+                + fv[4] * tmp[t + 4 * w]
+                + fv[5] * tmp[t + 5 * w]
+                + fv[6] * tmp[t + 6 * w]
+                + fv[7] * tmp[t + 7 * w];
+            dst[drow + i] = clip3(0, max_pel, (sum + offset2) >> shift2) as Pel;
+        }
+    }
+}
+
+/// Clamped 1/8-pel 4-tap chroma MC from a compact `win_w x win_h` search window (Sec 9.8.2.6.2).
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_from_window(
+    win: &[Pel],
+    win_w: usize,
+    win_h: usize,
+    fx: i32,
+    fy: i32,
+    cw: usize,
+    ch: usize,
+    bit_depth: i32,
+    dst: &mut [Pel],
+    dst_stride: usize,
+    tmp_mc: &mut [i32],
+) {
+    let ix = fx >> 3;
+    let iy = fy >> 3;
+    let dx = (fx & 7) as usize;
+    let dy = (fy & 7) as usize;
+    let max_x = win_w as i32 - 1;
+    let max_y = win_h as i32 - 1;
+    let max_pel = (1i32 << bit_depth) - 1;
+
+    if dx == 0 && dy == 0 {
+        for j in 0..ch {
+            let ry = clip3(0, max_y, iy + j as i32) as usize;
+            let srow = ry * win_w;
+            let drow = j * dst_stride;
+            for i in 0..cw {
+                let rx = clip3(0, max_x, ix + i as i32) as usize;
+                dst[drow + i] = win[srow + rx];
+            }
+        }
+        return;
+    }
+    if dy == 0 {
+        let f = &CHROMA_FILTER[dx];
+        for j in 0..ch {
+            let ry = clip3(0, max_y, iy + j as i32) as usize;
+            let srow = ry * win_w;
+            let drow = j * dst_stride;
+            for i in 0..cw {
+                let x0 = clip3(0, max_x, ix + i as i32 - 1) as usize;
+                let x1 = clip3(0, max_x, ix + i as i32) as usize;
+                let x2 = clip3(0, max_x, ix + i as i32 + 1) as usize;
+                let x3 = clip3(0, max_x, ix + i as i32 + 2) as usize;
+                let sum = f[0] * i32::from(win[srow + x0])
+                    + f[1] * i32::from(win[srow + x1])
+                    + f[2] * i32::from(win[srow + x2])
+                    + f[3] * i32::from(win[srow + x3]);
+                dst[drow + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+            }
+        }
+        return;
+    }
+    if dx == 0 {
+        let f = &CHROMA_FILTER[dy];
+        for j in 0..ch {
+            let drow = j * dst_stride;
+            let r0 = (clip3(0, max_y, iy + j as i32 - 1) as usize) * win_w;
+            let r1 = (clip3(0, max_y, iy + j as i32) as usize) * win_w;
+            let r2 = (clip3(0, max_y, iy + j as i32 + 1) as usize) * win_w;
+            let r3 = (clip3(0, max_y, iy + j as i32 + 2) as usize) * win_w;
+            for i in 0..cw {
+                let rx = clip3(0, max_x, ix + i as i32) as usize;
+                let sum = f[0] * i32::from(win[r0 + rx])
+                    + f[1] * i32::from(win[r1 + rx])
+                    + f[2] * i32::from(win[r2 + rx])
+                    + f[3] * i32::from(win[r3 + rx]);
+                dst[drow + i] = clip3(0, max_pel, (sum + 32) >> 6) as Pel;
+            }
+        }
+        return;
+    }
+
+    let fh = &CHROMA_FILTER[dx];
+    let fv = &CHROMA_FILTER[dy];
+    let tmp_h = ch + 3;
+    let shift1 = bit_depth - 8;
+    let offset1 = (1i32 << shift1) >> 1;
+    let shift2 = 20 - bit_depth;
+    let offset2 = 1i32 << (19 - bit_depth);
+    let tmp = &mut tmp_mc[..tmp_h * cw];
+
+    for j in 0..tmp_h {
+        let ry = clip3(0, max_y, iy + j as i32 - 1) as usize;
+        let srow = ry * win_w;
+        let trow = j * cw;
+        for i in 0..cw {
+            let x0 = clip3(0, max_x, ix + i as i32 - 1) as usize;
+            let x1 = clip3(0, max_x, ix + i as i32) as usize;
+            let x2 = clip3(0, max_x, ix + i as i32 + 1) as usize;
+            let x3 = clip3(0, max_x, ix + i as i32 + 2) as usize;
+            let sum = fh[0] * i32::from(win[srow + x0])
+                + fh[1] * i32::from(win[srow + x1])
+                + fh[2] * i32::from(win[srow + x2])
+                + fh[3] * i32::from(win[srow + x3]);
+            tmp[trow + i] = (sum + offset1) >> shift1;
+        }
+    }
+    for j in 0..ch {
+        let drow = j * dst_stride;
+        let tbase = j * cw;
+        for i in 0..cw {
+            let t = tbase + i;
+            let sum = fv[0] * tmp[t]
+                + fv[1] * tmp[t + cw]
+                + fv[2] * tmp[t + 2 * cw]
+                + fv[3] * tmp[t + 3 * cw];
+            dst[drow + i] = clip3(0, max_pel, (sum + offset2) >> shift2) as Pel;
+        }
+    }
+}
+
+fn fill_and_pad_window(
+    src: &[Pel],
+    src_stride: usize,
+    src_origin: usize,
+    src_w: i32,
+    src_h: i32,
+    base_x: i32,
+    base_y: i32,
+    inner_w: usize,
+    inner_h: usize,
+    iter_cnt: usize,
+    win: &mut [Pel],
+) {
+    let win_w = inner_w + 2 * iter_cnt;
+    let win_h = inner_h + 2 * iter_cnt;
+    for y in 0..inner_h {
+        let ry = clip3(0, src_h - 1, base_y + y as i32) as usize;
+        let srow = src_origin + ry * src_stride;
+        let drow = (y + iter_cnt) * win_w;
+        for x in 0..inner_w {
+            let rx = clip3(0, src_w - 1, base_x + x as i32) as usize;
+            win[drow + x + iter_cnt] = src[srow + rx];
+        }
+        let left_v = win[drow + iter_cnt];
+        for x1 in 0..iter_cnt {
+            win[drow + x1] = left_v;
+        }
+        let right_v = win[drow + iter_cnt + inner_w - 1];
+        for x2 in (iter_cnt + inner_w)..win_w {
+            win[drow + x2] = right_v;
+        }
+    }
+    let top_src_off = iter_cnt * win_w;
+    for y3 in 0..iter_cnt {
+        let dst_off = y3 * win_w;
+        for x in 0..win_w {
+            win[dst_off + x] = win[top_src_off + x];
+        }
+    }
+    let bot_src_off = (iter_cnt + inner_h - 1) * win_w;
+    for y4 in (iter_cnt + inner_h)..win_h {
+        let dst_off = y4 * win_w;
+        for x in 0..win_w {
+            win[dst_off + x] = win[bot_src_off + x];
+        }
+    }
+}
+
+/// Section 9.8.2.4: Normative DMVR producing refined `L0` and `L1` luma/chroma predictions
+/// (and optional BIO gradients) per `<= 16x16` subblock. Does NOT mutate stored picture MVs.
+#[allow(clippy::too_many_arguments)]
+pub fn mc_dmvr_block(
+    ref0: &Avs3Pic,
+    ref1: &Avs3Pic,
+    x_cb: usize,
+    y_cb: usize,
+    w: usize,
+    h: usize,
+    mv0: Mv,
+    mv1: Mv,
+    bit_depth: i32,
+    mut pred_y0: Option<(&mut [Pel], usize)>,
+    mut pred_y1: Option<(&mut [Pel], usize)>,
+    mut pred_u0: Option<(&mut [Pel], usize)>,
+    mut pred_u1: Option<(&mut [Pel], usize)>,
+    mut pred_v0: Option<(&mut [Pel], usize)>,
+    mut pred_v1: Option<(&mut [Pel], usize)>,
+    mut bio_grads: Option<(&mut [i32], &mut [i32], &mut [i32], &mut [i32], usize)>,
+    tmp_mc: &mut [i32],
+) {
+    const ITER_CNT: usize = 2;
+    const FILTER_L: usize = 8;
+    const LEFT_L: i32 = 3;
+    const FILTER_C: usize = 4;
+    const LEFT_C: i32 = 1;
+
+    let smv0_x = dmvr_start_mv_comp(mv0.x);
+    let smv0_y = dmvr_start_mv_comp(mv0.y);
+    let smv1_x = dmvr_start_mv_comp(mv1.x);
+    let smv1_y = dmvr_start_mv_comp(mv1.y);
+
+    let sub_w = w.min(16);
+    let sub_h = h.min(16);
+    let sub_w_num = w / sub_w;
+    let sub_h_num = h / sub_h;
+
+    let pic_w = ref0.coded_w as i32;
+    let pic_h = ref0.coded_h as i32;
+    let pic_cw = (ref0.coded_w >> 1) as i32;
+    let pic_ch = (ref0.coded_h >> 1) as i32;
+
+    let mut win_l0 = [0 as Pel; 28 * 28];
+    let mut win_l1 = [0 as Pel; 28 * 28];
+    let mut win_c0 = [0 as Pel; 16 * 16];
+    let mut win_c1 = [0 as Pel; 16 * 16];
+
+    let need_u = pred_u0.is_some() || pred_u1.is_some();
+    let need_v = pred_v0.is_some() || pred_v1.is_some();
+
+    for sy_idx in 0..sub_h_num {
+        let y_sub = sy_idx * sub_h;
+        for sx_idx in 0..sub_w_num {
+            let x_sub = sx_idx * sub_w;
+
+            // Step 3: MV range clipping per subblock
+            let min_x = (-128 - (x_cb + x_sub) as i32) << 2;
+            let max_x = (pic_w + 128 - sub_w as i32 - (x_cb + x_sub) as i32) << 2;
+            let min_y = (-128 - (y_cb + y_sub) as i32) << 2;
+            let max_y = (pic_h + 128 - sub_h as i32 - (y_cb + y_sub) as i32) << 2;
+
+            let ssub0_x = clip3(min_x, max_x, smv0_x);
+            let ssub0_y = clip3(min_y, max_y, smv0_y);
+            let ssub1_x = clip3(min_x, max_x, smv1_x);
+            let ssub1_y = clip3(min_y, max_y, smv1_y);
+
+            // Step 4: Generate & pad luma search windows (Sec 9.8.2.4.3)
+            let inner_lw = sub_w + FILTER_L;
+            let inner_lh = sub_h + FILTER_L;
+            let search_w = inner_lw + 2 * ITER_CNT;
+            let search_h = inner_lh + 2 * ITER_CNT;
+            fill_and_pad_window(
+                &ref0.y_buf,
+                ref0.stride_y,
+                ref0.y_origin,
+                pic_w,
+                pic_h,
+                (x_cb + x_sub) as i32 - LEFT_L + (ssub0_x >> 2),
+                (y_cb + y_sub) as i32 - LEFT_L + (ssub0_y >> 2),
+                inner_lw,
+                inner_lh,
+                ITER_CNT,
+                &mut win_l0,
+            );
+            fill_and_pad_window(
+                &ref1.y_buf,
+                ref1.stride_y,
+                ref1.y_origin,
+                pic_w,
+                pic_h,
+                (x_cb + x_sub) as i32 - LEFT_L + (ssub1_x >> 2),
+                (y_cb + y_sub) as i32 - LEFT_L + (ssub1_y >> 2),
+                inner_lw,
+                inner_lh,
+                ITER_CNT,
+                &mut win_l1,
+            );
+
+            // Step 5: Compute 21-point SAD matrix (Table 110)
+            let search_start = (ITER_CNT as i32) + LEFT_L; // 5
+            let mut sad_mat = [[i32::MAX; 5]; 5];
+            for &(dx, dy) in &AVS3_DMVR_SEARCH_POS {
+                let mut sad = 0i32;
+                let y0_base = (search_start + dy) as usize;
+                let y1_base = (search_start - dy) as usize;
+                let x0_base = (search_start + dx) as usize;
+                let x1_base = (search_start - dx) as usize;
+                for y in 0..sub_h {
+                    let r0 = (y0_base + y) * search_w + x0_base;
+                    let r1 = (y1_base + y) * search_w + x1_base;
+                    for x in 0..sub_w {
+                        sad += (i32::from(win_l0[r0 + x]) - i32::from(win_l1[r1 + x])).abs();
+                    }
+                }
+                sad_mat[(dx + 2) as usize][(dy + 2) as usize] = sad;
+            }
+
+            // Step 6: 3-iteration cross hill-climb
+            let mut start_x = 2i32;
+            let mut start_y = 2i32;
+            let mut best_x = 2i32;
+            let mut best_y = 2i32;
+            for j in 0..3 {
+                let mut sad_min = sad_mat[start_x as usize][start_y as usize];
+                let mut best0 = 0usize;
+                for idx in 1..5 {
+                    let (dx, dy) = AVS3_DMVR_SEARCH_POS[idx];
+                    let nx = start_x + dx;
+                    let ny = start_y + dy;
+                    if (0..5).contains(&nx) && (0..5).contains(&ny) {
+                        let s = sad_mat[nx as usize][ny as usize];
+                        if s < sad_min {
+                            sad_min = s;
+                            best0 = idx;
+                        }
+                    }
+                }
+                let (bdx, bdy) = AVS3_DMVR_SEARCH_POS[best0];
+                best_x = start_x + bdx;
+                best_y = start_y + bdy;
+                if sad_min == 0 || best0 == 0 || j == 2 {
+                    break;
+                }
+                start_x = best_x;
+                start_y = best_y;
+            }
+
+            // Step 7 & 8: Integer offset + parabolic subpel offset
+            let subn_x0 = best_x - 2;
+            let subn_y0 = best_y - 2;
+            let subn_x1 = -subn_x0;
+            let subn_y1 = -subn_y0;
+            let mut subq_x = 0i32;
+            let mut subq_y = 0i32;
+            if (-1..=1).contains(&subn_x0) && (-1..=1).contains(&subn_y0) {
+                let bx = best_x as usize;
+                let by = best_y as usize;
+                let sad_c = sad_mat[bx][by];
+                if sad_c != 0 {
+                    subq_x = dmvr_subpel_refine(sad_mat[bx - 1][by], sad_c, sad_mat[bx + 1][by]);
+                    subq_y = dmvr_subpel_refine(sad_mat[bx][by - 1], sad_c, sad_mat[bx][by + 1]);
+                }
+            }
+
+            // Step 9 a): Clip refined MVs per list (L0 adds +subq, L1 subtracts subq)
+            let (nx0, qx0) = dmvr_clip_axis(ssub0_x, subn_x0, subq_x, min_x, max_x);
+            let (ny0, qy0) = dmvr_clip_axis(ssub0_y, subn_y0, subq_y, min_y, max_y);
+            let (nx1, qx1) = dmvr_clip_axis(ssub1_x, subn_x1, -subq_x, min_x, max_x);
+            let (ny1, qy1) = dmvr_clip_axis(ssub1_y, subn_y1, -subq_y, min_y, max_y);
+
+            // Step 9 b): Refined Luma MC + optional BIO gradients from search windows
+            let fx0 = ((search_start + nx0) << 2) + qx0;
+            let fy0 = ((search_start + ny0) << 2) + qy0;
+            let fx1 = ((search_start + nx1) << 2) + qx1;
+            let fy1 = ((search_start + ny1) << 2) + qy1;
+
+            if let Some((py0, s0)) = pred_y0.as_mut() {
+                let off = y_sub * *s0 + x_sub;
+                mc_luma_from_window(
+                    &win_l0[..search_w * search_h],
+                    search_w,
+                    search_h,
+                    fx0,
+                    fy0,
+                    sub_w,
+                    sub_h,
+                    bit_depth,
+                    &mut py0[off..],
+                    *s0,
+                    tmp_mc,
+                );
+            }
+            if let Some((py1, s1)) = pred_y1.as_mut() {
+                let off = y_sub * *s1 + x_sub;
+                mc_luma_from_window(
+                    &win_l1[..search_w * search_h],
+                    search_w,
+                    search_h,
+                    fx1,
+                    fy1,
+                    sub_w,
+                    sub_h,
+                    bit_depth,
+                    &mut py1[off..],
+                    *s1,
+                    tmp_mc,
+                );
+            }
+            if let Some((gx0, gy0, gx1, gy1, gs)) = bio_grads.as_mut() {
+                let off = y_sub * *gs + x_sub;
+                bio_grad_from_plane(
+                    &win_l0[..search_w * search_h],
+                    search_w,
+                    0,
+                    search_w as i32,
+                    search_h as i32,
+                    fx0,
+                    fy0,
+                    sub_w,
+                    sub_h,
+                    &mut gx0[off..],
+                    &mut gy0[off..],
+                    *gs,
+                    tmp_mc,
+                );
+                bio_grad_from_plane(
+                    &win_l1[..search_w * search_h],
+                    search_w,
+                    0,
+                    search_w as i32,
+                    search_h as i32,
+                    fx1,
+                    fy1,
+                    sub_w,
+                    sub_h,
+                    &mut gx1[off..],
+                    &mut gy1[off..],
+                    *gs,
+                    tmp_mc,
+                );
+            }
+
+            // Step 9 c): Refined Chroma MC from search windows (Sec 9.8.2.4.4)
+            if need_u || need_v {
+                let sub_cw = sub_w >> 1;
+                let sub_ch = sub_h >> 1;
+                let inner_cw = sub_cw + FILTER_C;
+                let inner_ch = sub_ch + FILTER_C;
+                let search_cw = inner_cw + 2 * ITER_CNT;
+                let search_ch = inner_ch + 2 * ITER_CNT;
+                let c_origin_x = ((x_cb + x_sub) >> 1) as i32;
+                let c_origin_y = ((y_cb + y_sub) >> 1) as i32;
+                let c_start = (ITER_CNT as i32) + LEFT_C; // 3
+                let cfx0 = (c_start << 3) + (ssub0_x & 7) + (nx0 << 2) + qx0;
+                let cfy0 = (c_start << 3) + (ssub0_y & 7) + (ny0 << 2) + qy0;
+                let cfx1 = (c_start << 3) + (ssub1_x & 7) + (nx1 << 2) + qx1;
+                let cfy1 = (c_start << 3) + (ssub1_y & 7) + (ny1 << 2) + qy1;
+                let cx_sub = x_sub >> 1;
+                let cy_sub = y_sub >> 1;
+
+                if need_u {
+                    let (src0, o0, st0) = ref0.plane_buf(COMP_U);
+                    let (src1, o1, st1) = ref1.plane_buf(COMP_U);
+                    fill_and_pad_window(
+                        src0,
+                        st0,
+                        o0,
+                        pic_cw,
+                        pic_ch,
+                        c_origin_x - LEFT_C + (ssub0_x >> 3),
+                        c_origin_y - LEFT_C + (ssub0_y >> 3),
+                        inner_cw,
+                        inner_ch,
+                        ITER_CNT,
+                        &mut win_c0,
+                    );
+                    fill_and_pad_window(
+                        src1,
+                        st1,
+                        o1,
+                        pic_cw,
+                        pic_ch,
+                        c_origin_x - LEFT_C + (ssub1_x >> 3),
+                        c_origin_y - LEFT_C + (ssub1_y >> 3),
+                        inner_cw,
+                        inner_ch,
+                        ITER_CNT,
+                        &mut win_c1,
+                    );
+                    if let Some((pu0, su0)) = pred_u0.as_mut() {
+                        let off = cy_sub * *su0 + cx_sub;
+                        mc_chroma_from_window(
+                            &win_c0[..search_cw * search_ch],
+                            search_cw,
+                            search_ch,
+                            cfx0,
+                            cfy0,
+                            sub_cw,
+                            sub_ch,
+                            bit_depth,
+                            &mut pu0[off..],
+                            *su0,
+                            tmp_mc,
+                        );
+                    }
+                    if let Some((pu1, su1)) = pred_u1.as_mut() {
+                        let off = cy_sub * *su1 + cx_sub;
+                        mc_chroma_from_window(
+                            &win_c1[..search_cw * search_ch],
+                            search_cw,
+                            search_ch,
+                            cfx1,
+                            cfy1,
+                            sub_cw,
+                            sub_ch,
+                            bit_depth,
+                            &mut pu1[off..],
+                            *su1,
+                            tmp_mc,
+                        );
+                    }
+                }
+                if need_v {
+                    let (src0, o0, st0) = ref0.plane_buf(COMP_V);
+                    let (src1, o1, st1) = ref1.plane_buf(COMP_V);
+                    fill_and_pad_window(
+                        src0,
+                        st0,
+                        o0,
+                        pic_cw,
+                        pic_ch,
+                        c_origin_x - LEFT_C + (ssub0_x >> 3),
+                        c_origin_y - LEFT_C + (ssub0_y >> 3),
+                        inner_cw,
+                        inner_ch,
+                        ITER_CNT,
+                        &mut win_c0,
+                    );
+                    fill_and_pad_window(
+                        src1,
+                        st1,
+                        o1,
+                        pic_cw,
+                        pic_ch,
+                        c_origin_x - LEFT_C + (ssub1_x >> 3),
+                        c_origin_y - LEFT_C + (ssub1_y >> 3),
+                        inner_cw,
+                        inner_ch,
+                        ITER_CNT,
+                        &mut win_c1,
+                    );
+                    if let Some((pv0, sv0)) = pred_v0.as_mut() {
+                        let off = cy_sub * *sv0 + cx_sub;
+                        mc_chroma_from_window(
+                            &win_c0[..search_cw * search_ch],
+                            search_cw,
+                            search_ch,
+                            cfx0,
+                            cfy0,
+                            sub_cw,
+                            sub_ch,
+                            bit_depth,
+                            &mut pv0[off..],
+                            *sv0,
+                            tmp_mc,
+                        );
+                    }
+                    if let Some((pv1, sv1)) = pred_v1.as_mut() {
+                        let off = cy_sub * *sv1 + cx_sub;
+                        mc_chroma_from_window(
+                            &win_c1[..search_cw * search_ch],
+                            search_cw,
+                            search_ch,
+                            cfx1,
+                            cfy1,
+                            sub_cw,
+                            sub_ch,
+                            bit_depth,
+                            &mut pv1[off..],
+                            *sv1,
+                            tmp_mc,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * OBMC — Overlapped Block Motion Compensation (Section 9.8.3.5, Tables 118–119)
+ * ========================================================================= */
+
+/// Section 9.8.3.5.2–3: Apply OBMC top-edge (`4 x H/2`) then left-edge (`W/2 x 4`) blending
+/// in-place to uni-directional prediction buffers `pred_y`, `pred_u`, `pred_v`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_obmc_block(
+    dpb: &Dpb,
+    x_cb: usize,
+    y_cb: usize,
+    w: usize,
+    h: usize,
+    blending_set_idx: u8,
+    top_motions: &[ObmcUniMotion],
+    left_motions: &[ObmcUniMotion],
+    bit_depth: i32,
+    mut pred_y: Option<(&mut [Pel], usize)>,
+    mut pred_u: Option<(&mut [Pel], usize)>,
+    mut pred_v: Option<(&mut [Pel], usize)>,
+    scratch: &mut MeScratch,
+) {
+    let max_pel = (1i32 << bit_depth) - 1;
+
+    // Step 1: Top-edge blending (blendingDir = 0, subWidth = 4, subHeight = H/2)
+    let top_h = h >> 1;
+    if top_h >= 2 && top_motions.len() >= (w >> 2) {
+        let chroma_blend = h >= 16;
+        let w_l = obmc_weight_table(blending_set_idx, top_h);
+        let w_c = if chroma_blend {
+            obmc_weight_table(blending_set_idx, top_h >> 1)
+        } else {
+            &[]
+        };
+        let top_ch = top_h >> 1;
+
+        for (xsb, &m) in top_motions.iter().take(w >> 2).enumerate() {
+            if !m.valid || m.ref_idx < 0 || m.dir == InterDir::Bi {
+                continue;
+            }
+            let list = if m.dir == InterDir::L1 { 1usize } else { 0usize };
+            let Some(ref_pic) = dpb.ref_pic(list, m.ref_idx as usize) else {
+                continue;
+            };
+            let x_curr = x_cb + (xsb << 2);
+
+            if let Some((py, sy)) = pred_y.as_mut() {
+                let obmc = &mut scratch.cand_buf[..4 * top_h];
+                mc_luma_uni_with_tmp(
+                    ref_pic,
+                    x_curr,
+                    y_cb,
+                    4,
+                    top_h,
+                    m.mv,
+                    bit_depth,
+                    obmc,
+                    4,
+                    &mut scratch.tmp_mc,
+                );
+                let x_off = xsb << 2;
+                for y in 0..top_h {
+                    let wt = w_l[y];
+                    let inv_wt = 64 - wt;
+                    let drow = y * *sy + x_off;
+                    let orow = y * 4;
+                    for x in 0..4 {
+                        let v = (wt * i32::from(py[drow + x])
+                            + inv_wt * i32::from(obmc[orow + x])
+                            + 32)
+                            >> 6;
+                        py[drow + x] = clip3(0, max_pel, v) as Pel;
+                    }
+                }
+            }
+
+            if chroma_blend {
+                let cx_off = xsb << 1;
+                if let Some((pu, su)) = pred_u.as_mut() {
+                    let obmc = &mut scratch.cand_buf[..2 * top_ch];
+                    mc_chroma_uni_with_tmp(
+                        ref_pic,
+                        COMP_U,
+                        x_curr,
+                        y_cb,
+                        4,
+                        top_h,
+                        m.mv,
+                        bit_depth,
+                        obmc,
+                        2,
+                        &mut scratch.tmp_mc,
+                    );
+                    for cy in 0..top_ch {
+                        let wt = w_c[cy];
+                        let inv_wt = 64 - wt;
+                        let drow = cy * *su + cx_off;
+                        let orow = cy * 2;
+                        for cx in 0..2 {
+                            let v = (wt * i32::from(pu[drow + cx])
+                                + inv_wt * i32::from(obmc[orow + cx])
+                                + 32)
+                                >> 6;
+                            pu[drow + cx] = clip3(0, max_pel, v) as Pel;
+                        }
+                    }
+                }
+                if let Some((pv, sv)) = pred_v.as_mut() {
+                    let obmc = &mut scratch.cand_buf[..2 * top_ch];
+                    mc_chroma_uni_with_tmp(
+                        ref_pic,
+                        COMP_V,
+                        x_curr,
+                        y_cb,
+                        4,
+                        top_h,
+                        m.mv,
+                        bit_depth,
+                        obmc,
+                        2,
+                        &mut scratch.tmp_mc,
+                    );
+                    for cy in 0..top_ch {
+                        let wt = w_c[cy];
+                        let inv_wt = 64 - wt;
+                        let drow = cy * *sv + cx_off;
+                        let orow = cy * 2;
+                        for cx in 0..2 {
+                            let v = (wt * i32::from(pv[drow + cx])
+                                + inv_wt * i32::from(obmc[orow + cx])
+                                + 32)
+                                >> 6;
+                            pv[drow + cx] = clip3(0, max_pel, v) as Pel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: Left-edge blending (blendingDir = 1, subWidth = W/2, subHeight = 4, on Step 1 output)
+    let left_w = w >> 1;
+    if left_w >= 2 && left_motions.len() >= (h >> 2) {
+        let chroma_blend = w >= 16;
+        let w_l = obmc_weight_table(blending_set_idx, left_w);
+        let w_c = if chroma_blend {
+            obmc_weight_table(blending_set_idx, left_w >> 1)
+        } else {
+            &[]
+        };
+        let left_cw = left_w >> 1;
+
+        for (ysb, &m) in left_motions.iter().take(h >> 2).enumerate() {
+            if !m.valid || m.ref_idx < 0 || m.dir == InterDir::Bi {
+                continue;
+            }
+            let list = if m.dir == InterDir::L1 { 1usize } else { 0usize };
+            let Some(ref_pic) = dpb.ref_pic(list, m.ref_idx as usize) else {
+                continue;
+            };
+            let y_curr = y_cb + (ysb << 2);
+
+            if let Some((py, sy)) = pred_y.as_mut() {
+                let obmc = &mut scratch.cand_buf[..left_w * 4];
+                mc_luma_uni_with_tmp(
+                    ref_pic,
+                    x_cb,
+                    y_curr,
+                    left_w,
+                    4,
+                    m.mv,
+                    bit_depth,
+                    obmc,
+                    left_w,
+                    &mut scratch.tmp_mc,
+                );
+                let y_off = ysb << 2;
+                for y in 0..4 {
+                    let drow = (y_off + y) * *sy;
+                    let orow = y * left_w;
+                    for x in 0..left_w {
+                        let wt = w_l[x];
+                        let inv_wt = 64 - wt;
+                        let v = (wt * i32::from(py[drow + x])
+                            + inv_wt * i32::from(obmc[orow + x])
+                            + 32)
+                            >> 6;
+                        py[drow + x] = clip3(0, max_pel, v) as Pel;
+                    }
+                }
+            }
+
+            if chroma_blend {
+                let cy_off = ysb << 1;
+                if let Some((pu, su)) = pred_u.as_mut() {
+                    let obmc = &mut scratch.cand_buf[..left_cw * 2];
+                    mc_chroma_uni_with_tmp(
+                        ref_pic,
+                        COMP_U,
+                        x_cb,
+                        y_curr,
+                        left_w,
+                        4,
+                        m.mv,
+                        bit_depth,
+                        obmc,
+                        left_cw,
+                        &mut scratch.tmp_mc,
+                    );
+                    for cy in 0..2 {
+                        let drow = (cy_off + cy) * *su;
+                        let orow = cy * left_cw;
+                        for cx in 0..left_cw {
+                            let wt = w_c[cx];
+                            let inv_wt = 64 - wt;
+                            let v = (wt * i32::from(pu[drow + cx])
+                                + inv_wt * i32::from(obmc[orow + cx])
+                                + 32)
+                                >> 6;
+                            pu[drow + cx] = clip3(0, max_pel, v) as Pel;
+                        }
+                    }
+                }
+                if let Some((pv, sv)) = pred_v.as_mut() {
+                    let obmc = &mut scratch.cand_buf[..left_cw * 2];
+                    mc_chroma_uni_with_tmp(
+                        ref_pic,
+                        COMP_V,
+                        x_cb,
+                        y_curr,
+                        left_w,
+                        4,
+                        m.mv,
+                        bit_depth,
+                        obmc,
+                        left_cw,
+                        &mut scratch.tmp_mc,
+                    );
+                    for cy in 0..2 {
+                        let drow = (cy_off + cy) * *sv;
+                        let orow = cy * left_cw;
+                        for cx in 0..left_cw {
+                            let wt = w_c[cx];
+                            let inv_wt = 64 - wt;
+                            let v = (wt * i32::from(pv[drow + cx])
+                                + inv_wt * i32::from(obmc[orow + cx])
+                                + 32)
+                                >> 6;
+                            pv[drow + cx] = clip3(0, max_pel, v) as Pel;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /* =========================================================================
@@ -1374,6 +2732,46 @@ pub fn mc_affine_block(
     mv_l0: &[[i32; 2]],
     mv_l1: &[[i32; 2]],
     bit_depth: i32,
+    pred_y: Option<(&mut [Pel], usize)>,
+    pred_u: Option<(&mut [Pel], usize)>,
+    pred_v: Option<(&mut [Pel], usize)>,
+    scratch: &mut MeScratch,
+) {
+    mc_affine_block_bgc(
+        dpb,
+        x_e,
+        y_e,
+        w,
+        h,
+        inter_dir,
+        ref_idx,
+        subblock_size,
+        mv_l0,
+        mv_l1,
+        None,
+        bit_depth,
+        pred_y,
+        pred_u,
+        pred_v,
+        scratch,
+    );
+}
+
+/// Affine subblock motion compensation with optional BGC (`Sec 9.8.4.2`) applied on Bi subblocks.
+#[allow(clippy::too_many_arguments)]
+pub fn mc_affine_block_bgc(
+    dpb: &Dpb,
+    x_e: usize,
+    y_e: usize,
+    w: usize,
+    h: usize,
+    inter_dir: InterDir,
+    ref_idx: [i8; 2],
+    subblock_size: usize,
+    mv_l0: &[[i32; 2]],
+    mv_l1: &[[i32; 2]],
+    bgc_idx: Option<u8>,
+    bit_depth: i32,
     mut pred_y: Option<(&mut [Pel], usize)>,
     mut pred_u: Option<(&mut [Pel], usize)>,
     mut pred_v: Option<(&mut [Pel], usize)>,
@@ -1455,7 +2853,20 @@ pub fn mc_affine_block(
                             sb,
                             &mut scratch.tmp_mc,
                         );
-                        bi_pred_avg(&mut py[dst_off..], *sy_stride, buf1, sb, sb, sb);
+                        if let Some(bidx) = bgc_idx {
+                            bi_pred_avg_bgc(
+                                &mut py[dst_off..],
+                                *sy_stride,
+                                buf1,
+                                sb,
+                                sb,
+                                sb,
+                                bidx,
+                                bit_depth,
+                            );
+                        } else {
+                            bi_pred_avg(&mut py[dst_off..], *sy_stride, buf1, sb, sb, sb);
+                        }
                     }
                 }
             }
@@ -1576,7 +2987,27 @@ pub fn mc_affine_block(
                             cw_sub,
                             &mut scratch.tmp_mc,
                         );
-                        bi_pred_avg(&mut pc[dst_off..], sc_stride, cbuf1, cw_sub, cw_sub, ch_sub);
+                        if let Some(bidx) = bgc_idx {
+                            bi_pred_avg_bgc(
+                                &mut pc[dst_off..],
+                                sc_stride,
+                                cbuf1,
+                                cw_sub,
+                                cw_sub,
+                                ch_sub,
+                                bidx,
+                                bit_depth,
+                            );
+                        } else {
+                            bi_pred_avg(
+                                &mut pc[dst_off..],
+                                sc_stride,
+                                cbuf1,
+                                cw_sub,
+                                cw_sub,
+                                ch_sub,
+                            );
+                        }
                     }
                 }
             };
@@ -2784,5 +4215,216 @@ mod tests {
             );
             assert_ne!(bi_y, aff_y);
         }
+    }
+
+    #[test]
+    fn test_apply_bgc_block_and_fused_bi() {
+        for &bd in &[8i32, 10i32] {
+            let max_pel = (1i32 << bd) - 1;
+            let p0: Vec<Pel> = (0..64)
+                .map(|i| ((i * 19 + 7) % (max_pel + 1)) as Pel)
+                .collect();
+            let p1: Vec<Pel> = (0..64)
+                .map(|i| (max_pel - (i * 13 % (max_pel + 1))) as Pel)
+                .collect();
+            for idx in 0u8..=1 {
+                let mut comb: Vec<Pel> = p0
+                    .iter()
+                    .zip(p1.iter())
+                    .map(|(&a, &b)| ((i32::from(a) + i32::from(b) + 1) >> 1) as Pel)
+                    .collect();
+                let mut fused = p0.clone();
+                apply_bgc_block(&p0, &p1, &mut comb, 8, 8, idx, bd);
+                bi_pred_avg_bgc(&mut fused, 8, &p1, 8, 8, 8, idx, bd);
+                assert_eq!(comb, fused, "apply_bgc_block vs bi_pred_avg_bgc mismatch bd={bd} idx={idx}");
+                for i in 0..64 {
+                    let a = i32::from(p0[i]);
+                    let b = i32::from(p1[i]);
+                    let g = if idx == 1 { (a - b) >> 3 } else { (b - a) >> 3 };
+                    let expected = clip3(0, max_pel, ((a + b + 1) >> 1) + g) as Pel;
+                    assert_eq!(comb[i], expected);
+                }
+            }
+        }
+        // Explicitly test signed negative shift rounding: (-1) >> 3 == -1, (-9) >> 3 == -2
+        let p0 = [100u16, 100u16];
+        let p1 = [101u16, 109u16];
+        let mut c1 = [101u16, 105u16];
+        apply_bgc_block(&p0, &p1, &mut c1, 2, 1, 1, 8);
+        assert_eq!(c1, [100u16, 103u16]);
+    }
+
+    #[test]
+    fn test_bio_grad_and_apply_bio_block() {
+        assert!(refs_opposite_sides(0, 8, 4));
+        assert!(refs_dmvr_symmetric(0, 8, 4));
+        assert!(!refs_dmvr_symmetric(0, 6, 4));
+        assert!(!refs_opposite_sides(0, 2, 4));
+
+        for &bd in &[8i32, 10i32] {
+            let shift = bd - 8;
+            let max_pel = (1i32 << bd) - 1;
+            let mut ref0 = Avs3Pic::new(64, 64, 64, bd, false);
+            let mut ref1 = Avs3Pic::new(64, 64, 64, bd, false);
+            // Parabolic texture shifted +-1 pel between ref0 and ref1
+            let tex = |x: i32, y: i32| -> Pel {
+                let d = (x - 32) * (x - 32) + (y - 32) * (y - 32);
+                clip3(0, max_pel, (200 - (d >> 2)) << shift) as Pel
+            };
+            for y in 0..64 {
+                let r0 = ref0.y_row_mut(y as isize);
+                let r1 = ref1.y_row_mut(y as isize);
+                for x in 0..64 {
+                    r0[x] = tex(x as i32 + 1, y as i32);
+                    r1[x] = tex(x as i32 - 1, y as i32);
+                }
+            }
+            pic_pad_border(&mut ref0);
+            pic_pad_border(&mut ref1);
+
+            let mut scratch = MeScratch::new();
+            let mut p0 = vec![0 as Pel; 16 * 16];
+            let mut p1 = vec![0 as Pel; 16 * 16];
+            let mut dst = vec![0 as Pel; 16 * 16];
+            mc_luma_uni_with_tmp(&ref0, 24, 24, 16, 16, Mv::new(1, 2), bd, &mut p0, 16, &mut scratch.tmp_mc);
+            mc_luma_uni_with_tmp(&ref1, 24, 24, 16, 16, Mv::new(-1, -2), bd, &mut p1, 16, &mut scratch.tmp_mc);
+            mc_luma_bio_grad(&ref0, 24, 24, 16, 16, Mv::new(1, 2), &mut scratch.grad_x0, &mut scratch.grad_y0, 16, &mut scratch.tmp_mc);
+            mc_luma_bio_grad(&ref1, 24, 24, 16, 16, Mv::new(-1, -2), &mut scratch.grad_x1, &mut scratch.grad_y1, 16, &mut scratch.tmp_mc);
+
+            apply_bio_block(
+                &p0, 16, &p1, 16,
+                &scratch.grad_x0, &scratch.grad_y0,
+                &scratch.grad_x1, &scratch.grad_y1,
+                16, &mut dst, 16, 16, 16, bd,
+            );
+            assert!(dst.iter().all(|&v| i32::from(v) <= max_pel));
+
+            // Flat zero-gradient block must match exact standard bi-pred average
+            let flat0 = vec![(120 << shift) as Pel; 16];
+            let flat1 = vec![(140 << shift) as Pel; 16];
+            let zeros = vec![0i32; 16];
+            let mut flat_out = vec![0 as Pel; 16];
+            apply_bio_block(&flat0, 4, &flat1, 4, &zeros, &zeros, &zeros, &zeros, 4, &mut flat_out, 4, 4, 4, bd);
+            assert!(flat_out.iter().all(|&v| v == ((130 << shift) as Pel)));
+        }
+    }
+
+    #[test]
+    fn test_dmvr_refinement_and_subpel_8b_10b() {
+        // Verify parabolic subpel refinement symmetry & zero-denom guard
+        assert_eq!(dmvr_subpel_refine(100, 100, 100), 0);
+        assert_eq!(dmvr_subpel_refine(100, 100, 150), -2);
+        assert_eq!(dmvr_subpel_refine(150, 100, 100), 2);
+        assert_eq!(dmvr_subpel_refine(120, 100, 120), 0);
+
+        for &bd in &[8i32, 10i32] {
+            let shift = bd - 8;
+            let max_pel = (1i32 << bd) - 1;
+            let mut ref0 = Avs3Pic::new(96, 96, 64, bd, false);
+            let mut ref1 = Avs3Pic::new(96, 96, 64, bd, false);
+            let pat = |x: i32, y: i32| -> Pel {
+                let v = 128 + (((x * 11 + y * 7) & 31) - 16) * 4;
+                clip3(0, max_pel, v << shift) as Pel
+            };
+            // Ground-truth symmetric shift of +1 pel in L0, -1 pel in L1
+            for y in 0..96 {
+                let r0 = ref0.y_row_mut(y as isize);
+                let r1 = ref1.y_row_mut(y as isize);
+                for x in 0..96 {
+                    r0[x] = pat(x as i32 - 1, y as i32);
+                    r1[x] = pat(x as i32 + 1, y as i32);
+                }
+            }
+            for cy in 0..48 {
+                let u0 = ref0.u_row_mut(cy as isize);
+                let u1 = ref1.u_row_mut(cy as isize);
+                for cx in 0..48 {
+                    u0[cx] = ((110 + ((cx + cy) & 15)) << shift).min(max_pel as usize) as Pel;
+                    u1[cx] = ((110 + ((cx + cy) & 15)) << shift).min(max_pel as usize) as Pel;
+                }
+            }
+            pic_pad_border(&mut ref0);
+            pic_pad_border(&mut ref1);
+
+            let mut scratch = MeScratch::new();
+            let mut py0 = vec![0 as Pel; 32 * 32];
+            let mut py1 = vec![0 as Pel; 32 * 32];
+            let mut pu0 = vec![0 as Pel; 16 * 16];
+            let mut pu1 = vec![0 as Pel; 16 * 16];
+            mc_dmvr_block(
+                &ref0, &ref1, 16, 16, 32, 32, Mv::ZERO, Mv::ZERO, bd,
+                Some((&mut py0, 32)), Some((&mut py1, 32)),
+                Some((&mut pu0, 16)), Some((&mut pu1, 16)),
+                None, None,
+                Some((
+                    &mut scratch.grad_x0,
+                    &mut scratch.grad_y0,
+                    &mut scratch.grad_x1,
+                    &mut scratch.grad_y1,
+                    32,
+                )),
+                &mut scratch.tmp_mc,
+            );
+            // DMVR should lock onto the exact +1 / -1 shift so py0 == py1 everywhere!
+            assert_eq!(py0, py1, "DMVR failed to converge to exact +1/-1 shift bd={bd}");
+            assert!(pu0.iter().all(|&v| i32::from(v) <= max_pel));
+            assert!(pu1.iter().all(|&v| i32::from(v) <= max_pel));
+        }
+    }
+
+    #[test]
+    fn test_obmc_top_left_blending_and_chroma_flag() {
+        let mut ref0 = Avs3Pic::new(64, 64, 64, 8, false);
+        let mut ref1 = Avs3Pic::new(64, 64, 64, 8, false);
+        for y in 0..64 {
+            ref0.y_row_mut(y as isize)[..64].fill(100);
+            ref1.y_row_mut(y as isize)[..64].fill(164);
+        }
+        for cy in 0..32 {
+            ref0.u_row_mut(cy as isize)[..32].fill(100);
+            ref1.u_row_mut(cy as isize)[..32].fill(164);
+            ref0.v_row_mut(cy as isize)[..32].fill(100);
+            ref1.v_row_mut(cy as isize)[..32].fill(164);
+        }
+        pic_pad_border(&mut ref0);
+        pic_pad_border(&mut ref1);
+        ref0.in_use = true;
+        ref1.in_use = true;
+        let mut dpb = Dpb::new(4);
+        dpb.slots[0] = Some(ref0);
+        dpb.slots[1] = Some(ref1);
+        dpb.ref_list[0][0] = Some(0);
+        dpb.ref_list[1][0] = Some(1);
+
+        let mut scratch = MeScratch::new();
+        // 16x8 block: h=8 (<16 -> no top chroma blend), w=16 (>=16 -> left chroma blend!)
+        let mut py = vec![100 as Pel; 16 * 8];
+        let mut pu = vec![100 as Pel; 8 * 4];
+        let mut pv = vec![100 as Pel; 8 * 4];
+        let top_m = vec![
+            ObmcUniMotion { valid: true, dir: InterDir::L1, ref_idx: 0, mv: Mv::ZERO };
+            4
+        ];
+        let left_m = vec![
+            ObmcUniMotion { valid: true, dir: InterDir::L1, ref_idx: 0, mv: Mv::ZERO };
+            2
+        ];
+        apply_obmc_block(
+            &dpb, 16, 16, 16, 8, 0, &top_m, &left_m, 8,
+            Some((&mut py, 16)), Some((&mut pu, 8)), Some((&mut pv, 8)), &mut scratch,
+        );
+        // Right half (x >= 8) of top half (y < 4): top-only blend with Table 118 W[4] = [58,60,63,64]
+        // (58*100 + 6*164 + 32) >> 6 = (5800 + 984 + 32) >> 6 = 106
+        assert_eq!(py[0 * 16 + 8], 106);
+        assert_eq!(py[3 * 16 + 8], 100); // W[4][3] == 64 -> unchanged
+        // Bottom-right quadrant (x >= 8, y >= 4): untouched by both top and left OBMC
+        assert_eq!(py[4 * 16 + 8], 100);
+        // Bottom-left quadrant (x < 8, y >= 4): left-only blend with Table 118 W[8][0] = 57
+        // (57*100 + 7*164 + 32) >> 6 = 107
+        assert_eq!(py[4 * 16 + 0], 107);
+        // Chroma: top_blend disabled (h=8 < 16), left_blend enabled (w=16 >= 16, W[4][0]=58 -> 106)
+        assert_eq!(pu[0 * 8 + 4], 100); // right half untouched
+        assert_eq!(pu[0 * 8 + 0], 106); // left half blended!
+        assert_eq!(pv[0 * 8 + 0], 106);
     }
 }

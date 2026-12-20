@@ -113,6 +113,17 @@ pub const CTX_EST_TU: usize = 397; // 1:   397
 pub const CTX_ESAO_LCU_ENABLE: usize = 398; // 1:   398
 pub const CTX_CCSAO_LCU_ENABLE: usize = 399; // 1:   399
 
+/* ISC / SP (Intra String Copy, Table 40 & Table 60 pp.163–164) */
+pub const CTX_ISC_MATCH_TYPE: usize = 400; // 1:   400
+pub const CTX_ISC_PIXEL_MATCH_TYPE: usize = 401; // 1:   401
+pub const CTX_ISC_NEXT_REM: usize = 402; // 3:   402..404
+pub const CTX_ISC_SV_ABOVE_FLAG: usize = 405; // 1:   405
+pub const CTX_ISC_SV_RECENT_FLAG: usize = 406; // 1:   406
+pub const CTX_ISC_SV_RECENT_IDX: usize = 407; // 3:   407..409
+pub const CTX_ISC_SV_Y_ABS: usize = 410; // 7:   410..416
+pub const CTX_ISC_SV_X_NZ: usize = 417; // 1:   417
+pub const CTX_ISC_SUBTYPE_FLAG: usize = 418; // 1:   418
+
 /* =========================================================================
  * Normative MAEC Constants (Section 8.3.2.1 & 8.3.3.3.5)
  * ========================================================================= */

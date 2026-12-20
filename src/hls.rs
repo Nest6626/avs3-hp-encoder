@@ -9,10 +9,10 @@ use crate::tables::{
 };
 use crate::types::{
     align_up, avs3_log2, clip3, AlfPicParam, Avs3Cfg, Avs3PatchHdr, Avs3PicHdr, Avs3Sqh,
-    EsaoPicParam, PicType, Rpl, AVS3_MAX_DPB_SIZE, AVS3_MAX_HMVP_CAND, AVS3_MAX_INTRA_HMVP_CAND,
-    AVS3_MAX_PATCHES, AVS3_MINI_SIZE, AVS3_MIN_CU_SIZE, AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8,
-    AVS3_SC_INTER_PIC, AVS3_SC_INTRA_PIC, AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START,
-    AVS3_SC_USER_DATA,
+    CcsaoPicParam, EsaoPicParam, PicType, Rpl, AVS3_MAX_DPB_SIZE, AVS3_MAX_HMVP_CAND,
+    AVS3_MAX_INTRA_HMVP_CAND, AVS3_MAX_PATCHES, AVS3_MINI_SIZE, AVS3_MIN_CU_SIZE,
+    AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8, AVS3_SC_INTER_PIC, AVS3_SC_INTRA_PIC,
+    AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START, AVS3_SC_USER_DATA,
 };
 
 /* =========================================================================
@@ -323,11 +323,17 @@ pub fn sqh_init(cfg: &Avs3Cfg) -> Result<Avs3Sqh, String> {
     sqh.ist_enable_flag = u8::from(cfg.ist_enable);
     sqh.sbt_enable_flag = u8::from(cfg.sbt_enable);
     sqh.esao_enable_flag = u8::from(cfg.esao_enable);
+    sqh.ccsao_enable_flag = u8::from(cfg.ccsao_enable);
+    sqh.bgc_enable_flag = u8::from(cfg.bgc_enable);
+    sqh.bio_enable_flag = u8::from(cfg.bio_enable);
+    sqh.dmvr_enable_flag = u8::from(cfg.dmvr_enable);
+    sqh.obmc_enable_flag = u8::from(cfg.obmc_enable);
     sqh.sao_enable_flag = 0; // Mutually exclusive with ESAO
     sqh.alf_enable_flag = u8::from(cfg.alf_enable || cfg.ealf_enable);
     sqh.ealf_enable_flag = u8::from(cfg.ealf_enable);
     sqh.ibc_enable_flag = u8::from(cfg.ibc_enable);
-    sqh.num_of_intra_hmvp_cand = if cfg.ibc_enable {
+    sqh.isc_enable_flag = u8::from(cfg.isc_enable);
+    sqh.num_of_intra_hmvp_cand = if cfg.ibc_enable || cfg.isc_enable {
         cfg.num_intra_hmvp_cand.min(AVS3_MAX_INTRA_HMVP_CAND) as u8
     } else {
         0
@@ -398,11 +404,15 @@ pub fn pic_hdr_init(
     ph.picture_ts_enable_flag = 0;
     ph.affine_subblock_size_flag = 0; // 0 = 4x4 uni-pred / 8x8 bi-pred
     ph.picture_awp_refine_index = 0;
+    ph.picture_obmc_blending_set_index = 0; // 0 = Table 118, 1 = Table 119
     ph.esao = EsaoPicParam::default();
+    ph.ccsao = CcsaoPicParam::default();
     ph.alf = AlfPicParam::default();
     ph.alf.is_ealf = sqh.ealf_enable_flag != 0;
     ph.alf.luma_filter_num = 1;
     ph.picture_ibc_enable_flag = sqh.ibc_enable_flag;
+    ph.picture_isc_os_enable_flag = sqh.isc_enable_flag;
+    ph.picture_isc_evs_ubvs_enable_flag = 0;
     ph.picture_umve_step_set_index = if sqh.umve_enhancement_enable_flag != 0 {
         cfg.umve_step_set.min(1)
     } else {
@@ -693,6 +703,48 @@ pub fn write_esao_pic_hdr(bs: &mut Bitstream, ph: &Avs3PicHdr) {
     }
 }
 
+pub fn write_ccsao_pic_hdr(bs: &mut Bitstream, ph: &Avs3PicHdr) {
+    for cidx in 0..2 {
+        let en = ph.ccsao.pic_enable[cidx];
+        bs.write1(u32::from(en));
+        if en {
+            let lcu_ctrl = ph.ccsao.lcu_ctrl[cidx];
+            bs.write1(u32::from(lcu_ctrl));
+            let set_num = if lcu_ctrl {
+                let sn = ph.ccsao.set_num[cidx].clamp(1, 4);
+                bs.write_bits(u32::from(sn - 1), 2);
+                sn as usize
+            } else {
+                1
+            };
+            for s in 0..set_num {
+                let mode = ph.ccsao.mode[cidx][s] & 1;
+                bs.write1(u32::from(mode));
+                if mode != 0 {
+                    let edge_type = ph.ccsao.edge_type[cidx][s].min(3);
+                    let edge_band_idx = ph.ccsao.edge_band_idx[cidx][s].min(3);
+                    let edge_thr_idx = ph.ccsao.edge_thr_idx[cidx][s].min(7);
+                    bs.write_bits(u32::from(edge_type), 2);
+                    bs.write_bits(u32::from(edge_band_idx), 2);
+                    bs.write_bits(u32::from(edge_thr_idx), 3);
+                } else {
+                    let cand_idx = ph.ccsao.cand_idx[cidx][s].min(8);
+                    let luma_band_m1 = ph.ccsao.luma_band_minus1[cidx][s].min(15);
+                    let chroma_band_m1 = ph.ccsao.chroma_band_minus1[cidx][s].min(1);
+                    bs.write_bits(u32::from(cand_idx), 4);
+                    bs.write_bits(u32::from(luma_band_m1), 4);
+                    bs.write1(u32::from(chroma_band_m1));
+                }
+                let class_num = ph.ccsao.class_num(cidx, s);
+                for i in 0..class_num {
+                    let off = i32::from(ph.ccsao.offset[cidx][s][i].clamp(-15, 15));
+                    bs.write_se(off);
+                }
+            }
+        }
+    }
+}
+
 pub fn write_alf_pic_hdr(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
     let en0 = ph.alf.pic_enable[0] || ph.picture_alf_enable_flag[0] != 0;
     let en1 = ph.alf.pic_enable[1] || ph.picture_alf_enable_flag[1] != 0;
@@ -776,8 +828,7 @@ fn write_pic_dbf_and_chroma_qp(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHd
         write_esao_pic_hdr(bs, ph);
     }
     if sqh.ccsao_enable_flag != 0 {
-        bs.write1(0);
-        bs.write1(0);
+        write_ccsao_pic_hdr(bs, ph);
     }
     if sqh.alf_enable_flag != 0 {
         write_alf_pic_hdr(bs, sqh, ph);
@@ -1333,5 +1384,207 @@ mod tests {
         // P pic omits picture_awp_refine_index while B pic emits it (+1 bit)
         assert_eq!(bs_p.as_slice()[0..4], [0x00, 0x00, 0x01, 0xB6]);
         assert_eq!(bs_b.as_slice()[0..4], [0x00, 0x00, 0x01, 0xB6]);
+    }
+
+    #[test]
+    fn test_m8_wave1_ccsao_bgc_hls() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.ccsao_enable = true;
+        cfg.bgc_enable = true;
+        cfg.esao_enable = true;
+        cfg.ealf_enable = true;
+
+        let sqh = sqh_init(&cfg).expect("sqh_init ccsao + bgc");
+        assert_eq!(sqh.ccsao_enable_flag, 1);
+        assert_eq!(sqh.bgc_enable_flag, 1);
+        assert_eq!(sqh.esao_enable_flag, 1);
+        assert_eq!(sqh.alf_enable_flag, 1);
+        assert_eq!(sqh.ealf_enable_flag, 1);
+
+        let mut ph = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 1, 28);
+        // Cb: Mode 0 (Band), 2 sets with lcu_ctrl=true -> set0: 8*2=16 classes, set1: 4*1=4 classes
+        ph.ccsao.pic_enable[0] = true;
+        ph.ccsao.lcu_ctrl[0] = true;
+        ph.ccsao.set_num[0] = 2;
+        ph.ccsao.mode[0][0] = 0;
+        ph.ccsao.cand_idx[0][0] = 4;
+        ph.ccsao.luma_band_minus1[0][0] = 7;
+        ph.ccsao.chroma_band_minus1[0][0] = 1;
+        ph.ccsao.offset[0][0][0] = 5;
+        ph.ccsao.offset[0][0][15] = -7;
+        ph.ccsao.mode[0][1] = 0;
+        ph.ccsao.cand_idx[0][1] = 0;
+        ph.ccsao.luma_band_minus1[0][1] = 3;
+        ph.ccsao.chroma_band_minus1[0][1] = 0;
+        ph.ccsao.offset[0][1][2] = -3;
+
+        // Cr: Mode 1 (Edge), 1 set, lcu_ctrl=false, edge_band_idx=3 -> band_num=2 -> 32 classes
+        ph.ccsao.pic_enable[1] = true;
+        ph.ccsao.lcu_ctrl[1] = false;
+        ph.ccsao.set_num[1] = 1;
+        ph.ccsao.mode[1][0] = 1;
+        ph.ccsao.edge_type[1][0] = 2;
+        ph.ccsao.edge_band_idx[1][0] = 3;
+        ph.ccsao.edge_thr_idx[1][0] = 5;
+        ph.ccsao.offset[1][0][0] = 15;
+        ph.ccsao.offset[1][0][31] = -15;
+
+        assert_eq!(ph.ccsao.class_num(0, 0), 16);
+        assert_eq!(ph.ccsao.class_num(0, 1), 4);
+        assert_eq!(ph.ccsao.class_num(1, 0), 32);
+
+        // Exact bit-count verification of write_ccsao_pic_hdr (no anti-emulation)
+        let mut bs_raw = Bitstream::new();
+        bs_raw.set_emul_prevent(false);
+        write_ccsao_pic_hdr(&mut bs_raw, &ph);
+        // Cb: 1(en) + 1(lcu_ctrl) + 2(set_num_m1) = 4
+        //   set0: 1(mode=0) + 4(cand) + 4(luma_m1) + 1(chroma_m1) + se(5)[7b] + 14*se(0)[1b] + se(-7)[7b] = 38
+        //   set1: 1(mode=0) + 4(cand) + 4(luma_m1) + 1(chroma_m1) + 2*se(0)[1b] + se(-3)[5b] + se(0)[1b] = 18
+        // Cr: 1(en) + 1(lcu_ctrl=0) = 2
+        //   set0: 1(mode=1) + 2(edge_type) + 2(band_idx) + 3(thr_idx) + se(15)[9b] + 30*se(0)[1b] + se(-15)[9b] = 56
+        // Total = 4 + 38 + 18 + 2 + 56 = 118 bits
+        assert_eq!(bs_raw.bit_count(), 118);
+
+        let mut bs_i = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_i, &sqh, &ph);
+        assert_eq!(&bs_i.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB3]);
+        assert!(bs_i.byte_count() > 24);
+
+        let mut bs_b = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_b, &sqh, &ph);
+        assert_eq!(&bs_b.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+        assert!(bs_b.byte_count() > 24);
+    }
+
+    #[test]
+    fn test_m8_wave2_bio_dmvr_obmc_hls_and_tables() {
+        use crate::tables::{
+            obmc_weight_table, AVS3_DMVR_SEARCH_POS, AVS3_OBMC_WEIGHT_TAB0, AVS3_OBMC_WEIGHT_TAB1,
+        };
+
+        // Table 110: 21 unique points in [-2, 2]^2 excluding corners (+-2, +-2)
+        assert_eq!(AVS3_DMVR_SEARCH_POS[0], (0, 0));
+        for i in 0..21 {
+            let (x, y) = AVS3_DMVR_SEARCH_POS[i];
+            assert!(x.abs() <= 2 && y.abs() <= 2 && !(x.abs() == 2 && y.abs() == 2));
+            for j in (i + 1)..21 {
+                assert_ne!(AVS3_DMVR_SEARCH_POS[i], AVS3_DMVR_SEARCH_POS[j]);
+            }
+        }
+        // Tables 118 & 119: sizes 2..=64, monotonic non-decreasing up to <= 64
+        for (idx, sz) in [2usize, 4, 8, 16, 32, 64].iter().enumerate() {
+            let w0 = AVS3_OBMC_WEIGHT_TAB0[idx];
+            let w1 = AVS3_OBMC_WEIGHT_TAB1[idx];
+            assert_eq!(w0.len(), *sz);
+            assert_eq!(w1.len(), *sz);
+            assert_eq!(obmc_weight_table(0, *sz), w0);
+            assert_eq!(obmc_weight_table(1, *sz), w1);
+            assert!(w0.windows(2).all(|p| p[0] <= p[1]));
+            assert!(w1.windows(2).all(|p| p[0] <= p[1]));
+            assert!(*w0.last().unwrap() <= 64 && *w1.last().unwrap() <= 64);
+        }
+
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.bio_enable = true;
+        cfg.dmvr_enable = true;
+        cfg.obmc_enable = true;
+        let sqh = sqh_init(&cfg).expect("sqh_init bio + dmvr + obmc");
+        assert_eq!(sqh.bio_enable_flag, 1);
+        assert_eq!(sqh.dmvr_enable_flag, 1);
+        assert_eq!(sqh.obmc_enable_flag, 1);
+
+        let ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+        let mut ph_b0 = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 1, 28);
+        ph_b0.picture_obmc_blending_set_index = 0;
+        let mut ph_b1 = ph_b0.clone();
+        ph_b1.picture_obmc_blending_set_index = 1;
+
+        let mut bs_p = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_p, &sqh, &ph_p);
+        let mut bs_b0 = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_b0, &sqh, &ph_b0);
+        let mut bs_b1 = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_b1, &sqh, &ph_b1);
+
+        assert_eq!(&bs_p.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+        assert_eq!(&bs_b0.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+        assert_eq!(&bs_b1.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+        // B pic emits picture_obmc_blending_set_index so set 0 and set 1 differ
+        assert_ne!(bs_b0.as_slice(), bs_b1.as_slice());
+
+        // Verify OBMC flag off omits the B-pic bit (exact 1-bit difference in pre-stuffing bits)
+        let mut sqh_no_obmc = sqh.clone();
+        sqh_no_obmc.obmc_enable_flag = 0;
+        let mut bs_no_obmc = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_no_obmc, &sqh_no_obmc, &ph_b0);
+        assert_ne!(bs_b0.as_slice(), bs_no_obmc.as_slice());
+    }
+
+    #[test]
+    fn test_m8_wave3_isc_hls_flags() {
+        // ISC-only (ibc_enable == false): SQH must emit isc_enable_flag=1 and num_of_intra_hmvp_cand
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.ibc_enable = false;
+        cfg.isc_enable = true;
+        cfg.num_intra_hmvp_cand = 12;
+
+        let sqh = sqh_init(&cfg).expect("sqh_init isc-only");
+        assert_eq!(sqh.ibc_enable_flag, 0);
+        assert_eq!(sqh.isc_enable_flag, 1);
+        assert_eq!(sqh.num_of_intra_hmvp_cand, 12);
+
+        let ph_i = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 28);
+        assert_eq!(ph_i.picture_ibc_enable_flag, 0);
+        assert_eq!(ph_i.picture_isc_os_enable_flag, 1);
+        assert_eq!(ph_i.picture_isc_evs_ubvs_enable_flag, 0);
+
+        let ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+        assert_eq!(ph_p.picture_isc_os_enable_flag, 1);
+        assert_eq!(ph_p.picture_isc_evs_ubvs_enable_flag, 0);
+
+        // Compare SQH & PicHdr bitstreams vs isc_enable=0
+        let mut cfg_off = cfg.clone();
+        cfg_off.isc_enable = false;
+        let sqh_off = sqh_init(&cfg_off).expect("sqh_init isc-off");
+        assert_eq!(sqh_off.num_of_intra_hmvp_cand, 0);
+        let ph_i_off = pic_hdr_init(&sqh_off, &cfg_off, PicType::I, 0, 0, 28);
+        let ph_p_off = pic_hdr_init(&sqh_off, &cfg_off, PicType::P, 1, 1, 28);
+
+        let mut bs_sqh_on = Bitstream::new();
+        write_sqh(&mut bs_sqh_on, &sqh);
+        let mut bs_sqh_off = Bitstream::new();
+        write_sqh(&mut bs_sqh_off, &sqh_off);
+        assert_eq!(&bs_sqh_on.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB0]);
+        assert_ne!(bs_sqh_on.as_slice(), bs_sqh_off.as_slice());
+
+        let mut bs_i_on = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_i_on, &sqh, &ph_i);
+        let mut bs_i_off = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_i_off, &sqh_off, &ph_i_off);
+        assert_eq!(&bs_i_on.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB3]);
+        assert_ne!(bs_i_on.as_slice(), bs_i_off.as_slice());
+
+        let mut bs_p_on = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_p_on, &sqh, &ph_p);
+        let mut bs_p_off = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_p_off, &sqh_off, &ph_p_off);
+        assert_eq!(&bs_p_on.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+        assert_ne!(bs_p_on.as_slice(), bs_p_off.as_slice());
+
+        // IBC + ISC combined
+        let mut cfg_both = cfg.clone();
+        cfg_both.ibc_enable = true;
+        let sqh_both = sqh_init(&cfg_both).expect("sqh_init ibc+isc");
+        assert_eq!(sqh_both.ibc_enable_flag, 1);
+        assert_eq!(sqh_both.isc_enable_flag, 1);
+        assert_eq!(sqh_both.num_of_intra_hmvp_cand, 12);
     }
 }

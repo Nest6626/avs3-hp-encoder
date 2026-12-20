@@ -16,6 +16,8 @@ use crate::types::{
 #[derive(Debug, Clone)]
 pub struct HmvpTable {
     pub list: [HmvpEntry; AVS3_MAX_HMVP_CAND],
+    pub bgc_flag: [u8; AVS3_MAX_HMVP_CAND],
+    pub bgc_idx: [u8; AVS3_MAX_HMVP_CAND],
     pub cnt: usize,
     pub max_cand: usize,
 }
@@ -30,6 +32,8 @@ impl HmvpTable {
     pub fn new(max_cand: usize) -> Self {
         Self {
             list: [HmvpEntry::default(); AVS3_MAX_HMVP_CAND],
+            bgc_flag: [0; AVS3_MAX_HMVP_CAND],
+            bgc_idx: [0; AVS3_MAX_HMVP_CAND],
             cnt: 0,
             max_cand: max_cand.min(AVS3_MAX_HMVP_CAND),
         }
@@ -37,12 +41,27 @@ impl HmvpTable {
 
     pub fn reset(&mut self, max_cand: usize) {
         self.list = [HmvpEntry::default(); AVS3_MAX_HMVP_CAND];
+        self.bgc_flag = [0; AVS3_MAX_HMVP_CAND];
+        self.bgc_idx = [0; AVS3_MAX_HMVP_CAND];
         self.cnt = 0;
         self.max_cand = max_cand.min(AVS3_MAX_HMVP_CAND);
     }
 
-    /// Section 9.5.7.9: Update HMVP FIFO with deduplication.
+    /// Section 9.5.7.9: Update HMVP FIFO with deduplication (without BGC).
     pub fn update(&mut self, dir: InterDir, mv: [Mv; 2], ref_idx: [i8; 2]) {
+        self.update_with_bgc(dir, mv, ref_idx, 0, 0);
+    }
+
+    /// Section 9.5.7.9: Update HMVP FIFO with deduplication (Sec 9.5.7.2 ignores BGC
+    /// for equality, and carries `(bgc_flag, bgc_idx)` for Bi-pred entries).
+    pub fn update_with_bgc(
+        &mut self,
+        dir: InterDir,
+        mv: [Mv; 2],
+        ref_idx: [i8; 2],
+        bgc_flag: u8,
+        bgc_idx: u8,
+    ) {
         if self.max_cand == 0 {
             return;
         }
@@ -57,9 +76,16 @@ impl HmvpTable {
                 if dir == InterDir::L0 { -1 } else { ref_idx[1] },
             ],
         };
+        let (bf, bi) = if dir == InterDir::Bi && bgc_flag != 0 {
+            (1u8, bgc_idx & 1)
+        } else {
+            (0u8, 0u8)
+        };
 
         if self.cnt == 0 {
             self.list[0] = cur;
+            self.bgc_flag[0] = bf;
+            self.bgc_idx[0] = bi;
             self.cnt = 1;
             return;
         }
@@ -83,15 +109,25 @@ impl HmvpTable {
         if idx < self.cnt {
             for i in idx..(self.cnt - 1) {
                 self.list[i] = self.list[i + 1];
+                self.bgc_flag[i] = self.bgc_flag[i + 1];
+                self.bgc_idx[i] = self.bgc_idx[i + 1];
             }
             self.list[self.cnt - 1] = cur;
+            self.bgc_flag[self.cnt - 1] = bf;
+            self.bgc_idx[self.cnt - 1] = bi;
         } else if self.cnt == self.max_cand {
             for i in 0..(self.cnt - 1) {
                 self.list[i] = self.list[i + 1];
+                self.bgc_flag[i] = self.bgc_flag[i + 1];
+                self.bgc_idx[i] = self.bgc_idx[i + 1];
             }
             self.list[self.cnt - 1] = cur;
+            self.bgc_flag[self.cnt - 1] = bf;
+            self.bgc_idx[self.cnt - 1] = bi;
         } else {
             self.list[self.cnt] = cur;
+            self.bgc_flag[self.cnt] = bf;
+            self.bgc_idx[self.cnt] = bi;
             self.cnt += 1;
         }
     }
@@ -107,6 +143,8 @@ pub struct MotionCand {
     pub sub_dir: [InterDir; 4],
     pub sub_ref_idx: [[i8; 2]; 4],
     pub sub_mv: [[Mv; 2]; 4],
+    pub bgc_flag: u8,
+    pub bgc_idx: u8,
 }
 
 /* =========================================================================
@@ -390,6 +428,8 @@ struct SimpleMotion {
     dir: InterDir,
     mv: [Mv; 2],
     ref_idx: [i8; 2],
+    bgc_flag: u8,
+    bgc_idx: u8,
 }
 
 fn get_spatial_neighbors_fgcabd(
@@ -442,6 +482,8 @@ fn derive_spatial_p_list0(
         dir: InterDir::L0,
         mv: [Mv::ZERO; 2],
         ref_idx: [0, -1],
+        bgc_flag: 0,
+        bgc_idx: 0,
     };
     for &opt in &scus {
         if let Some(s) = opt {
@@ -468,12 +510,16 @@ fn derive_spatial_b_list01(
         dir: InterDir::Bi,
         mv: [Mv::ZERO; 2],
         ref_idx: [0, 0],
+        bgc_flag: 0,
+        bgc_idx: 0,
     };
     for &opt in &scus {
         if let Some(s) = opt {
             if scu_inter_dir(pic, s) == InterDir::Bi {
                 out.mv = [pic.mv[0][s], pic.mv[1][s]];
                 out.ref_idx = [pic.ref_idx[0][s], pic.ref_idx[1][s]];
+                out.bgc_flag = pic.bgc_flag[s];
+                out.bgc_idx = pic.bgc_idx[s];
                 return out;
             }
         }
@@ -513,6 +559,8 @@ fn derive_spatial_b_list1(
         dir: InterDir::L1,
         mv: [Mv::ZERO; 2],
         ref_idx: [-1, 0],
+        bgc_flag: 0,
+        bgc_idx: 0,
     };
     for &opt in &scus {
         if let Some(s) = opt {
@@ -548,6 +596,8 @@ fn derive_spatial_b_list0(
         dir: InterDir::L0,
         mv: [Mv::ZERO; 2],
         ref_idx: [0, -1],
+        bgc_flag: 0,
+        bgc_idx: 0,
     };
     for &opt in &scus {
         if let Some(s) = opt {
@@ -599,6 +649,8 @@ fn derive_tmvp_method1(
             dir: InterDir::L0,
             mv: [Mv::ZERO; 2],
             ref_idx: [0, -1],
+            bgc_flag: 0,
+            bgc_idx: 0,
         };
         if col.is_intra || col.dir == InterDir::L1 {
             return out;
@@ -613,6 +665,8 @@ fn derive_tmvp_method1(
             dir: InterDir::Bi,
             mv: [Mv::ZERO; 2],
             ref_idx: [0, 0],
+            bgc_flag: 0,
+            bgc_idx: 0,
         };
         if col.is_intra || col.dir == InterDir::L1 {
             out.mv[0] = derive_mvp(pic, dpb, x, y, w, h, 0, 0, patch_id);
@@ -653,6 +707,8 @@ fn derive_sbtmvp_method2(
         sub_dir: [if is_b { InterDir::Bi } else { InterDir::L0 }; 4],
         sub_ref_idx: [[-1, -1]; 4],
         sub_mv: [[Mv::ZERO; 2]; 4],
+        bgc_flag: 0,
+        bgc_idx: 0,
     };
 
     let col_pos = [
@@ -720,9 +776,11 @@ fn derive_hmvp_cand(
     let x_end = if is_b { 3usize } else { 1usize };
 
     let mut hmvp_idx = 1usize;
-    let mut tmp = hmvp.list[hmvp.cnt - 1];
+    let mut chosen_pos = hmvp.cnt - 1;
+    let mut tmp = hmvp.list[chosen_pos];
     while cand_idx < subtype_idx && hmvp_idx <= num_allowed {
-        tmp = hmvp.list[hmvp.cnt - hmvp_idx];
+        chosen_pos = hmvp.cnt - hmvp_idx;
+        tmp = hmvp.list[chosen_pos];
         let tmp_dir = dir_from_refs(tmp.ref_idx[0], tmp.ref_idx[1]);
         let mut duplicate = false;
         for x in x_start..=x_end {
@@ -745,13 +803,22 @@ fn derive_hmvp_cand(
     }
 
     if cand_idx < subtype_idx {
-        tmp = hmvp.list[hmvp.cnt - 1];
+        chosen_pos = hmvp.cnt - 1;
+        tmp = hmvp.list[chosen_pos];
     }
 
+    let dir = dir_from_refs(tmp.ref_idx[0], tmp.ref_idx[1]);
+    let (bgc_flag, bgc_idx) = if dir == InterDir::Bi {
+        (hmvp.bgc_flag[chosen_pos], hmvp.bgc_idx[chosen_pos])
+    } else {
+        (0, 0)
+    };
     SimpleMotion {
-        dir: dir_from_refs(tmp.ref_idx[0], tmp.ref_idx[1]),
+        dir,
         mv: tmp.mv,
         ref_idx: tmp.ref_idx,
+        bgc_flag,
+        bgc_idx,
     }
 }
 
@@ -765,6 +832,8 @@ fn simple_to_cand(sm: SimpleMotion, subtype_idx: usize) -> MotionCand {
         sub_dir: [InterDir::L0; 4],
         sub_ref_idx: [[-1, -1]; 4],
         sub_mv: [[Mv::ZERO; 2]; 4],
+        bgc_flag: sm.bgc_flag,
+        bgc_idx: sm.bgc_idx,
     }
 }
 
@@ -896,6 +965,8 @@ pub struct UmveBase {
     pub inter_dir: InterDir,
     pub ref_idx: [i8; 2],
     pub mv: [Mv; 2],
+    pub bgc_flag: u8,
+    pub bgc_idx: u8,
 }
 
 #[inline]
@@ -913,6 +984,8 @@ fn scu_motion_info(pic: &Avs3Pic, scu: usize) -> UmveBase {
             if dir == InterDir::L1 { Mv::ZERO } else { pic.mv[0][scu] },
             if dir == InterDir::L0 { Mv::ZERO } else { pic.mv[1][scu] },
         ],
+        bgc_flag: if dir == InterDir::Bi { pic.bgc_flag[scu] } else { 0 },
+        bgc_idx: if dir == InterDir::Bi { pic.bgc_idx[scu] } else { 0 },
     }
 }
 
@@ -1003,6 +1076,8 @@ pub fn derive_umve_bases(
             inter_dir: sm.dir,
             ref_idx: sm.ref_idx,
             mv: sm.mv,
+            bgc_flag: 0,
+            bgc_idx: 0,
         };
         tmvp_cached = Some(b);
         b
@@ -1015,6 +1090,8 @@ pub fn derive_umve_bases(
                 inter_dir: InterDir::L0,
                 ref_idx: [0, -1],
                 mv: [Mv::ZERO; 2],
+                bgc_flag: 0,
+                bgc_idx: 0,
             };
         } else if n_avail > mv_idx {
             /* Step 1g): (mv_idx + 1)-th available spatial candidate */
@@ -1095,6 +1172,8 @@ pub fn apply_umve_offset(
         sub_dir: [InterDir::L0; 4],
         sub_ref_idx: [[-1, -1]; 4],
         sub_mv: [[Mv::ZERO; 2]; 4],
+        bgc_flag: base.bgc_flag,
+        bgc_idx: base.bgc_idx,
     }
 }
 
@@ -1144,6 +1223,8 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
                 pic.bv[idx] = bv_val;
                 pic.affine_flag[idx] = 0;
                 pic.cu_pos_size[idx] = pos_size;
+                pic.bgc_flag[idx] = 0;
+                pic.bgc_idx[idx] = 0;
             }
         }
         return;
@@ -1175,6 +1256,8 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
                 pic.bv[idx] = Mv::ZERO;
                 pic.affine_flag[idx] = 0;
                 pic.cu_pos_size[idx] = pos_size;
+                pic.bgc_flag[idx] = 0;
+                pic.bgc_idx[idx] = 0;
             }
         }
         return;
@@ -1184,6 +1267,11 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
     let mv1 = if cu.inter_dir == InterDir::L0 { Mv::ZERO } else { cu.mv[1] };
     let r0 = if cu.inter_dir == InterDir::L1 { -1 } else { cu.ref_idx[0] };
     let r1 = if cu.inter_dir == InterDir::L0 { -1 } else { cu.ref_idx[1] };
+    let (bf, bi) = if cu.inter_dir == InterDir::Bi && cu.bgc_flag != 0 {
+        (1u8, cu.bgc_idx & 1)
+    } else {
+        (0u8, 0u8)
+    };
 
     for dy in 0..sh {
         let row = (sy0 + dy) * pic.scu_w + sx0;
@@ -1197,6 +1285,8 @@ pub fn store_cu_motion(pic: &mut Avs3Pic, cu: &CuInfo) {
             pic.bv[idx] = Mv::ZERO;
             pic.affine_flag[idx] = 0;
             pic.cu_pos_size[idx] = pos_size;
+            pic.bgc_flag[idx] = bf;
+            pic.bgc_idx[idx] = bi;
         }
     }
 }
@@ -1374,6 +1464,8 @@ fn derive_awp_temporal_t(
             dir: InterDir::L0,
             mv: [Mv::ZERO; 2],
             ref_idx: [0, -1],
+            bgc_flag: 0,
+            bgc_idx: 0,
         };
         if col.is_intra || col.dir == InterDir::L1 {
             return out;
@@ -1388,6 +1480,8 @@ fn derive_awp_temporal_t(
             dir: InterDir::Bi,
             mv: [Mv::ZERO; 2],
             ref_idx: [0, 0],
+            bgc_flag: 0,
+            bgc_idx: 0,
         };
         if col.is_intra {
             out.mv[0] = derive_mvp(pic, dpb, x, y, w, h, 0, 0, patch_id);
@@ -1472,6 +1566,8 @@ pub fn derive_awp_cand_list(
                 dir: ub.inter_dir,
                 mv: ub.mv,
                 ref_idx: ub.ref_idx,
+                bgc_flag: 0,
+                bgc_idx: 0,
             };
             full = try_push(sm, ni + 1);
         }
@@ -1565,6 +1661,8 @@ pub fn store_cu_motion_awp(
             pic.bv[idx] = Mv::ZERO;
             pic.affine_flag[idx] = 0;
             pic.cu_pos_size[idx] = pos_size;
+            pic.bgc_flag[idx] = 0;
+            pic.bgc_idx[idx] = 0;
         }
     }
 }
@@ -1582,6 +1680,8 @@ pub struct AffineCand {
     pub inter_dir: InterDir,
     pub ref_idx: [i8; 2],
     pub cpmv: [[[i32; 2]; 3]; 2], // [list][cp0/cp1/cp2][x/y]
+    pub bgc_flag: u8,
+    pub bgc_idx: u8,
 }
 
 /// Section 9.5.7.6.3 / 9.5.7.7.3: Map `AffineAmvrIndex` (`0..=2`) to shift `mvrIndex`.
@@ -1943,6 +2043,8 @@ pub fn derive_affine_merge_cands(
                         if dir == InterDir::L0 { -1 } else { r1 },
                     ],
                     cpmv: [[[0; 2]; 3]; 2],
+                    bgc_flag: if dir == InterDir::Bi { pic.bgc_flag[scu] } else { 0 },
+                    bgc_idx: if dir == InterDir::Bi { pic.bgc_idx[scu] } else { 0 },
                 };
                 if dir != InterDir::L1 {
                     let (ncp, cp) = inherit_affine_list(
@@ -2123,19 +2225,33 @@ pub fn derive_affine_merge_cands(
                 inter_dir: InterDir::L0,
                 ref_idx: [r0, -1],
                 cpmv: [cp0, [[0; 2]; 3]],
+                bgc_flag: 0,
+                bgc_idx: 0,
             },
             (None, Some((ncp, r1, cp1))) => AffineCand {
                 num_cp: ncp,
                 inter_dir: InterDir::L1,
                 ref_idx: [-1, r1],
                 cpmv: [[[0; 2]; 3], cp1],
+                bgc_flag: 0,
+                bgc_idx: 0,
             },
-            (Some((ncp, r0, cp0)), Some((_, r1, cp1))) => AffineCand {
-                num_cp: ncp,
-                inter_dir: InterDir::Bi,
-                ref_idx: [r0, r1],
-                cpmv: [cp0, cp1],
-            },
+            (Some((ncp, r0, cp0)), Some((_, r1, cp1))) => {
+                /* Sec 9.5.7.8.7.3 Step 6f: mvs4 inherits BGC from X1; mvs1..3,5..6 from X0 */
+                let src_scu = if k == 3 { x1_scu } else { x0_scu };
+                let (bf, bi) = match src_scu {
+                    Some(s) => (pic.bgc_flag[s], pic.bgc_idx[s]),
+                    None => (0, 0),
+                };
+                AffineCand {
+                    num_cp: ncp,
+                    inter_dir: InterDir::Bi,
+                    ref_idx: [r0, r1],
+                    cpmv: [cp0, cp1],
+                    bgc_flag: bf,
+                    bgc_idx: bi,
+                }
+            }
             (None, None) => continue,
         };
         cands[count] = cand;
@@ -2149,6 +2265,8 @@ pub fn derive_affine_merge_cands(
             inter_dir: InterDir::L0,
             ref_idx: [0, -1],
             cpmv: [[[0; 2]; 3]; 2],
+            bgc_flag: 0,
+            bgc_idx: 0,
         };
         count += 1;
     }
@@ -2178,6 +2296,11 @@ pub fn store_cu_motion_affine(
 
     let r0 = if cu.inter_dir == InterDir::L1 { -1 } else { cu.ref_idx[0] };
     let r1 = if cu.inter_dir == InterDir::L0 { -1 } else { cu.ref_idx[1] };
+    let (bf, bi) = if cu.inter_dir == InterDir::Bi && cu.bgc_flag != 0 {
+        (1u8, cu.bgc_idx & 1)
+    } else {
+        (0u8, 0u8)
+    };
 
     for dy in 0..sh {
         let row = (sy0 + dy) * pic.scu_w + sx0;
@@ -2214,7 +2337,134 @@ pub fn store_cu_motion_affine(
             pic.bv[idx] = Mv::ZERO;
             pic.affine_flag[idx] = aff_flag;
             pic.cu_pos_size[idx] = pos_size;
+            pic.bgc_flag[idx] = bf;
+            pic.bgc_idx[idx] = bi;
         }
+    }
+}
+
+/* =========================================================================
+ * OBMC Neighbor Uni-Directional Motion Derivation (T/AI 109.2-2021 Sec 9.5.7.11)
+ * ========================================================================= */
+
+/// Single-direction neighbor motion derived per T/AI 109.2-2021 Section 9.5.7.11 for OBMC.
+/// `valid == false` represents `'PRED_I'` (unavailable, intra, or IBC neighbor: no blending).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObmcUniMotion {
+    pub valid: bool,
+    pub dir: InterDir, // InterDir::L0 or InterDir::L1 when valid == true
+    pub ref_idx: i8,   // >= 0 when valid == true, -1 otherwise
+    pub mv: Mv,
+}
+
+impl Default for ObmcUniMotion {
+    #[inline]
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
+
+impl ObmcUniMotion {
+    pub const INVALID: Self = Self {
+        valid: false,
+        dir: InterDir::L0,
+        ref_idx: -1,
+        mv: Mv::ZERO,
+    };
+
+    #[inline]
+    pub const fn l0(ref_idx: i8, mv: Mv) -> Self {
+        Self {
+            valid: true,
+            dir: InterDir::L0,
+            ref_idx,
+            mv,
+        }
+    }
+
+    #[inline]
+    pub const fn l1(ref_idx: i8, mv: Mv) -> Self {
+        Self {
+            valid: true,
+            dir: InterDir::L1,
+            ref_idx,
+            mv,
+        }
+    }
+}
+
+#[inline]
+fn derive_obmc_single_neighbor(
+    pic: &Avs3Pic,
+    dpb: &Dpb,
+    nx: isize,
+    ny: isize,
+    patch_id: u16,
+) -> ObmcUniMotion {
+    let Some(scu) = get_neighbor_scu(pic, nx, ny, patch_id) else {
+        return ObmcUniMotion::INVALID;
+    };
+    if !is_inter_mode(pic.pred_mode[scu]) {
+        return ObmcUniMotion::INVALID;
+    }
+    let r0 = pic.ref_idx[0][scu];
+    let r1 = pic.ref_idx[1][scu];
+    if r0 >= 0 && r1 < 0 {
+        return ObmcUniMotion::l0(r0, pic.mv[0][scu]);
+    }
+    if r0 < 0 && r1 >= 0 {
+        return ObmcUniMotion::l1(r1, pic.mv[1][scu]);
+    }
+    if r0 < 0 || r1 < 0 {
+        return ObmcUniMotion::INVALID;
+    }
+
+    /* Step 1c / 2c (pp.271-272): Neighbor is PRED_List01 -> collapse to uni-pred
+     * by closer temporal distance, tie-breaking on picture QP when both refs have
+     * CuDeltaQpFlag == 0 (else L0). */
+    let rp0 = dpb.ref_pic(0, r0 as usize);
+    let rp1 = dpb.ref_pic(1, r1 as usize);
+    let dist0 = rp0.map_or(i32::MAX, |p| (pic.poi - p.poi).abs());
+    let dist1 = rp1.map_or(i32::MAX, |p| (pic.poi - p.poi).abs());
+    if dist0 < dist1 {
+        ObmcUniMotion::l0(r0, pic.mv[0][scu])
+    } else if dist1 < dist0 {
+        ObmcUniMotion::l1(r1, pic.mv[1][scu])
+    } else if let (Some(p0), Some(p1)) = (rp0, rp1) {
+        if p0.cu_delta_qp_flag == 0 && p1.cu_delta_qp_flag == 0 && p1.qp < p0.qp {
+            ObmcUniMotion::l1(r1, pic.mv[1][scu])
+        } else {
+            ObmcUniMotion::l0(r0, pic.mv[0][scu])
+        }
+    } else {
+        ObmcUniMotion::l0(r0, pic.mv[0][scu])
+    }
+}
+
+/// Section 9.5.7.11: Derive top (`0..w/4`) and left (`0..h/4`) 4x4 uni-directional
+/// neighbor motion arrays (`MotionInfoTop`, `MotionInfoLeft`) for OBMC blending.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_obmc_neighbor_motions(
+    pic: &Avs3Pic,
+    dpb: &Dpb,
+    x_cb: usize,
+    y_cb: usize,
+    w: usize,
+    h: usize,
+    patch_id: u16,
+    top_out: &mut [ObmcUniMotion],
+    left_out: &mut [ObmcUniMotion],
+) {
+    let m = (w >> 2).min(top_out.len());
+    let n = (h >> 2).min(left_out.len());
+    let x0 = x_cb as isize;
+    let y0 = y_cb as isize;
+
+    for (xi, slot) in top_out.iter_mut().enumerate().take(m) {
+        *slot = derive_obmc_single_neighbor(pic, dpb, x0 + ((xi << 2) as isize), y0 - 1, patch_id);
+    }
+    for (yi, slot) in left_out.iter_mut().enumerate().take(n) {
+        *slot = derive_obmc_single_neighbor(pic, dpb, x0 - 1, y0 + ((yi << 2) as isize), patch_id);
     }
 }
 
@@ -2554,5 +2804,244 @@ mod tests {
         assert_eq!(mvp_0[0], [32, 0]);
         assert_eq!(mvp_1[0], [32, 0]);
         assert_eq!(mvp_2[0], [32, 0]);
+    }
+
+    #[test]
+    fn test_m8_bgc_propagation_and_storage() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.num_hmvp_cand = 4;
+        cfg.umve_enable = true;
+        cfg.affine_enable = true;
+        cfg.bgc_enable = true;
+        let sqh = sqh_init(&cfg).unwrap();
+
+        let mut dpb = dpb_init(6);
+        let ph0 = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 32);
+        dpb_update_before_pic(&mut dpb, &ph0);
+        let (s0, p0) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        dpb_insert_pic(&mut dpb, s0, p0, &ph0);
+
+        let mut ph4 = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 4, 32);
+        ph4.rpl[0] = dpb_build_rpl_ldp(&dpb, 1, 4, 1);
+        ph4.num_ref_active[0] = 1;
+        dpb_update_before_pic(&mut dpb, &ph4);
+        let (s4, p4) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        dpb_insert_pic(&mut dpb, s4, p4, &ph4);
+
+        let mut ph2 = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 2, 32);
+        ph2.rpl[0].num_ref_pic = 1;
+        ph2.rpl[0].delta_doi[0] = 2; // DOI 0 (POI 0)
+        ph2.rpl[1].num_ref_pic = 1;
+        ph2.rpl[1].delta_doi[0] = 1; // DOI 1 (POI 4)
+        ph2.num_ref_active = [1, 1];
+        dpb_update_before_pic(&mut dpb, &ph2);
+        let (_s2, mut cur) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        cur.poi = 2;
+
+        /* 1. Store a Bi Inter CU at (0, 16, 16, 16) with bgc=(1, 1) */
+        let mut bi_cu = CuInfo::default();
+        bi_cu.x = 0;
+        bi_cu.y = 16;
+        bi_cu.w = 16;
+        bi_cu.h = 16;
+        bi_cu.pred_mode = PredMode::Inter;
+        bi_cu.inter_dir = InterDir::Bi;
+        bi_cu.ref_idx = [0, 0];
+        bi_cu.mv = [Mv::new(8, -4), Mv::new(-8, 4)];
+        bi_cu.bgc_flag = 1;
+        bi_cu.bgc_idx = 1;
+        for dy in 0..4 {
+            for dx in 0..4 {
+                let s = cur.scu_idx(dx * 4, 16 + dy * 4);
+                cur.coded_flag[s] = 1;
+                cur.patch_id[s] = 0;
+            }
+        }
+        store_cu_motion(&mut cur, &bi_cu);
+        assert_eq!(cur.bgc_flag[cur.scu_idx(12, 16)], 1);
+        assert_eq!(cur.bgc_idx[cur.scu_idx(12, 16)], 1);
+
+        /* 2. Spatial B_List01 & UMVE at (16, 16, 16, 16) inherit bgc=(1, 1) from left neighbor F=(15, 31) */
+        let mut hmvp = HmvpTable::new(4);
+        hmvp.update_with_bgc(InterDir::Bi, [Mv::new(16, 0), Mv::new(-16, 0)], [0, 0], 1, 0);
+        // Same motion with updated BGC must dedup in-place (Sec 9.5.7.2/9) and carry newer BGC (1, 1)
+        hmvp.update_with_bgc(InterDir::Bi, [Mv::new(16, 0), Mv::new(-16, 0)], [0, 0], 1, 1);
+        assert_eq!(hmvp.cnt, 1);
+        assert_eq!((hmvp.bgc_flag[0], hmvp.bgc_idx[0]), (1, 1));
+
+        let mut cands = [MotionCand::default(); 8];
+        let _ = derive_skip_direct_cands(&sqh, &ph2, &cur, &dpb, &hmvp, 16, 16, 16, 16, 0, &mut cands);
+        assert_eq!((cands[0].bgc_flag, cands[0].bgc_idx), (0, 0)); // SbTMVP clears BGC
+        assert_eq!((cands[1].bgc_flag, cands[1].bgc_idx), (1, 1)); // Spatial B_List01 inherits (1, 1)
+        assert_eq!((cands[2].bgc_flag, cands[2].bgc_idx), (0, 0)); // Spatial L1 clears BGC
+        assert_eq!((cands[3].bgc_flag, cands[3].bgc_idx), (0, 0)); // Spatial L0 clears BGC
+        assert_eq!((cands[4].bgc_flag, cands[4].bgc_idx), (1, 1)); // HMVP inherits (1, 1)
+
+        let umve_bases = derive_umve_bases(&sqh, &ph2, &cur, &dpb, 16, 16, 16, 16, 0);
+        assert_eq!((umve_bases[0].bgc_flag, umve_bases[0].bgc_idx), (1, 1));
+        assert_eq!((umve_bases[1].bgc_flag, umve_bases[1].bgc_idx), (0, 0)); // TMVP fallback clears BGC
+        let umve_c = apply_umve_offset(&umve_bases[0], &cur, &dpb, 0, 0);
+        assert_eq!((umve_c.bgc_flag, umve_c.bgc_idx), (1, 1));
+
+        /* 3. Constructed Bi Affine merge mvs5 at (16, 16, 16, 16) inherits BGC from X0=A=(15, 16) */
+        let scu_g = cur.scu_idx(31, 15);
+        cur.coded_flag[scu_g] = 1;
+        cur.patch_id[scu_g] = 0;
+        cur.pred_mode[scu_g] = PredMode::Inter as u8;
+        cur.ref_idx[0][scu_g] = 0;
+        cur.ref_idx[1][scu_g] = 0;
+        cur.mv[0][scu_g] = Mv::new(12, -4);
+        cur.mv[1][scu_g] = Mv::new(-12, 4);
+        cur.bgc_flag[scu_g] = 0;
+        cur.bgc_idx[scu_g] = 0;
+        let aff_cands = derive_affine_merge_cands(&sqh, &ph2, &cur, &dpb, 16, 16, 16, 16, 0);
+        assert_eq!(aff_cands[0].inter_dir, InterDir::Bi);
+        assert_eq!((aff_cands[0].bgc_flag, aff_cands[0].bgc_idx), (1, 1));
+
+        /* 4. Store an Inherited Bi Affine CU with bgc=(1, 0) and verify spatial inheritance */
+        let mut aff_cu = CuInfo::default();
+        aff_cu.x = 16;
+        aff_cu.y = 0;
+        aff_cu.w = 16;
+        aff_cu.h = 16;
+        aff_cu.pred_mode = PredMode::Inter;
+        aff_cu.inter_dir = InterDir::Bi;
+        aff_cu.ref_idx = [0, 0];
+        aff_cu.affine_flag = true;
+        aff_cu.bgc_flag = 1;
+        aff_cu.bgc_idx = 0;
+        for dy in 0..4 {
+            for dx in 0..4 {
+                let s = cur.scu_idx(16 + dx * 4, dy * 4);
+                cur.coded_flag[s] = 1;
+                cur.patch_id[s] = 0;
+            }
+        }
+        let sb4 = [[16i32, 0]; 4];
+        store_cu_motion_affine(&mut cur, &aff_cu, 2, 8, &sb4, &sb4);
+        assert_eq!((cur.bgc_flag[cur.scu_idx(16, 0)], cur.bgc_idx[cur.scu_idx(16, 0)]), (1, 0));
+        let aff_inh = derive_affine_merge_cands(&sqh, &ph2, &cur, &dpb, 16, 16, 16, 16, 0);
+        assert_eq!(aff_inh[0].inter_dir, InterDir::Bi);
+        assert_eq!((aff_inh[0].bgc_flag, aff_inh[0].bgc_idx), (1, 0));
+    }
+
+    #[test]
+    fn test_m8_wave2_obmc_neighbor_derivation() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.obmc_enable = true;
+        let sqh = sqh_init(&cfg).unwrap();
+
+        let mut dpb = dpb_init(6);
+        /* Ref POI=0 (QP=28, cudqp=0) */
+        let ph0 = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 28);
+        dpb_update_before_pic(&mut dpb, &ph0);
+        let (s0, mut p0) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        p0.qp = 28;
+        p0.cu_delta_qp_flag = 0;
+        dpb_insert_pic(&mut dpb, s0, p0, &ph0);
+
+        /* Ref POI=4 (QP=24 < 28, cudqp=0) */
+        let mut ph4 = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 4, 24);
+        ph4.rpl[0] = dpb_build_rpl_ldp(&dpb, 1, 4, 1);
+        ph4.num_ref_active[0] = 1;
+        dpb_update_before_pic(&mut dpb, &ph4);
+        let (s4, mut p4) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        p4.qp = 24;
+        p4.cu_delta_qp_flag = 0;
+        dpb_insert_pic(&mut dpb, s4, p4, &ph4);
+
+        /* Current B-pic at POI=2: equal dist to POI=0 (L0) and POI=4 (L1), QP1=24 < QP0=28 -> L1 wins tie! */
+        let mut ph2 = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 2, 30);
+        ph2.rpl[0].num_ref_pic = 1;
+        ph2.rpl[0].delta_doi[0] = 2; // DOI 0 (POI 0)
+        ph2.rpl[1].num_ref_pic = 1;
+        ph2.rpl[1].delta_doi[0] = 1; // DOI 1 (POI 4)
+        ph2.num_ref_active = [1, 1];
+        dpb_update_before_pic(&mut dpb, &ph2);
+        let (_s2, mut cur) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+        cur.poi = 2;
+
+        /* Top row at (16..32, 12): [0]=Intra, [1]=L0, [2]=L1, [3]=Bi(equal dist, QP1<QP0 -> L1!) */
+        let s_t0 = cur.scu_idx(16, 12);
+        cur.coded_flag[s_t0] = 1;
+        cur.patch_id[s_t0] = 0;
+        cur.pred_mode[s_t0] = PredMode::Intra as u8;
+
+        let s_t1 = cur.scu_idx(20, 12);
+        cur.coded_flag[s_t1] = 1;
+        cur.patch_id[s_t1] = 0;
+        cur.pred_mode[s_t1] = PredMode::Inter as u8;
+        cur.ref_idx[0][s_t1] = 0;
+        cur.ref_idx[1][s_t1] = -1;
+        cur.mv[0][s_t1] = Mv::new(8, -4);
+
+        let s_t2 = cur.scu_idx(24, 12);
+        cur.coded_flag[s_t2] = 1;
+        cur.patch_id[s_t2] = 0;
+        cur.pred_mode[s_t2] = PredMode::Skip as u8;
+        cur.ref_idx[0][s_t2] = -1;
+        cur.ref_idx[1][s_t2] = 0;
+        cur.mv[1][s_t2] = Mv::new(-6, 12);
+
+        let s_t3 = cur.scu_idx(28, 12);
+        cur.coded_flag[s_t3] = 1;
+        cur.patch_id[s_t3] = 0;
+        cur.pred_mode[s_t3] = PredMode::Direct as u8;
+        cur.ref_idx[0][s_t3] = 0;
+        cur.ref_idx[1][s_t3] = 0;
+        cur.mv[0][s_t3] = Mv::new(10, 2);
+        cur.mv[1][s_t3] = Mv::new(-10, -2);
+
+        /* Left col at (12, 16..32): [0]=other patch (unavailable), [1]=Bi -> L1 tie-break */
+        let s_l0 = cur.scu_idx(12, 16);
+        cur.coded_flag[s_l0] = 1;
+        cur.patch_id[s_l0] = 1; // different patch!
+        cur.pred_mode[s_l0] = PredMode::Inter as u8;
+        cur.ref_idx[0][s_l0] = 0;
+
+        let s_l1 = cur.scu_idx(12, 20);
+        cur.coded_flag[s_l1] = 1;
+        cur.patch_id[s_l1] = 0;
+        cur.pred_mode[s_l1] = PredMode::Inter as u8;
+        cur.ref_idx[0][s_l1] = 0;
+        cur.ref_idx[1][s_l1] = 0;
+        cur.mv[0][s_l1] = Mv::new(4, 4);
+        cur.mv[1][s_l1] = Mv::new(-4, -4);
+
+        let mut top = [ObmcUniMotion::INVALID; 4];
+        let mut left = [ObmcUniMotion::INVALID; 4];
+        derive_obmc_neighbor_motions(&cur, &dpb, 16, 16, 16, 16, 0, &mut top, &mut left);
+        assert!(!top[0].valid);
+        assert_eq!(top[1], ObmcUniMotion::l0(0, Mv::new(8, -4)));
+        assert_eq!(top[2], ObmcUniMotion::l1(0, Mv::new(-6, 12)));
+        assert_eq!(top[3], ObmcUniMotion::l1(0, Mv::new(-10, -2))); // equal dist + QP1 < QP0 -> L1!
+        assert!(!left[0].valid); // cross-patch unavailable
+        assert_eq!(left[1], ObmcUniMotion::l1(0, Mv::new(-4, -4)));
+        assert!(!left[2].valid); // uncoded
+
+        /* Shift cur.poi to 1 -> dist0=|1-0|=1 < dist1=|1-4|=3 -> Bi collapses to L0! */
+        cur.poi = 1;
+        derive_obmc_neighbor_motions(&cur, &dpb, 16, 16, 16, 16, 0, &mut top, &mut left);
+        assert_eq!(top[3], ObmcUniMotion::l0(0, Mv::new(10, 2)));
+        assert_eq!(left[1], ObmcUniMotion::l0(0, Mv::new(4, 4)));
+
+        /* Equal distance (poi=2) with CuDeltaQpFlag=1 on ref0 -> QP tie-break disabled -> L0 wins! */
+        cur.poi = 2;
+        if let Some(p0_slot) = dpb
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|p| p.in_use && p.poi == 0)
+        {
+            p0_slot.cu_delta_qp_flag = 1;
+        }
+        derive_obmc_neighbor_motions(&cur, &dpb, 16, 16, 16, 16, 0, &mut top, &mut left);
+        assert_eq!(top[3], ObmcUniMotion::l0(0, Mv::new(10, 2)));
     }
 }

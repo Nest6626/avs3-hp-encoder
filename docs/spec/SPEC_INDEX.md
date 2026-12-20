@@ -33,8 +33,8 @@
 | 7.1.7 / 7.2.7 | 变换块定义（Table 36 SRCC 系数编码） | p.77 / p.148 | `[VERIFIED]` | `src/srcc.rs` |
 | 7.1.8 / 7.2.8 | 自适应修正滤波参数定义（ALF / EALF） | p.83 / p.149 | `[VERIFIED]` | `src/hls.rs`, `src/loop_filter.rs` |
 | 7.1.9 / 7.2.9 | 增强样值偏移补偿参数定义（ESAO） | p.85 / p.150 | `[VERIFIED]` | `src/hls.rs`, `src/loop_filter.rs` |
-| 7.1.10 / 7.2.10 | 跨分量样值偏移补偿参数定义（CCSAO） | p.86 / p.151 | `[UNREAD]` | *(Route A)* |
-| 7.1.11 / 7.2.11 | 串复制帧内预测定义（ISC / SP） | p.87 / p.153 | `[UNREAD]` | *(Optional SCC)* |
+| 7.1.10 / 7.2.10 | 跨分量样值偏移补偿参数定义（CCSAO） | p.86 / p.151 | `[VERIFIED]` | `src/hls.rs`, `src/loop_filter.rs` |
+| 7.1.11 / 7.2.11 | 串复制帧内预测定义（ISC / SP 普通串 OS `[VERIFIED]`；EVS/UBVS `[UNREAD]`） | p.87 / p.153 | `[PARTIAL]` | `src/isc.rs`, `src/cabac_syntax.rs` |
 
 ---
 
@@ -61,11 +61,11 @@
 | 9.6 | 变换块解码：9.6.2 反量化（Table 100、>=32 清零）、9.6.3 反变换（DCT-II/DST-VII/DCT-VIII） | p.272–279 | `[VERIFIED]` | `src/quant.rs`, `src/transform.rs`, `src/simd.rs` |
 | 9.7.1 | 普通帧内预测（EIPM、MIPF Tables 101–102、Enhanced TSCPM 9.7.1.5.2 f） | p.280–315 | `[VERIFIED]` | `src/intra_pred.rs`, `src/simd.rs` |
 | 9.7.2 | 块复制帧内预测（IBC 亮度/色度 `{32, 32}` Table 109） | p.316–317 | `[VERIFIED]` | `src/ibc.rs` |
-| 9.7.3 | 串复制帧内预测（ISC / SP） | p.318–321 | `[UNREAD]` | *(Optional SCC)* |
-| 9.8 | 帧间预测（8-tap/16-pel 亮度 9.8.2.5、4-tap/32-pel 色度 9.8.2.6、SbTMVP、AWP 9.8.3.4、Affine 9.8.2.3） | p.322–366 | `[VERIFIED]` | `src/inter_mc.rs`, `src/simd.rs` (BIO/DMVR/OBMC optional `[UNREAD]`) |
+| 9.7.3 | 串复制帧内预测（ISC / SP 普通串 OS 9.7.3.2 `[VERIFIED]`；EVS/UBVS 9.7.3.3 `[UNREAD]`） | p.318–321 | `[PARTIAL]` | `src/isc.rs`, `src/encoder.rs` |
+| 9.8 | 帧间预测（8-tap/16-pel 亮度、4-tap/32-pel 色度、SbTMVP、AWP、Affine、BIO、DMVR、OBMC、BGC） | p.322–366 | `[VERIFIED]` | `src/inter_mc.rs`, `src/simd.rs`, `src/encoder.rs` |
 | 9.9 | 预测补偿与重建（`Clip1`） | p.367–368 | `[VERIFIED]` | `src/quant.rs`, `src/simd.rs` |
 | 9.10 | 去块效应滤波（Table 120、Figure 41、标准与增强 `dbf_type=1`） | p.368–374 | `[VERIFIED]` | `src/deblock.rs`, `src/simd.rs` |
-| 9.11 | 样值偏移补偿（9.11.2 ESAO `[VERIFIED]`；9.11.1 SAO / 9.11.3 CCSAO `[UNREAD]`） | p.374–384 | `[PARTIAL]` | `src/loop_filter.rs` (ESAO) |
+| 9.11 | 样值偏移补偿（9.11.2 ESAO `[VERIFIED]`；9.11.3 CCSAO `[VERIFIED]`；9.11.1 SAO `[UNREAD]`） | p.374–384 | `[VERIFIED]` | `src/loop_filter.rs` (ESAO + CCSAO) |
 | 9.12 | 自适应修正滤波（9.12.1–9.12.5 ALF / EALF） | p.385–391 | `[VERIFIED]` | `src/loop_filter.rs` |
 
 ---

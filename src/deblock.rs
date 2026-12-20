@@ -7,7 +7,7 @@ use crate::simd::{
 };
 use crate::tables::derive_chroma_qp;
 use crate::types::{
-    clip3, is_intra_like, Avs3Pic, Avs3PicHdr, Avs3Sqh, Dpb, Mv, COMP_U, COMP_V,
+    clip3, is_intra_like, Avs3Pic, Avs3PicHdr, Avs3Sqh, Dpb, Mv, PredMode, COMP_U, COMP_V,
 };
 
 /* =========================================================================
@@ -129,6 +129,12 @@ fn deblock_luma_edge(
         if pic.cu_id[scu_p] == pic.cu_id[scu_q] {
             continue;
         }
+        /* Section 9.10.2 p.369: Skip deblocking on boundaries of ISC CUs */
+        if pic.pred_mode[scu_p] == PredMode::Isc as u8
+            || pic.pred_mode[scu_q] == PredMode::Isc as u8
+        {
+            continue;
+        }
         if is_bs_zero_by_cu(pic, dpb, scu_p, scu_q) {
             continue;
         }
@@ -218,6 +224,12 @@ fn deblock_chroma_edge(
             continue;
         }
         if pic.cu_id[scu_p] == pic.cu_id[scu_q] {
+            continue;
+        }
+        /* Section 9.10.2 p.369: Skip deblocking on boundaries of ISC CUs */
+        if pic.pred_mode[scu_p] == PredMode::Isc as u8
+            || pic.pred_mode[scu_q] == PredMode::Isc as u8
+        {
             continue;
         }
         if is_bs_zero_by_cu(pic, dpb, scu_p, scu_q) {
@@ -386,5 +398,46 @@ mod tests {
                 assert_eq!(pic.u_pixel(31, 67), 120);
             }
         }
+    }
+
+    #[test]
+    fn test_dbf_skips_isc_edges() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 32;
+        cfg.height = 32;
+        cfg.dbf_enable = true;
+        cfg.isc_enable = true;
+        let sqh = sqh_init(&cfg).unwrap();
+        let ph = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 36);
+        let mut pic = Avs3Pic::new(32, 32, 128, 8, true);
+
+        for y in 0..32 {
+            for x in 0..32 {
+                let off = pic.y_offset(x as isize, y as isize);
+                pic.y_buf[off] = if x < 16 { 100 } else { 106 };
+                let scu = pic.scu_idx(x, y);
+                pic.cu_id[scu] = if x < 16 { 1 } else { 2 };
+                pic.pred_mode[scu] = if x < 16 {
+                    PredMode::Intra as u8
+                } else {
+                    PredMode::Isc as u8
+                };
+                pic.qp_map[scu] = 36;
+                pic.cbf_y[scu] = if x < 16 { 1 } else { 0 };
+            }
+        }
+        for y in 0..16 {
+            for x in 0..16 {
+                let off = pic.c_offset(x as isize, y as isize);
+                pic.u_buf[off] = if x < 8 { 120 } else { 126 };
+                pic.v_buf[off] = if x < 8 { 120 } else { 126 };
+            }
+        }
+
+        deblock_pic(&mut pic, &sqh, &ph, None);
+        assert_eq!(pic.y_pixel(15, 0), 100);
+        assert_eq!(pic.y_pixel(16, 0), 106);
+        assert_eq!(pic.u_pixel(7, 0), 120);
+        assert_eq!(pic.u_pixel(8, 0), 126);
     }
 }

@@ -4,21 +4,23 @@
 use crate::maec::{
     MaecEncoder, CTX_ABVR_IDX, CTX_ADV_PRED, CTX_AFFINE_AMVR, CTX_AFFINE_CAND, CTX_AFFINE_FLAG,
     CTX_AFFINE_UMVE, CTX_ALF_LCU_ENABLE, CTX_AMVR_IDX, CTX_AWP_CAND0, CTX_AWP_CAND1, CTX_AWP_FLAG,
-    CTX_AWP_MVR_FLAG, CTX_BET_DIR, CTX_BET_SPLIT, CTX_BET_TYPE, CTX_BV_X, CTX_BV_Y, CTX_CBVP_IDX,
-    CTX_CHROMA_EIPM, CTX_CTP_U, CTX_CTP_V, CTX_CTP_Y, CTX_CTP_ZERO, CTX_CU_QP_DELTA_ABS,
-    CTX_CU_SUBTYPE, CTX_DIRECT_FLAG, CTX_ESAO_LCU_ENABLE, CTX_IBC_FLAG, CTX_INTER_DIR,
-    CTX_INTRA_CHROMA_MODE, CTX_INTRA_CU_FLAG, CTX_INTRA_LUMA_MODE, CTX_LCU_QP_DELTA,
-    CTX_LUMA_EIPM, CTX_MVD_X, CTX_MVD_Y, CTX_QT_SPLIT, CTX_REF_IDX, CTX_ROOT_CU_CONS, CTX_SBT_CU,
-    CTX_SBT_DIR, CTX_SBT_QUAD, CTX_SKIP_FLAG, CTX_SMVD_FLAG, CTX_UMVE_DIR, CTX_UMVE_MV,
-    CTX_UMVE_STEP,
+    CTX_AWP_MVR_FLAG, CTX_BET_DIR, CTX_BET_SPLIT, CTX_BET_TYPE, CTX_BGC_FLAG, CTX_BGC_IDX,
+    CTX_BV_X, CTX_BV_Y, CTX_CBVP_IDX, CTX_CCSAO_LCU_ENABLE, CTX_CHROMA_EIPM, CTX_CTP_U, CTX_CTP_V,
+    CTX_CTP_Y, CTX_CTP_ZERO, CTX_CU_QP_DELTA_ABS, CTX_CU_SUBTYPE, CTX_DIRECT_FLAG,
+    CTX_ESAO_LCU_ENABLE, CTX_IBC_FLAG, CTX_INTER_DIR, CTX_INTRA_CHROMA_MODE, CTX_INTRA_CU_FLAG,
+    CTX_INTRA_LUMA_MODE, CTX_ISC_IBC_FLAG, CTX_ISC_MATCH_TYPE, CTX_ISC_NEXT_REM,
+    CTX_ISC_PIXEL_MATCH_TYPE, CTX_ISC_SUBTYPE_FLAG, CTX_ISC_SV_ABOVE_FLAG, CTX_ISC_SV_RECENT_FLAG,
+    CTX_ISC_SV_RECENT_IDX, CTX_ISC_SV_X_NZ, CTX_ISC_SV_Y_ABS, CTX_LCU_QP_DELTA, CTX_LUMA_EIPM,
+    CTX_MVD_X, CTX_MVD_Y, CTX_QT_SPLIT, CTX_REF_IDX, CTX_ROOT_CU_CONS, CTX_SBT_CU, CTX_SBT_DIR,
+    CTX_SBT_QUAD, CTX_SKIP_FLAG, CTX_SMVD_FLAG, CTX_UMVE_DIR, CTX_UMVE_MV, CTX_UMVE_STEP,
 };
 use crate::srcc::srcc_encode_block;
 use crate::tables::AVS3_AWP_MAX_VAL_P;
 use crate::types::{
-    avs3_log2, Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, InterDir, Mv,
-    PicType, PredMode, SplitMode, TreeComp, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR,
-    CHROMA_TSCPM, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, COMP_Y, INTRA_BI, INTRA_DC,
-    INTRA_HOR, INTRA_VER, NUM_INTRA_MODES,
+    avs3_log2, Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, InterDir,
+    IscPart, Mv, PicType, PredMode, SplitMode, TreeComp, CHROMA_BI, CHROMA_DC, CHROMA_DM,
+    CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, COMP_Y, INTRA_BI,
+    INTRA_DC, INTRA_HOR, INTRA_VER, NUM_INTRA_MODES,
 };
 
 /* =========================================================================
@@ -353,6 +355,17 @@ fn encode_tu(
     }
 }
 
+/// Section 8.3.4.2 Table 63: All-bypass 0-prefixed, 1-terminated Truncated Unary.
+fn encode_tu_ep(ae: &mut MaecEncoder, val: usize, max_val: usize) {
+    debug_assert!(val <= max_val);
+    for _ in 0..val {
+        ae.encode_ep(0);
+    }
+    if val < max_val {
+        ae.encode_ep(1);
+    }
+}
+
 /// Section 8.3.4.3 Table 64: 0-prefixed, 1-terminated Unary.
 fn encode_unary(ae: &mut MaecEncoder, val: usize, ctx_bin0: usize, ctx_rest: usize) {
     for b in 0..val {
@@ -361,25 +374,10 @@ fn encode_unary(ae: &mut MaecEncoder, val: usize, ctx_bin0: usize, ctx_rest: usi
     ae.encode_bin(1, if val == 0 { ctx_bin0 } else { ctx_rest });
 }
 
-/// Section 8.1 Table 58: 0th-order Exp-Golomb Bypass.
-fn encode_eg0_ep(ae: &mut MaecEncoder, val: u32) {
-    let code = val + 1;
-    let mut m = 0u32;
-    while (1u32 << (m + 1)) <= code {
-        m += 1;
-    }
-    for _ in 0..m {
-        ae.encode_ep(0);
-    }
-    ae.encode_ep(1);
-    if m > 0 {
-        ae.encode_ep_bins(code - (1u32 << m), m);
-    }
-}
-
-/// Section 8.1 Table 58: 2nd-order Exp-Golomb Bypass (`k = 2`).
-fn encode_eg2_ep(ae: &mut MaecEncoder, val: u32) {
-    let q = (val >> 2) + 1;
+/// Section 8.1 Table 58: k-th order Exp-Golomb Bypass (`k = 0, 2, 5, ...`).
+fn encode_egk_ep(ae: &mut MaecEncoder, val: u32, k: u32) {
+    debug_assert!(k <= 16);
+    let q = (val >> k) + 1;
     let mut m = 0u32;
     while (1u32 << (m + 1)) <= q {
         m += 1;
@@ -388,8 +386,25 @@ fn encode_eg2_ep(ae: &mut MaecEncoder, val: u32) {
         ae.encode_ep(0);
     }
     ae.encode_ep(1);
-    let rem = val - (((1u32 << m) - 1) << 2);
-    ae.encode_ep_bins(rem, m + 2);
+    let rem = val - (((1u32 << m) - 1) << k);
+    if k + m > 0 {
+        ae.encode_ep_bins(rem, k + m);
+    }
+}
+
+/// Section 8.1 Table 58: 0th-order Exp-Golomb Bypass.
+fn encode_eg0_ep(ae: &mut MaecEncoder, val: u32) {
+    encode_egk_ep(ae, val, 0);
+}
+
+/// Section 8.1 Table 58: 2nd-order Exp-Golomb Bypass (`k = 2`).
+fn encode_eg2_ep(ae: &mut MaecEncoder, val: u32) {
+    encode_egk_ep(ae, val, 2);
+}
+
+/// Section 8.3.4.23 Table 84 / Table 58: 5th-order Exp-Golomb Bypass (`k = 5`).
+fn encode_eg5_ep(ae: &mut MaecEncoder, val: u32) {
+    encode_egk_ep(ae, val, 5);
 }
 
 /* =========================================================================
@@ -606,8 +621,8 @@ pub fn cabac_encode_lcu_hdr(
     }
 }
 
-/// Encode per-LCU ESAO and ALF/EALF enable flags right before `coding_unit_tree`
-/// (T/AI 109.2-2021 Table 33 pp.59–60, Table 60 ctx 398 & 9, Table 62, Sec 8.3.3.1).
+/// Encode per-LCU ESAO, CCSAO, and ALF/EALF enable flags right before `coding_unit_tree`
+/// (T/AI 109.2-2021 Table 33 pp.59–60, Table 60 ctx 398, 399 & 9, Table 62, Sec 8.3.3.1).
 pub fn cabac_encode_lcu_loop_filter_flags(
     ae: &mut MaecEncoder,
     sqh: &Avs3Sqh,
@@ -631,7 +646,31 @@ pub fn cabac_encode_lcu_loop_filter_flags(
                         .unwrap_or(0);
                     debug_assert!(set_idx <= 1);
                     // Table 62 TU maxVal=1 (0 -> "1", 1 -> "0"), bypass (Sec 8.3.3.1)
-                    ae.encode_ep(if set_idx != 0 { 0 } else { 1 });
+                    encode_tu_ep(ae, set_idx as usize, 1);
+                }
+            }
+        }
+    }
+
+    // Table 33 p.59: CCSAO per-LCU control flags (compIndex = 1..3 -> c = 0..2 for Cb/Cr)
+    if sqh.ccsao_enable_flag != 0 {
+        for c in 0..2 {
+            if ph.ccsao.pic_enable[c] && ph.ccsao.lcu_ctrl[c] {
+                let en = ph.ccsao.lcu_enable[c]
+                    .get(lcu_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0;
+                ae.encode_bin(u32::from(en), CTX_CCSAO_LCU_ENABLE);
+                let set_num = ph.ccsao.set_num[c].clamp(1, 4) as usize;
+                if en && set_num > 1 {
+                    let set_idx = ph.ccsao.lcu_set_idx[c]
+                        .get(lcu_idx)
+                        .copied()
+                        .unwrap_or(0) as usize;
+                    debug_assert!(set_idx < set_num);
+                    // Table 62 & Sec 8.3.3.1: bypass TU up to set_num - 1
+                    encode_tu_ep(ae, set_idx, set_num - 1);
                 }
             }
         }
@@ -916,6 +955,187 @@ fn encode_bvd_comp(ae: &mut MaecEncoder, diff: i32, ctx_base: usize, y_zero_x: b
 pub fn cabac_encode_bvd(ae: &mut MaecEncoder, bvd: Mv) {
     encode_bvd_comp(ae, bvd.x as i32, CTX_BV_X, false);
     encode_bvd_comp(ae, bvd.y as i32, CTX_BV_Y, bvd.x == 0);
+}
+
+/// Section 8.3.4.24 (pp.193–194), Table 60 ctx `402..=404`, Section 8.3.3.1 (p.160):
+/// Encode `isc_next_remaining_pixel_in_cu[i]` (`0 .. cur_rem_quarter`, with `cur_rem_quarter >= 2`).
+fn encode_isc_next_remaining_pixel(
+    ae: &mut MaecEncoder,
+    cur_rem_quarter: usize,
+    next_rem_quarter: usize,
+) {
+    debug_assert!(cur_rem_quarter >= 2 && next_rem_quarter < cur_rem_quarter);
+    let max_val_prefix = if cur_rem_quarter <= 5 {
+        1
+    } else if cur_rem_quarter <= 21 {
+        2
+    } else {
+        3
+    };
+
+    if next_rem_quarter == 0 {
+        encode_tu(ae, 0, max_val_prefix, CTX_ISC_NEXT_REM, 2, 2);
+        return;
+    }
+
+    let (a, d, max_val_infix) = if next_rem_quarter <= 4 {
+        (1usize, 1usize, (cur_rem_quarter - 2).min(3))
+    } else if next_rem_quarter <= 20 {
+        (2usize, 5usize, (cur_rem_quarter - 6).min(15))
+    } else {
+        (3usize, 21usize, (cur_rem_quarter - 22).min(255))
+    };
+    debug_assert!(a <= max_val_prefix);
+
+    // Part 1: context-coded TU (`CTX_ISC_NEXT_REM + binIndex`, binIndex in 0..=2)
+    encode_tu(ae, a, max_val_prefix, CTX_ISC_NEXT_REM, 2, 2);
+
+    // Parts 2 & 3: bypass truncated binary over `0..=max_val_infix`
+    let rem = next_rem_quarter - d;
+    debug_assert!(rem <= max_val_infix);
+    if max_val_infix > 0 {
+        let n = (usize::BITS - max_val_infix.leading_zeros()) as u32;
+        let u = (1usize << n) - max_val_infix - 1;
+        if rem < u {
+            if n > 1 {
+                ae.encode_ep_bins(rem as u32, n - 1);
+            }
+        } else {
+            let t = rem + u;
+            if n > 1 {
+                ae.encode_ep_bins((t >> 1) as u32, n - 1);
+            }
+            ae.encode_ep((t & 1) as u32);
+        }
+    }
+}
+
+/// Encode `isc_ordinary_sp_coding_unit` (T/AI 109.2-2021 Table 40 pp.87–89, Table 60 ctx `400..=417`,
+/// Table 62 p.179, Section 8.3.3.1 pp.159–160, Sections 8.3.4.18/23/24 pp.188–194).
+pub fn cabac_encode_isc_os_cu(
+    ae: &mut MaecEncoder,
+    sqh: &Avs3Sqh,
+    w: usize,
+    h: usize,
+    tree_comp: TreeComp,
+    parts: &[IscPart],
+) {
+    let num_total_pixel = w * h;
+    debug_assert!(
+        (4..=32).contains(&w) && (4..=32).contains(&h) && (num_total_pixel & 3) == 0,
+        "ISC OS CU dimensions must be in 4..=32 with area divisible by 4"
+    );
+
+    // Pass 1 (Table 40 pp.87–88): match types, lengths, pixel match flags, and string vectors
+    let mut num_coded_pixel = 0usize;
+    for part in parts {
+        debug_assert!(num_coded_pixel < num_total_pixel);
+        let match_type = part.match_type != 0;
+        ae.encode_bin(u32::from(match_type), CTX_ISC_MATCH_TYPE);
+
+        let (str_len, has_sv) = if match_type {
+            let str_len = part.len as usize;
+            debug_assert!(
+                str_len >= 4
+                    && (str_len & 3) == 0
+                    && num_coded_pixel + str_len <= num_total_pixel,
+                "ISC matched string length must be a positive multiple of 4 within CU"
+            );
+            let cur_rem_q = (num_total_pixel - num_coded_pixel) >> 2;
+            if cur_rem_q > 1 {
+                let next_rem_q = (num_total_pixel - num_coded_pixel - str_len) >> 2;
+                encode_isc_next_remaining_pixel(ae, cur_rem_q, next_rem_q);
+            }
+            (str_len, true)
+        } else {
+            debug_assert_eq!(part.len, 4);
+            let mut num_matched = 0usize;
+            for j in 0..4 {
+                let pm = part.pixel_match[j] != 0;
+                ae.encode_bin(u32::from(pm), CTX_ISC_PIXEL_MATCH_TYPE);
+                if pm {
+                    num_matched += 1;
+                }
+            }
+            (4, num_matched > 0)
+        };
+
+        if has_sv {
+            ae.encode_bin(u32::from(part.sv_above), CTX_ISC_SV_ABOVE_FLAG);
+            if !part.sv_above {
+                ae.encode_bin(u32::from(part.sv_recent), CTX_ISC_SV_RECENT_FLAG);
+                if part.sv_recent {
+                    debug_assert!(part.sv_recent_idx <= 11);
+                    // Table 62 TU maxVal=11, Table 60 ctx 407..=409 for binIndex < 3, bypass >= 3
+                    encode_tu(ae, part.sv_recent_idx as usize, 11, CTX_ISC_SV_RECENT_IDX, 2, 2);
+                } else {
+                    let sv_x = part.sv.x as i32;
+                    let sv_y = part.sv.y as i32;
+                    // isc_sv_y_abs[i] (Sec 8.3.4.18 Table 80, Sec 8.3.3.2.16 ctx 410..=416)
+                    // + isc_sv_y_sign[i] (bypass if sv_y != 0)
+                    encode_bvd_comp(ae, sv_y, CTX_ISC_SV_Y_ABS, false);
+
+                    if sv_y == 0 {
+                        debug_assert!(sv_x != 0, "ISC SV cannot be (0, 0)");
+                        ae.encode_ep(if sv_x < 0 { 1 } else { 0 });
+                        encode_eg5_ep(ae, sv_x.unsigned_abs() - 1);
+                    } else if sv_y > 0 {
+                        // IscSvYSign == 0 -> IscSvXNonZeroFlag=1 & IscSvXSign=1 inferred (Table 40 p.88)
+                        debug_assert!(sv_x < 0, "ISC SV with sv_y > 0 must have sv_x < 0");
+                        encode_eg5_ep(ae, sv_x.unsigned_abs() - 1);
+                    } else {
+                        // IscSvYSign == 1 (sv_y < 0)
+                        let x_nz = sv_x != 0;
+                        ae.encode_bin(u32::from(x_nz), CTX_ISC_SV_X_NZ);
+                        if x_nz {
+                            ae.encode_ep(if sv_x < 0 { 1 } else { 0 });
+                            encode_eg5_ep(ae, sv_x.unsigned_abs() - 1);
+                        }
+                    }
+                }
+            } else {
+                debug_assert_eq!(part.sv, Mv::new(0, -1));
+            }
+        }
+
+        num_coded_pixel += str_len;
+    }
+    debug_assert_eq!(
+        num_coded_pixel, num_total_pixel,
+        "ISC OS parts must cover entire CU"
+    );
+
+    // Pass 2 (Table 40 pp.88–89): unmatched pixel Y (+ Cb/Cr at even TravScan (x,y) when LumaChroma)
+    let bit_depth = sqh.bit_depth as u32;
+    let code_chroma = sqh.chroma_format != 0 && tree_comp == TreeComp::LumaChroma;
+    let mut num_coded_pixel = 0usize;
+    for part in parts {
+        if part.match_type == 0 {
+            for j in 0..4 {
+                if part.pixel_match[j] == 0 {
+                    let pos = num_coded_pixel + j;
+                    let sy = pos / w;
+                    let col = pos % w;
+                    let sx = if (sy & 1) == 0 { col } else { w - 1 - col };
+
+                    let y_val = part.unmatched_y[j] as u32;
+                    debug_assert!(y_val < (1u32 << bit_depth));
+                    ae.encode_ep_bins(y_val, bit_depth);
+
+                    if code_chroma && (sx & 1) == 0 && (sy & 1) == 0 {
+                        let cb_val = part.unmatched_cb[j] as u32;
+                        let cr_val = part.unmatched_cr[j] as u32;
+                        debug_assert!(cb_val < (1u32 << bit_depth) && cr_val < (1u32 << bit_depth));
+                        ae.encode_ep_bins(cb_val, bit_depth);
+                        ae.encode_ep_bins(cr_val, bit_depth);
+                    }
+                }
+            }
+            num_coded_pixel += 4;
+        } else {
+            num_coded_pixel += part.len as usize;
+        }
+    }
 }
 
 /// Encode `amvr_index` (Table 62 TU `maxVal = 4`, Table 60 ctx `118..=121`).
@@ -1207,8 +1427,7 @@ fn encode_skip_direct_mode_flags(
 
 /// Full Coding Unit syntax + SRCC residual encoding (Table 35 + Table 36).
 ///
-/// Supports all `TreeComp` (`LumaChroma`, `Luma`, `Chroma`), all `PredMode`
-/// (`Intra`, `Ibc`, `Skip`, `Direct`, `Inter`), AMVR, Enhanced UMVE, SMVD, AWP, Affine, and both I and P/B pictures.
+/// Compatibility wrapper without ISC parts; delegates to [`cabac_encode_cu_with_isc`].
 #[allow(clippy::too_many_arguments)]
 pub fn cabac_encode_cu(
     ae: &mut MaecEncoder,
@@ -1223,6 +1442,44 @@ pub fn cabac_encode_cu(
     coeff_v: Option<&[Coeff]>,
     cudqp: Option<&mut CudqpState>,
     hbvp_not_empty: bool,
+) {
+    cabac_encode_cu_with_isc(
+        ae,
+        sqh,
+        ph,
+        pht,
+        pic,
+        patch_id,
+        cu,
+        coeff_y,
+        coeff_u,
+        coeff_v,
+        cudqp,
+        hbvp_not_empty,
+        None,
+    );
+}
+
+/// Full Coding Unit syntax + SRCC residual / ISC OS encoding (Tables 35, 36, 40).
+///
+/// Supports all `TreeComp` (`LumaChroma`, `Luma`, `Chroma`), all `PredMode`
+/// (`Intra`, `Ibc`, `Isc`, `Skip`, `Direct`, `Inter`), AMVR, Enhanced UMVE, SMVD, AWP,
+/// Affine, BGC, ISC Ordinary String, and both I and P/B pictures.
+#[allow(clippy::too_many_arguments)]
+pub fn cabac_encode_cu_with_isc(
+    ae: &mut MaecEncoder,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: Option<&Avs3PatchHdr>,
+    pic: Option<&Avs3Pic>,
+    patch_id: u16,
+    cu: &CuInfo,
+    coeff_y: Option<&[Coeff]>,
+    coeff_u: Option<&[Coeff]>,
+    coeff_v: Option<&[Coeff]>,
+    cudqp: Option<&mut CudqpState>,
+    hbvp_not_empty: bool,
+    isc_parts: Option<&[IscPart]>,
 ) {
     let x0 = cu.x;
     let y0 = cu.y;
@@ -1243,7 +1500,7 @@ pub fn cabac_encode_cu(
                 let pm = p.pred_mode[br_sy * p.scu_w + br_sx];
                 prior_cu_mode = if pm == PredMode::Intra as u8 {
                     1
-                } else if pm == PredMode::Ibc as u8 {
+                } else if pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8 {
                     2
                 } else {
                     0
@@ -1283,7 +1540,12 @@ pub fn cabac_encode_cu(
     let skip_flag = cu.pred_mode == PredMode::Skip;
     let direct_flag = cu.pred_mode == PredMode::Direct;
     let ibc_cu_flag = cu.pred_mode == PredMode::Ibc;
-    let intra_cu_flag = matches!(cu.pred_mode, PredMode::Intra | PredMode::Ibc);
+    let isc_cu_flag = cu.pred_mode == PredMode::Isc;
+    let intra_cu_flag = matches!(cu.pred_mode, PredMode::Intra | PredMode::Ibc | PredMode::Isc);
+
+    let pic_ibc_en = sqh.ibc_enable_flag != 0 && ph.picture_ibc_enable_flag != 0;
+    let pic_isc_en = sqh.isc_enable_flag != 0
+        && (ph.picture_isc_os_enable_flag != 0 || ph.picture_isc_evs_ubvs_enable_flag != 0);
 
     let umve_en = sqh.umve_enable_flag != 0;
     let allow_awp =
@@ -1323,11 +1585,20 @@ pub fn cabac_encode_cu(
     );
     debug_assert!(
         !ibc_cu_flag
-            || (ph.picture_ibc_enable_flag != 0
+            || (pic_ibc_en
                 && matches!(cu.cons_pred, ConsPred::None | ConsPred::Intra)
                 && w <= 64
                 && h <= 64),
         "PredMode::Ibc violates normative IBC eligibility"
+    );
+    debug_assert!(
+        !isc_cu_flag
+            || (pic_isc_en
+                && ph.picture_isc_os_enable_flag != 0
+                && matches!(cu.cons_pred, ConsPred::None | ConsPred::Intra)
+                && w <= 32
+                && h <= 32),
+        "PredMode::Isc violates normative ISC OS eligibility"
     );
 
     let sx = (x0 >> 2) as isize;
@@ -1411,15 +1682,36 @@ pub fn cabac_encode_cu(
         }
     }
 
-    // IBC flag & BV coding (Table 35 p.68)
+    // IBC / ISC flags & BV / Ordinary String coding (Table 35 pp.68–69)
     if !skip_flag && !direct_flag {
-        let ibc_allowed = ph.picture_ibc_enable_flag != 0
+        let ibc_allowed = pic_ibc_en
             && matches!(cu.cons_pred, ConsPred::None | ConsPred::Intra)
             && intra_cu_flag
             && w <= 64
             && h <= 64;
-        if ibc_allowed {
-            // Sec 8.3.3.2.12: ibc_cu_flag ctxIndexInc = a + b (neighbors with PredMode::Ibc)
+        let isc_allowed = pic_isc_en
+            && matches!(cu.cons_pred, ConsPred::None | ConsPred::Intra)
+            && intra_cu_flag
+            && w <= 32
+            && h <= 32;
+
+        if ibc_allowed && isc_allowed {
+            let isc_ibc_flag = ibc_cu_flag || isc_cu_flag;
+            ae.encode_bin(u32::from(isc_ibc_flag), CTX_ISC_IBC_FLAG);
+            if isc_ibc_flag {
+                // Sec 8.3.3.2.12: ibc_cu_flag ctxIndexInc = a + b (PredMode::Ibc neighbors only)
+                let a = usize::from(
+                    get_nbr_pred_mode(pic, sx - 1, sy, patch_id) == Some(PredMode::Ibc as u8),
+                );
+                let b = usize::from(
+                    get_nbr_pred_mode(pic, sx, sy - 1, patch_id) == Some(PredMode::Ibc as u8),
+                );
+                ae.encode_bin(u32::from(ibc_cu_flag), CTX_IBC_FLAG + a + b);
+            }
+        } else if !ibc_allowed && isc_allowed {
+            ae.encode_bin(u32::from(isc_cu_flag), CTX_ISC_IBC_FLAG);
+        } else if ibc_allowed && !isc_allowed {
+            // Sec 8.3.3.2.12: ibc_cu_flag ctxIndexInc = a + b (PredMode::Ibc neighbors only)
             let a = usize::from(
                 get_nbr_pred_mode(pic, sx - 1, sy, patch_id) == Some(PredMode::Ibc as u8),
             );
@@ -1428,6 +1720,7 @@ pub fn cabac_encode_cu(
             );
             ae.encode_bin(u32::from(ibc_cu_flag), CTX_IBC_FLAG + a + b);
         }
+
         if ibc_cu_flag {
             if hbvp_not_empty && sqh.num_of_intra_hmvp_cand > 0 {
                 debug_assert!((cu.cbvp_idx as usize) <= 6);
@@ -1438,6 +1731,14 @@ pub fn cabac_encode_cu(
                 encode_tu(ae, cu.abvr_idx as usize, 1, CTX_ABVR_IDX, 0, 1);
             }
             cabac_encode_bvd(ae, cu.bvd);
+        }
+        if isc_cu_flag {
+            if ph.picture_isc_evs_ubvs_enable_flag != 0 && ph.picture_isc_os_enable_flag != 0 {
+                // Ordinary String submode = 0 (Table 35 p.69, Table 60 ctx 418)
+                ae.encode_bin(0, CTX_ISC_SUBTYPE_FLAG);
+            }
+            let parts = isc_parts.expect("isc_parts required when pred_mode == PredMode::Isc");
+            cabac_encode_isc_os_cu(ae, sqh, w, h, cu.tree_comp, parts);
         }
     }
 
@@ -1529,7 +1830,23 @@ pub fn cabac_encode_cu(
         } else if smvd_flag {
             debug_assert_eq!(cu.ref_idx[1], 0);
         }
-    } else if !ibc_cu_flag {
+
+        // BGC (Table 35 p.72, Table 60 ctx 150 & 151, Table 62 1-bit flags):
+        // Gate: BgcEnableFlag && MvExistL0 && MvExistL1 && (width * height >= 256)
+        let bgc_allowed = sqh.bgc_enable_flag != 0 && mv_exist_l0 && mv_exist_l1 && w * h >= 256;
+        let bgc_flag = bgc_allowed && cu.bgc_flag != 0;
+        debug_assert!(
+            cu.bgc_flag == 0 || bgc_allowed,
+            "CuInfo::bgc_flag set when BGC is not normatively allowed"
+        );
+        if bgc_allowed {
+            ae.encode_bin(u32::from(bgc_flag), CTX_BGC_FLAG);
+            if bgc_flag {
+                debug_assert!(cu.bgc_idx <= 1);
+                ae.encode_bin(u32::from(cu.bgc_idx != 0), CTX_BGC_IDX);
+            }
+        }
+    } else if !ibc_cu_flag && !isc_cu_flag {
         // Normal Intra CU (I_2M_2N)
         cabac_encode_intra_luma_mode(ae, sqh, cu.luma_mode, cu.mpm);
         if sqh.chroma_format != 0 && cu.tree_comp == TreeComp::LumaChroma {
@@ -1587,7 +1904,7 @@ pub fn cabac_encode_cu(
             ctp_v = false;
             cu_ctp = 0;
         }
-    } else if !skip_flag {
+    } else if !skip_flag && !isc_cu_flag {
         // Ordinary Intra CU CBF
         ae.encode_bin(if ctp_y { 1 } else { 0 }, CTX_CTP_Y);
         if cu.tree_comp == TreeComp::LumaChroma {
@@ -1596,6 +1913,7 @@ pub fn cabac_encode_cu(
         }
         cu_ctp = u8::from(ctp_y) | (u8::from(ctp_u) << 1) | (u8::from(ctp_v) << 2);
     } else {
+        debug_assert!(!isc_cu_flag || (!ctp_y && !ctp_u && !ctp_v));
         ctp_y = false;
         ctp_u = false;
         ctp_v = false;
@@ -2909,5 +3227,946 @@ mod tests {
 
         assert_eq!(dec.decode_term(), 1);
         assert!(dec.reader.check_patch_end());
+    }
+
+    fn dec_tu_ep(dec: &mut RefMaecDecoder<'_>, max_val: usize) -> usize {
+        let mut val = 0usize;
+        while val < max_val {
+            if dec.decode_ep() == 1 {
+                break;
+            }
+            val += 1;
+        }
+        val
+    }
+
+    #[test]
+    fn test_m8_wave1_ccsao_and_bgc_roundtrip() {
+        use crate::hls::pic_hdr_init;
+
+        // 1. CCSAO LCU flags strictly between ESAO and ALF (Table 33 pp.59-60)
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 256;
+            cfg.esao_enable = true;
+            cfg.ccsao_enable = true;
+            cfg.alf_enable = true;
+            let sqh = sqh_init(&cfg).expect("sqh_init");
+            assert_eq!(sqh.esao_enable_flag, 1);
+            assert_eq!(sqh.ccsao_enable_flag, 1);
+            assert_eq!(sqh.alf_enable_flag, 1);
+
+            let mut ph = pic_hdr_init(&sqh, &cfg, PicType::B, 1, 1, 28);
+            // ESAO Y only
+            ph.esao.pic_enable = [true, false, false];
+            ph.esao.lcu_ctrl = [true, false, false];
+            ph.esao.set_num = [1, 1, 1];
+            ph.esao.lcu_enable[0] = vec![1, 0, 1, 1];
+            // CCSAO Cb (lcu_ctrl=true, set_num=4) and Cr (lcu_ctrl=true, set_num=1)
+            ph.ccsao.pic_enable = [true, true];
+            ph.ccsao.lcu_ctrl = [true, true];
+            ph.ccsao.set_num = [4, 1];
+            ph.ccsao.lcu_enable[0] = vec![0, 1, 1, 1];
+            ph.ccsao.lcu_set_idx[0] = vec![0, 0, 2, 3];
+            ph.ccsao.lcu_enable[1] = vec![1, 0, 1, 0];
+            // ALF Y only
+            ph.alf.pic_enable = [true, false, false];
+            ph.alf.lcu_enable[0] = vec![0, 1, 1, 0];
+
+            let mut bs = Bitstream::with_capacity(2048);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::B, 2048);
+            for lcu_idx in 0..4 {
+                cabac_encode_lcu_loop_filter_flags(&mut ae, &sqh, &ph, lcu_idx);
+            }
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+            for lcu_idx in 0..4 {
+                // 1) ESAO Y
+                assert_eq!(dec.decode_bin(CTX_ESAO_LCU_ENABLE), ph.esao.lcu_enable[0][lcu_idx]);
+                // 2) CCSAO Cb (set_num=4 -> bypass TU maxVal=3)
+                let cb_en = dec.decode_bin(CTX_CCSAO_LCU_ENABLE);
+                assert_eq!(cb_en, ph.ccsao.lcu_enable[0][lcu_idx]);
+                if cb_en != 0 {
+                    assert_eq!(dec_tu_ep(&mut dec, 3), ph.ccsao.lcu_set_idx[0][lcu_idx] as usize);
+                }
+                // 3) CCSAO Cr (set_num=1 -> no set_idx)
+                assert_eq!(dec.decode_bin(CTX_CCSAO_LCU_ENABLE), ph.ccsao.lcu_enable[1][lcu_idx]);
+                // 4) ALF Y
+                assert_eq!(dec.decode_bin(CTX_ALF_LCU_ENABLE), ph.alf.lcu_enable[0][lcu_idx]);
+            }
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 2. BGC CU syntax (Table 35 p.72): Bi >= 256 (normal, SMVD, Affine), Bi < 256, L0, Skip w/ inherited BGC
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            cfg.bgc_enable = true;
+            cfg.smvd_enable = true;
+            cfg.affine_enable = true;
+            cfg.num_hmvp_cand = 8;
+            let sqh = sqh_init(&cfg).expect("sqh_init");
+            assert_eq!(sqh.bgc_enable_flag, 1);
+
+            let mut ph = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 2, 28);
+            ph.fixed_picture_qp_flag = 1;
+            ph.num_ref_active = [2, 2];
+            ph.rpl[0].num_ref_pic = 2;
+            ph.rpl[0].ref_poi[0] = 0;
+            ph.rpl[1].num_ref_pic = 2;
+            ph.rpl[1].ref_poi[0] = 4;
+
+            let mut bs = Bitstream::with_capacity(4096);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::B, 4096);
+
+            // CU 1: Bi 16x16 (area=256), bgc_flag=1, bgc_idx=1
+            let cu1 = CuInfo {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                inter_dir: InterDir::Bi,
+                ref_idx: [0, 1],
+                mvd: [Mv::new(1, -2), Mv::new(-3, 4)],
+                bgc_flag: 1,
+                bgc_idx: 1,
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph, None, None, 0, &cu1, None, None, None, None, false,
+            );
+
+            // CU 2: Bi 16x16 + SMVD=true, bgc_flag=1, bgc_idx=0 (BGC still coded with SMVD!)
+            let cu2 = CuInfo {
+                x: 16,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                inter_dir: InterDir::Bi,
+                smvd_flag: true,
+                ref_idx: [0, 0],
+                mvd: [Mv::new(5, -1), Mv::new(-5, 1)],
+                bgc_flag: 1,
+                bgc_idx: 0,
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph, None, None, 0, &cu2, None, None, None, None, false,
+            );
+
+            // CU 3: Bi 16x16 + Affine=true, bgc_flag=0 (codes bgc_flag=0, omits bgc_index)
+            let cu3 = CuInfo {
+                x: 32,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                affine_flag: true,
+                inter_dir: InterDir::Bi,
+                ref_idx: [0, 0],
+                affine_mvd: [[[1, 0], [0, -1]], [[-1, 2], [2, 0]]],
+                bgc_flag: 0,
+                bgc_idx: 0,
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph, None, None, 0, &cu3, None, None, None, None, false,
+            );
+
+            // CU 4: Bi 16x8 (area=128 < 256 -> NO bgc_flag coded!)
+            let cu4 = CuInfo {
+                x: 48,
+                y: 0,
+                w: 16,
+                h: 8,
+                pred_mode: PredMode::Inter,
+                inter_dir: InterDir::Bi,
+                ref_idx: [0, 0],
+                mvd: [Mv::new(0, 1), Mv::new(1, 0)],
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph, None, None, 0, &cu4, None, None, None, None, false,
+            );
+
+            // CU 5: L0-only 16x16 (MvExistL1 == 0 -> NO bgc_flag coded!)
+            let cu5 = CuInfo {
+                x: 64,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                inter_dir: InterDir::L0,
+                ref_idx: [1, -1],
+                mvd: [Mv::new(-2, 3), Mv::ZERO],
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph, None, None, 0, &cu5, None, None, None, None, false,
+            );
+
+            // CU 6: Skip 16x16 carrying inherited bgc_flag=1 (MUST NOT emit bgc_flag or panic)
+            let cu6 = CuInfo {
+                x: 80,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Skip,
+                skip_idx: 2,
+                bgc_flag: 1,
+                bgc_idx: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph, None, None, 0, &cu6, None, None, None, None, false,
+            );
+
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+
+            // Decode CU 1
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+            assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), 0);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -2);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -3);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 4);
+            assert_eq!(dec.decode_bin(CTX_BGC_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_BGC_IDX), 1);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 2 (SMVD + BGC)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+            assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 5);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -1);
+            assert_eq!(dec.decode_bin(CTX_BGC_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_BGC_IDX), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 3 (Affine + BGC=0)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 2);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 2);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 0);
+            assert_eq!(dec.decode_bin(CTX_BGC_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 4 (16x8, area=128 -> NO affine_flag, NO bgc_flag)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+            assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), 0);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 5 (L0-only -> NO smvd_flag, NO bgc_flag)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 0);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR + 1), 0);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -2);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 3);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 6 (Skip w/ inherited BGC)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+            assert_eq!(dec_tu(&mut dec, 11, CTX_CU_SUBTYPE, 10, 11), 2);
+
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+    }
+
+    fn dec_fl_ep(dec: &mut RefMaecDecoder<'_>, len: u32) -> u32 {
+        let mut v = 0u32;
+        for _ in 0..len {
+            v = (v << 1) | (dec.decode_ep() as u32);
+        }
+        v
+    }
+
+    fn dec_egk_ep(dec: &mut RefMaecDecoder<'_>, k: u32) -> u32 {
+        let mut m = 0u32;
+        while dec.decode_ep() == 0 {
+            m += 1;
+        }
+        let suf = dec_fl_ep(dec, k + m);
+        (((1u32 << m) - 1) << k) + suf
+    }
+
+    /// Literal normative decoder for Section 8.3.4.24 (pp.193–194).
+    fn dec_isc_next_rem(dec: &mut RefMaecDecoder<'_>, cur_rem_q: usize) -> usize {
+        let max_val_prefix = if cur_rem_q <= 5 {
+            1
+        } else if cur_rem_q <= 21 {
+            2
+        } else {
+            3
+        };
+        let a = dec_tu(dec, max_val_prefix, CTX_ISC_NEXT_REM, 2, 2);
+        if a == 0 {
+            return 0;
+        }
+        let (d, max_val_infix) = if a == 1 {
+            (1usize, (cur_rem_q - 2).min(3))
+        } else if a == 2 {
+            (5usize, (cur_rem_q - 6).min(15))
+        } else {
+            (21usize, (cur_rem_q - 22).min(255))
+        };
+        let n = if max_val_infix == 0 {
+            0u32
+        } else {
+            usize::BITS - max_val_infix.leading_zeros()
+        };
+        let b = if n > 1 {
+            dec_fl_ep(dec, n - 1) as usize
+        } else {
+            0usize
+        };
+        let u = (1usize << n) - max_val_infix - 1;
+        let (k, c) = if b < u || max_val_infix == 0 {
+            (0usize, 0usize)
+        } else {
+            (1usize, dec.decode_ep() as usize)
+        };
+        d + (b << k) + c - u * k
+    }
+
+    /// Literal normative decoder for Table 40 `isc_ordinary_sp_coding_unit` (pp.87–89).
+    fn dec_isc_os_cu(
+        dec: &mut RefMaecDecoder<'_>,
+        bit_depth: u32,
+        chroma_format: u8,
+        w: usize,
+        h: usize,
+        tree_comp: TreeComp,
+    ) -> Vec<IscPart> {
+        let num_total = w * h;
+        let mut parts = Vec::new();
+
+        // Pass 1
+        let mut coded = 0usize;
+        while coded < num_total {
+            let mut p = IscPart::default();
+            p.match_type = dec.decode_bin(CTX_ISC_MATCH_TYPE);
+            let mut num_matched = 0usize;
+            if p.match_type == 1 {
+                let cur_rem_q = (num_total - coded) >> 2;
+                let str_len = if cur_rem_q == 1 {
+                    num_total - coded
+                } else {
+                    let next_rem = dec_isc_next_rem(dec, cur_rem_q);
+                    num_total - coded - (next_rem << 2)
+                };
+                p.len = str_len as u16;
+            } else {
+                p.len = 4;
+                for j in 0..4 {
+                    p.pixel_match[j] = dec.decode_bin(CTX_ISC_PIXEL_MATCH_TYPE);
+                    if p.pixel_match[j] != 0 {
+                        num_matched += 1;
+                    }
+                }
+            }
+
+            if p.match_type != 0 || num_matched > 0 {
+                p.sv_above = dec.decode_bin(CTX_ISC_SV_ABOVE_FLAG) != 0;
+                if p.sv_above {
+                    p.sv = Mv::new(0, -1);
+                } else {
+                    p.sv_recent = dec.decode_bin(CTX_ISC_SV_RECENT_FLAG) != 0;
+                    if p.sv_recent {
+                        p.sv_recent_idx = dec_tu(dec, 11, CTX_ISC_SV_RECENT_IDX, 2, 2) as u8;
+                    } else {
+                        let sv_y = dec_bvd_comp(dec, CTX_ISC_SV_Y_ABS, false);
+                        let sv_x = if sv_y == 0 {
+                            let sx_sign = dec.decode_ep();
+                            let sx_abs = (dec_egk_ep(dec, 5) + 1) as i32;
+                            if sx_sign != 0 { -sx_abs } else { sx_abs }
+                        } else if sv_y > 0 {
+                            let sx_abs = (dec_egk_ep(dec, 5) + 1) as i32;
+                            -sx_abs
+                        } else {
+                            let x_nz = dec.decode_bin(CTX_ISC_SV_X_NZ);
+                            if x_nz != 0 {
+                                let sx_sign = dec.decode_ep();
+                                let sx_abs = (dec_egk_ep(dec, 5) + 1) as i32;
+                                if sx_sign != 0 { -sx_abs } else { sx_abs }
+                            } else {
+                                0
+                            }
+                        };
+                        p.sv = Mv::new(sv_x as i16, sv_y as i16);
+                    }
+                }
+            }
+            coded += p.len as usize;
+            parts.push(p);
+        }
+
+        // Pass 2
+        let code_chroma = chroma_format != 0 && tree_comp == TreeComp::LumaChroma;
+        let mut coded = 0usize;
+        for p in &mut parts {
+            if p.match_type == 0 {
+                for j in 0..4 {
+                    if p.pixel_match[j] == 0 {
+                        let pos = coded + j;
+                        let sy = pos / w;
+                        let col = pos % w;
+                        let sx = if (sy & 1) == 0 { col } else { w - 1 - col };
+                        p.unmatched_y[j] = dec_fl_ep(dec, bit_depth) as u16;
+                        if code_chroma && (sx & 1) == 0 && (sy & 1) == 0 {
+                            p.unmatched_cb[j] = dec_fl_ep(dec, bit_depth) as u16;
+                            p.unmatched_cr[j] = dec_fl_ep(dec, bit_depth) as u16;
+                        }
+                    }
+                }
+            }
+            coded += p.len as usize;
+        }
+        parts
+    }
+
+    #[test]
+    fn test_m8_wave3_isc_os_roundtrip() {
+        use crate::hls::pic_hdr_init;
+
+        // 1. Exhaustive Section 8.3.4.24 round-trip over ALL (cur_rem_q in 2..=256, val in 0..cur_rem_q)
+        {
+            let mut bs = Bitstream::with_capacity(65536);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::I, 65536);
+            for cur_rem_q in 2..=256 {
+                for val in 0..cur_rem_q {
+                    encode_isc_next_remaining_pixel(&mut ae, cur_rem_q, val);
+                }
+            }
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::I, 254);
+            for cur_rem_q in 2..=256 {
+                for val in 0..cur_rem_q {
+                    assert_eq!(
+                        dec_isc_next_rem(&mut dec, cur_rem_q),
+                        val,
+                        "Sec 8.3.4.24 mismatch at cur_rem_q={cur_rem_q}, val={val}"
+                    );
+                }
+            }
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 2. Exhaustive Section 8.3.4.23 Table 84 (EG5) round-trip for 0..=512
+        {
+            let mut bs = Bitstream::with_capacity(8192);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::I, 8192);
+            for v in 0..=512u32 {
+                encode_eg5_ep(&mut ae, v);
+            }
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::I, 254);
+            for v in 0..=512u32 {
+                assert_eq!(dec_egk_ep(&mut dec, 5), v, "EG5 mismatch at v={v}");
+            }
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 3. ISC-only 10-bit I-picture: ordinary Intra + 8x8 ISC OS exercising ALL Table 40 SV & Pass 2 paths
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            cfg.bit_depth = 10;
+            cfg.isc_enable = true;
+            cfg.ibc_enable = false;
+            cfg.num_intra_hmvp_cand = 12;
+            let sqh = sqh_init(&cfg).expect("sqh_init 10b isc");
+            assert_eq!(sqh.isc_enable_flag, 1);
+            assert_eq!(sqh.ibc_enable_flag, 0);
+            let ph = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 28);
+            assert_eq!(ph.picture_isc_os_enable_flag, 1);
+            assert_eq!(ph.picture_isc_evs_ubvs_enable_flag, 0);
+
+            // 8x8 = 64 pixels across 13 parts covering every SV & pixel_match branch:
+            // pos 0..4   (y=0, x=0..3):  mixed part [1,0,1,0], sv_above=(0,-1) -> j=1 (x=1,y=0 odd), j=3 (x=3,y=0 odd) => Y only
+            // pos 4..8   (y=0, x=4..7):  fully unmatched [0,0,0,0], NO SV -> j=0 (x=4,y=0 even!), j=2 (x=6,y=0 even!) => Y+Cb+Cr
+            // pos 8..12  (y=1, x=7..4):  fully unmatched [0,0,0,0], NO SV -> y=1 odd => Y only for all 4
+            // pos 12..16 (y=1, x=3..0):  matched len=4, sv_recent idx=0
+            // pos 16..20 (y=2, x=0..3):  matched len=4, sv_recent idx=2
+            // pos 20..24 (y=2, x=4..7):  matched len=4, sv_recent idx=3 (bypass bin3)
+            // pos 24..28 (y=3, x=7..4):  matched len=4, sv_recent idx=11 (maxVal=11 truncation)
+            // pos 28..32 (y=3, x=3..0):  matched len=4, explicit sv=(-1, 0) (sv_y==0, sv_x<0)
+            // pos 32..36 (y=4, x=0..3):  matched len=4, explicit sv=(5, 0)  (sv_y==0, sv_x>0)
+            // pos 36..44 (y=4..5):       matched len=8, explicit sv=(-40, 12) (sv_y>0, sv_x<0, EG5 >= 32)
+            // pos 44..48 (y=5, x=3..0):  matched len=4, explicit sv=(0, -7) (sv_y<0, sv_x==0)
+            // pos 48..60 (y=6..7):       matched len=12, explicit sv=(67, -23) (sv_y<0, sv_x>0, |sv_y|>=17)
+            // pos 60..64 (y=7, x=3..0):  matched len=4, cur_rem_q==1 (next_rem omitted!), sv_above=(0,-1)
+            let parts = vec![
+                IscPart {
+                    match_type: 0,
+                    len: 4,
+                    pixel_match: [1, 0, 1, 0],
+                    sv_above: true,
+                    sv: Mv::new(0, -1),
+                    unmatched_y: [0, 512, 0, 1023],
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 0,
+                    len: 4,
+                    pixel_match: [0, 0, 0, 0],
+                    unmatched_y: [100, 200, 300, 400],
+                    unmatched_cb: [611, 0, 722, 0],
+                    unmatched_cr: [833, 0, 944, 0],
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 0,
+                    len: 4,
+                    pixel_match: [0, 0, 0, 0],
+                    unmatched_y: [11, 22, 33, 44],
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv_recent: true,
+                    sv_recent_idx: 0,
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv_recent: true,
+                    sv_recent_idx: 2,
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv_recent: true,
+                    sv_recent_idx: 3,
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv_recent: true,
+                    sv_recent_idx: 11,
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv: Mv::new(-1, 0),
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv: Mv::new(5, 0),
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 8,
+                    sv: Mv::new(-40, 12),
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv: Mv::new(0, -7),
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 12,
+                    sv: Mv::new(67, -23),
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 4,
+                    sv_above: true,
+                    sv: Mv::new(0, -1),
+                    ..IscPart::default()
+                },
+            ];
+
+            let mut bs = Bitstream::with_capacity(8192);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::I, 8192);
+
+            // CU 1: Ordinary Intra 8x8 -> isc_ibc_cu_flag=0 (NO ibc_cu_flag), luma=DC, chroma=DM, cbf=0
+            let cu_intra = CuInfo {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                pred_mode: PredMode::Intra,
+                luma_mode: INTRA_DC,
+                mpm: [INTRA_DC, INTRA_BI],
+                chroma_mode: CHROMA_DM,
+                cbf: [0, 0, 0],
+                ..CuInfo::default()
+            };
+            cabac_encode_cu_with_isc(
+                &mut ae, &sqh, &ph, None, None, 0, &cu_intra, None, None, None, None, false, None,
+            );
+
+            // CU 2: ISC OS 8x8 -> isc_ibc_cu_flag=1 (NO ibc_cu_flag, NO isc_subtype_flag, NO CBF)
+            let cu_isc = CuInfo {
+                x: 8,
+                y: 0,
+                w: 8,
+                h: 8,
+                pred_mode: PredMode::Isc,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu_with_isc(
+                &mut ae,
+                &sqh,
+                &ph,
+                None,
+                None,
+                0,
+                &cu_isc,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(&parts),
+            );
+
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::I, 254);
+            // Decode CU 1 (Ordinary Intra)
+            assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_LUMA_MODE), 1);
+            assert_eq!(dec.decode_bin(CTX_INTRA_LUMA_MODE + 6), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CHROMA_MODE), 1);
+            assert_eq!(dec.decode_bin(CTX_CTP_Y), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_U), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_V), 0);
+
+            // Decode CU 2 (ISC OS 8x8)
+            assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+            let dec_parts = dec_isc_os_cu(&mut dec, 10, sqh.chroma_format, 8, 8, TreeComp::LumaChroma);
+            assert_eq!(dec_parts, parts);
+
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 4. IBC + ISC coexistence on 8-bit B-picture (with CUDQP, neighbor ctx checks, >32 IBC, dual-tree Luma+Chroma, subtype flag)
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            cfg.ibc_enable = true;
+            cfg.isc_enable = true;
+            cfg.num_intra_hmvp_cand = 12;
+            cfg.num_hmvp_cand = 8;
+            let sqh = sqh_init(&cfg).expect("sqh_init ibc+isc");
+            let mut ph = pic_hdr_init(&sqh, &cfg, PicType::B, 1, 1, 28);
+            ph.fixed_picture_qp_flag = 0;
+            ph.cu_delta_qp_flag = 1;
+            ph.picture_ibc_enable_flag = 1;
+            ph.picture_isc_os_enable_flag = 1;
+            ph.picture_isc_evs_ubvs_enable_flag = 0;
+
+            let mut pic = Avs3Pic::new(128, 128, 128, 128, true);
+            // Mark (0..16, 0..16) as coded PredMode::Isc, and (16..32, 0..16) as coded PredMode::Ibc
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let idx = sy * pic.scu_w + sx;
+                    pic.coded_flag[idx] = 1;
+                    pic.pred_mode[idx] = PredMode::Isc as u8;
+                }
+                for sx in 4..8 {
+                    let idx = sy * pic.scu_w + sx;
+                    pic.coded_flag[idx] = 1;
+                    pic.pred_mode[idx] = PredMode::Ibc as u8;
+                }
+            }
+
+            let isc_16x8 = vec![IscPart {
+                match_type: 1,
+                len: 128,
+                sv_above: true,
+                sv: Mv::new(0, -1),
+                ..IscPart::default()
+            }];
+            let isc_8x8_luma = vec![
+                IscPart {
+                    match_type: 0,
+                    len: 4,
+                    pixel_match: [0, 0, 0, 0],
+                    unmatched_y: [10, 20, 30, 40],
+                    ..IscPart::default()
+                },
+                IscPart {
+                    match_type: 1,
+                    len: 60,
+                    sv: Mv::new(-8, 0),
+                    ..IscPart::default()
+                },
+            ];
+
+            let mut bs = Bitstream::with_capacity(8192);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::B, 8192);
+            let mut cudqp = CudqpState::default();
+
+            // CU 1: 16x8 ISC at (0,0) with both IBC+ISC allowed -> isc_ibc=1, ibc=0, NO CBF, NO CUDQP!
+            let cu1 = CuInfo {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 8,
+                pred_mode: PredMode::Isc,
+                qp_delta: 3, // must NOT be coded since ISC has CuCtp == 0
+                ..CuInfo::default()
+            };
+            cabac_encode_cu_with_isc(
+                &mut ae,
+                &sqh,
+                &ph,
+                None,
+                Some(&pic),
+                0,
+                &cu1,
+                None,
+                None,
+                None,
+                Some(&mut cudqp),
+                false,
+                Some(&isc_16x8),
+            );
+            assert_eq!(cudqp.num_delta_qp, 0);
+
+            // CU 2: 16x16 IBC at (16,0) next to left ISC neighbor ->
+            //   intra_cu_flag ctx = +3 (area=256, left ISC is NOT ordinary Intra!),
+            //   isc_ibc_cu_flag = 1, ibc_cu_flag = 1 with ctx = +0 (left ISC is NOT IBC!).
+            let cu2 = CuInfo {
+                x: 16,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Ibc,
+                cbvp_idx: 1,
+                abvr_idx: 0,
+                bvd: Mv::new(-4, 0),
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu_with_isc(
+                &mut ae, &sqh, &ph, None, Some(&pic), 0, &cu2, None, None, None, Some(&mut cudqp),
+                true, None,
+            );
+
+            // CU 3: 64x32 IBC at (32,0) next to left IBC neighbor ->
+            //   w=64 > 32 => ibc_allowed=true, isc_allowed=false => NO isc_ibc_cu_flag!
+            //   ONLY ibc_cu_flag=1 with ctx = +1 (left IBC neighbor!).
+            let cu3 = CuInfo {
+                x: 32,
+                y: 0,
+                w: 64,
+                h: 32,
+                pred_mode: PredMode::Ibc,
+                cbvp_idx: 0,
+                abvr_idx: 1,
+                bvd: Mv::new(-16, 0),
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu_with_isc(
+                &mut ae, &sqh, &ph, None, Some(&pic), 0, &cu3, None, None, None, Some(&mut cudqp),
+                false, None,
+            );
+
+            // CU 4: 8x8 TreeComp::Luma ISC CU with both OS & EVS flags enabled -> emits isc_subtype_flag=0 (ctx 418), NO Cb/Cr!
+            let mut ph_both = ph.clone();
+            ph_both.picture_isc_evs_ubvs_enable_flag = 1;
+            let cu4 = CuInfo {
+                x: 0,
+                y: 16,
+                w: 8,
+                h: 8,
+                tree_comp: TreeComp::Luma,
+                cons_pred: ConsPred::Intra,
+                pred_mode: PredMode::Isc,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu_with_isc(
+                &mut ae,
+                &sqh,
+                &ph_both,
+                None,
+                Some(&pic),
+                0,
+                &cu4,
+                None,
+                None,
+                None,
+                Some(&mut cudqp),
+                false,
+                Some(&isc_8x8_luma),
+            );
+
+            // CU 5: 8x8 TreeComp::Chroma over (0,0) PredMode::Isc -> prior_cu_mode=2 (dm_luma=INTRA_DC, SRCC is_intra=false)
+            let cu5 = CuInfo {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                tree_comp: TreeComp::Chroma,
+                chroma_mode: CHROMA_DM,
+                cbf: [0, 1, 0],
+                ..CuInfo::default()
+            };
+            let mut coeff_u5 = [0i16; 16];
+            coeff_u5[0] = 1;
+            cabac_encode_cu_with_isc(
+                &mut ae,
+                &sqh,
+                &ph,
+                None,
+                Some(&pic),
+                0,
+                &cu5,
+                None,
+                Some(&coeff_u5),
+                None,
+                None,
+                false,
+                None,
+            );
+
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+
+            // Decode CU 1 (16x8 ISC, area=128 -> intra ctx +3)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 1);
+            assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_IBC_FLAG), 0);
+            assert_eq!(
+                dec_isc_os_cu(&mut dec, 8, sqh.chroma_format, 16, 8, TreeComp::LumaChroma),
+                isc_16x8
+            );
+
+            // Decode CU 2 (16x16 IBC next to left ISC -> intra ctx +3, ibc ctx +0)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 1);
+            assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_IBC_FLAG), 1);
+            assert_eq!(dec_tu(&mut dec, 6, CTX_CBVP_IDX, 5, 6), 1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_ABVR_IDX, 0, 1), 0);
+            assert_eq!(dec_bvd_comp(&mut dec, CTX_BV_X, false), -4);
+            assert_eq!(dec_bvd_comp(&mut dec, CTX_BV_Y, false), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 3 (64x32 IBC next to left IBC -> area=2048 -> intra ctx +0, NO isc_ibc, ibc ctx +1)
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_IBC_FLAG + 1), 1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_ABVR_IDX, 0, 1), 1);
+            assert_eq!(dec_bvd_comp(&mut dec, CTX_BV_X, false), -16);
+            assert_eq!(dec_bvd_comp(&mut dec, CTX_BV_Y, false), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Decode CU 4 (8x8 TreeComp::Luma ISC + ConsPred::Intra + both flags -> isc_ibc=1, ibc=0, isc_subtype=0)
+            assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+            assert_eq!(dec.decode_bin(CTX_IBC_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_ISC_SUBTYPE_FLAG), 0);
+            assert_eq!(
+                dec_isc_os_cu(&mut dec, 8, sqh.chroma_format, 8, 8, TreeComp::Luma),
+                isc_8x8_luma
+            );
+
+            // Decode CU 5 (TreeComp::Chroma over ISC -> chroma DM = "1" on ctx 32, ctp_u=1, ctp_v=0, SRCC 4x4 chroma DC=1)
+            assert_eq!(dec.decode_bin(CTX_INTRA_CHROMA_MODE), 1);
+            assert_eq!(dec.decode_bin(CTX_CTP_U), 1);
+            assert_eq!(dec.decode_bin(CTX_CTP_V), 0);
+            assert_eq!(dec.decode_bin(crate::maec::CTX_SCAN_REGION_X + 25), 0);
+            assert_eq!(dec.decode_bin(crate::maec::CTX_SCAN_REGION_Y + 25), 0);
+            assert_eq!(dec.decode_bin(crate::maec::CTX_COEFF_GTX + 17), 0);
+            assert_eq!(dec.decode_ep(), 0);
+
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
     }
 }

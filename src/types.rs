@@ -196,11 +196,12 @@ pub enum PredMode {
     #[default]
     Intra = 3,
     Ibc = 4,
+    Isc = 5,
 }
 
 #[inline]
 pub const fn is_intra_like(pm: u8) -> bool {
-    pm == PredMode::Intra as u8 || pm == PredMode::Ibc as u8
+    pm == PredMode::Intra as u8 || pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8
 }
 
 #[inline]
@@ -350,6 +351,18 @@ pub struct Avs3Cfg {
     /* Milestone 7 Wave 3: AWP + Affine */
     pub awp_enable: bool,        // Angular Weighted Prediction
     pub affine_enable: bool,     // 4-Parameter Affine Motion Compensation
+
+    /* Milestone 8 Wave 1: CCSAO + BGC */
+    pub ccsao_enable: bool,      // Cross-Component Sample Adaptive Offset
+    pub bgc_enable: bool,        // Bi-directional Gradient Correction
+
+    /* Milestone 8 Wave 2: BIO + DMVR + OBMC */
+    pub bio_enable: bool,        // Bi-directional Optical Flow
+    pub dmvr_enable: bool,       // Decoder-side Motion Vector Refinement
+    pub obmc_enable: bool,       // Overlapped Block Motion Compensation
+
+    /* Milestone 8 Wave 3: ISC / SP (Ordinary String Submode) */
+    pub isc_enable: bool,        // Intra String Copy (Screen Content)
 }
 
 impl Default for Avs3Cfg {
@@ -413,6 +426,12 @@ impl Default for Avs3Cfg {
             smvd_enable: false,
             awp_enable: false,
             affine_enable: false,
+            ccsao_enable: false,
+            bgc_enable: false,
+            bio_enable: false,
+            dmvr_enable: false,
+            obmc_enable: false,
+            isc_enable: false,
         }
     }
 }
@@ -711,6 +730,59 @@ impl Default for EsaoPicParam {
 }
 
 #[derive(Debug, Clone)]
+pub struct CcsaoPicParam {
+    pub pic_enable: [bool; 2],            // [0] Cb, [1] Cr
+    pub lcu_ctrl: [bool; 2],              // [0] Cb, [1] Cr
+    pub set_num: [u8; 2],                 // 1..=4
+    pub mode: [[u8; 4]; 2],               // 0 = Band (Mode 0), 1 = Edge (Mode 1)
+    pub cand_idx: [[u8; 4]; 2],           // Band mode: 0..=8 (Table 125)
+    pub luma_band_minus1: [[u8; 4]; 2],   // Band mode: 0..=15 -> 1..=16
+    pub chroma_band_minus1: [[u8; 4]; 2], // Band mode: 0..=1  -> 1..=2
+    pub edge_type: [[u8; 4]; 2],          // Edge mode: 0..=3 (Table 126)
+    pub edge_band_idx: [[u8; 4]; 2],      // Edge mode: 0..=3
+    pub edge_thr_idx: [[u8; 4]; 2],       // Edge mode: 0..=7 -> thr = (idx+1)*2
+    pub offset: [[[i8; 32]; 4]; 2],       // [comp-1][set][class] in -15..=15
+    pub lcu_enable: [Vec<u8>; 2],         // [comp-1][lcu_idx]
+    pub lcu_set_idx: [Vec<u8>; 2],        // [comp-1][lcu_idx]
+}
+
+impl CcsaoPicParam {
+    /// Normative PictureCcsaoClassNum derivation (T/AI 109.2-2021 Sec 7.2.10).
+    #[inline]
+    pub fn class_num(&self, cidx: usize, set_idx: usize) -> usize {
+        if (self.mode[cidx][set_idx] & 1) != 0 {
+            let bidx = self.edge_band_idx[cidx][set_idx].min(3);
+            let band_num = if bidx <= 1 { bidx + 1 } else { bidx - 1 };
+            (band_num as usize) * 16
+        } else {
+            let luma_bands = (self.luma_band_minus1[cidx][set_idx].min(15) as usize) + 1;
+            let chroma_bands = (self.chroma_band_minus1[cidx][set_idx].min(1) as usize) + 1;
+            luma_bands * chroma_bands
+        }
+    }
+}
+
+impl Default for CcsaoPicParam {
+    fn default() -> Self {
+        Self {
+            pic_enable: [false; 2],
+            lcu_ctrl: [false; 2],
+            set_num: [1; 2],
+            mode: [[0; 4]; 2],
+            cand_idx: [[0; 4]; 2],
+            luma_band_minus1: [[0; 4]; 2],
+            chroma_band_minus1: [[0; 4]; 2],
+            edge_type: [[0; 4]; 2],
+            edge_band_idx: [[0; 4]; 2],
+            edge_thr_idx: [[0; 4]; 2],
+            offset: [[[0i8; 32]; 4]; 2],
+            lcu_enable: [Vec::new(), Vec::new()],
+            lcu_set_idx: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AlfPicParam {
     pub pic_enable: [bool; 3],
     pub is_ealf: bool,
@@ -796,6 +868,7 @@ pub struct Avs3PicHdr {
     /* Optional High Profile Picture-Level Flags */
     pub picture_weight_quant_enable_flag: u8,
     pub esao: EsaoPicParam,
+    pub ccsao: CcsaoPicParam,
     pub picture_alf_enable_flag: [u8; 3],
     pub alf: AlfPicParam,
     pub affine_subblock_size_flag: u8,
@@ -868,6 +941,7 @@ pub struct Avs3Pic {
     pub temporal_id: u8,
     pub pic_type: PicType,
     pub qp: i32,
+    pub cu_delta_qp_flag: u8,
     pub is_referenced: bool,
     pub is_output: bool,
     pub in_use: bool,
@@ -891,6 +965,9 @@ pub struct Avs3Pic {
     pub coded_flag: Vec<u8>, // 1 once 4x4 SCU is reconstructed
     pub affine_flag: Vec<u8>, // 1 if 4x4 SCU belongs to an Affine CU
     pub cu_pos_size: Vec<(u16, u16, u8, u8)>, // Per-4x4 SCU owning (cu_x, cu_y, cu_w, cu_h)
+    pub bgc_flag: Vec<u8>,    // Per-4x4 SCU BGC enable flag (0 | 1)
+    pub bgc_idx: Vec<u8>,     // Per-4x4 SCU BGC weight index (0 | 1)
+    pub isc_cbvp_ok: Vec<u8>, // Per-4x4 SCU ISC neighbor valid for IBC CBVP (Sec 9.5.6.4.2.1)
 }
 
 impl Avs3Pic {
@@ -955,6 +1032,7 @@ impl Avs3Pic {
             temporal_id: 0,
             pic_type: PicType::I,
             qp: 0,
+            cu_delta_qp_flag: 0,
             is_referenced: false,
             is_output: false,
             in_use: false,
@@ -974,6 +1052,9 @@ impl Avs3Pic {
             coded_flag: vec![0; n_scu],
             affine_flag: vec![0; n_scu],
             cu_pos_size: vec![(0, 0, 0, 0); n_scu],
+            bgc_flag: vec![0; n_scu],
+            bgc_idx: vec![0; n_scu],
+            isc_cbvp_ok: vec![0; n_scu],
         }
     }
 
@@ -995,6 +1076,9 @@ impl Avs3Pic {
         self.coded_flag.fill(0);
         self.affine_flag.fill(0);
         self.cu_pos_size.fill((0, 0, 0, 0));
+        self.bgc_flag.fill(0);
+        self.bgc_idx.fill(0);
+        self.isc_cbvp_ok.fill(0);
         self.y_u8_valid = false;
     }
 
@@ -1110,6 +1194,24 @@ impl Avs3Pic {
 }
 
 /* =========================================================================
+ * Intra String Copy (ISC) Ordinary String Part (Table 40, Sec 7.1.11 / 9.7.3)
+ * ========================================================================= */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IscPart {
+    pub match_type: u8,         // 1 = matched string, 0 = 4-pixel unmatched/mixed part
+    pub len: u16,               // StrLen: 4..=1024 (match_type == 1) or 4 (match_type == 0)
+    pub pixel_match: [u8; 4],   // isc_pixel_match_type[i][0..4] (0 | 1) when match_type == 0
+    pub sv_above: bool,         // isc_sv_above_flag (SV = (0, -1))
+    pub sv_recent: bool,        // isc_sv_recent_flag
+    pub sv_recent_idx: u8,      // isc_sv_recent_index (0..NumOfIntraHmvpCand-1)
+    pub sv: Mv,                 // Integer-pel string vector (sv_x, sv_y)
+    pub unmatched_y: [Pel; 4],  // isc_unmatched_pixel_y[i][0..4]
+    pub unmatched_cb: [Pel; 4], // isc_unmatched_pixel_cb[i][0..4] (even x,y when LumaChroma)
+    pub unmatched_cr: [Pel; 4], // isc_unmatched_pixel_cr[i][0..4] (even x,y when LumaChroma)
+}
+
+/* =========================================================================
  * Coding Unit Information
  * ========================================================================= */
 
@@ -1146,6 +1248,8 @@ pub struct CuInfo {
     pub umve_step_idx: u8, // 0..=4 (step_set=0) or 0..=7 (step_set=1)
     pub umve_dir_idx: u8,  // 0..=3
     pub smvd_flag: bool,   // Symmetric MVD flag (B-pic only)
+    pub bgc_flag: u8,      // Bi-directional Gradient Correction flag (0 | 1)
+    pub bgc_idx: u8,       // Bi-directional Gradient Correction index (0 | 1)
 
     /* AWP Parameters */
     pub awp_flag: bool,
@@ -1165,6 +1269,10 @@ pub struct CuInfo {
     pub bvp: Mv,           // Rounded BV predictor in 1/4-pel units
     pub cbvp_idx: u8,      // 0..=6
     pub abvr_idx: u8,      // 0 = 1-pel (AbvrIndex=0), 1 = 4-pel (AbvrIndex=2)
+
+    /* ISC (Ordinary String) Parameters — pool slice range keeps CuInfo Copy */
+    pub isc_parts_start: u32,
+    pub isc_parts_len: u16,
 
     /* Residual / Transform / QP */
     pub ctp_zero_flag: u8,
@@ -1207,6 +1315,8 @@ impl Default for CuInfo {
             umve_step_idx: 0,
             umve_dir_idx: 0,
             smvd_flag: false,
+            bgc_flag: 0,
+            bgc_idx: 0,
             awp_flag: false,
             awp_index: 0,
             awp_cand_idx: [0, 0],
@@ -1220,6 +1330,8 @@ impl Default for CuInfo {
             bvp: Mv::ZERO,
             cbvp_idx: 0,
             abvr_idx: 0,
+            isc_parts_start: 0,
+            isc_parts_len: 0,
             ctp_zero_flag: 0,
             cbf: [0; NUM_COMP],
             ist_tu_flag: 0,

@@ -57,6 +57,7 @@ Options:\n\
   --ist <0|1>          Implicit selection transform (default: 0)\n\
   --sbt <0|1>          Sub-block transform for inter CUs (default: 0)\n\
   --esao <0|1>         Enhanced Sample Adaptive Offset filter (default: 0)\n\
+  --ccsao <0|1>        Cross-Component Sample Adaptive Offset filter (default: 0)\n\
   --alf <0|1>          Adaptive Loop Filter (default: 0)\n\
   --ealf <0|1>         Enhanced Adaptive Loop Filter, implies --alf 1 (default: 0)\n\
   --hmvp <0..8>        HMVP candidate count (default: auto)\n\
@@ -64,11 +65,16 @@ Options:\n\
   --umve <0|1>         Ultimate Motion Vector Expression (default: 0)\n\
   --umve-step-set <0|1> UMVE step table: 0=5-step, 1=8-step (default: 0, scc: 1)\n\
   --smvd <0|1>         Symmetric Motion Vector Difference for B-frames (default: 0)\n\
+  --bgc <0|1>          Bi-directional Gradient Correction for Bi-Inter CUs (default: 0)\n\
+  --bio <0|1>          Bi-directional Optical Flow for B-frames (default: 0)\n\
+  --dmvr <0|1>         Decoder-side Motion Vector Refinement for B-frames (default: 0)\n\
+  --obmc <0|1>         Overlapped Block Motion Compensation for B-frames (default: 0)\n\
   --awp <0|1>          Angular Weighted Prediction for Inter Skip/Direct (default: 0)\n\
   --affine <0|1>       4-parameter Affine motion compensation (default: 0)\n\
   --rdoq <0|1>         Rate-Distortion Optimized Quantization (default: 0)\n\
   --ibc <0|1>          Intra Block Copy for screen content (default: 0, scc: 1)\n\
-  --intra-hmvp <0..12> Intra HMVP candidate count for IBC (default: 12 when IBC on)\n\
+  --isc <0|1>          Intra String Copy (Ordinary String) for screen content (default: 0, scc: 1)\n\
+  --intra-hmvp <0..12> Intra HMVP candidate count for IBC/ISC (default: 12 when IBC/ISC on)\n\
   --preset <name>      Preset: ultrafast|superfast|veryfast|fast|medium|slow|\n\
                                veryslow|placebo or zl-<name> (default: medium)\n\
   --tune <name>        Tune: default | zerolatency | scc | zl-scc (default: default)\n\
@@ -168,6 +174,7 @@ fn run() -> Result<(), String> {
     let mut opt_umve: Option<bool> = None;
     let mut opt_umve_step_set: Option<u8> = None;
     let mut opt_ibc: Option<bool> = None;
+    let mut opt_isc: Option<bool> = None;
     let mut opt_intra_hmvp: Option<usize> = None;
     let mut opt_crf: Option<f32> = None;
     let mut opt_cutree: Option<bool> = None;
@@ -180,6 +187,11 @@ fn run() -> Result<(), String> {
     let mut opt_ealf: Option<bool> = None;
     let mut opt_awp: Option<bool> = None;
     let mut opt_affine: Option<bool> = None;
+    let mut opt_ccsao: Option<bool> = None;
+    let mut opt_bgc: Option<bool> = None;
+    let mut opt_bio: Option<bool> = None;
+    let mut opt_dmvr: Option<bool> = None;
+    let mut opt_obmc: Option<bool> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -253,6 +265,7 @@ fn run() -> Result<(), String> {
             "--ist" => opt_ist = Some(parse_int_arg(val)? != 0),
             "--sbt" => opt_sbt = Some(parse_int_arg(val)? != 0),
             "--esao" => opt_esao = Some(parse_int_arg(val)? != 0),
+            "--ccsao" => opt_ccsao = Some(parse_int_arg(val)? != 0),
             "--alf" => opt_alf = Some(parse_int_arg(val)? != 0),
             "--ealf" => opt_ealf = Some(parse_int_arg(val)? != 0),
             "--md5" => opt_md5 = Some(parse_int_arg(val)? != 0),
@@ -309,8 +322,13 @@ fn run() -> Result<(), String> {
                 opt_umve_step_set = Some(v as u8);
             }
             "--ibc" => opt_ibc = Some(parse_int_arg(val)? != 0),
+            "--isc" => opt_isc = Some(parse_int_arg(val)? != 0),
             "--rdoq" => opt_rdoq = Some(parse_int_arg(val)? != 0),
             "--smvd" => opt_smvd = Some(parse_int_arg(val)? != 0),
+            "--bgc" => opt_bgc = Some(parse_int_arg(val)? != 0),
+            "--bio" => opt_bio = Some(parse_int_arg(val)? != 0),
+            "--dmvr" => opt_dmvr = Some(parse_int_arg(val)? != 0),
+            "--obmc" => opt_obmc = Some(parse_int_arg(val)? != 0),
             "--awp" => opt_awp = Some(parse_int_arg(val)? != 0),
             "--affine" => opt_affine = Some(parse_int_arg(val)? != 0),
             "--intra-hmvp" => {
@@ -402,12 +420,18 @@ fn run() -> Result<(), String> {
     }
     if let Some(v) = opt_ibc {
         cfg.ibc_enable = v;
-        if opt_intra_hmvp.is_none() {
-            cfg.num_intra_hmvp_cand = if v { AVS3_MAX_INTRA_HMVP_CAND } else { 0 };
-        }
+    }
+    if let Some(v) = opt_isc {
+        cfg.isc_enable = v;
     }
     if let Some(v) = opt_intra_hmvp {
         cfg.num_intra_hmvp_cand = v;
+    } else if opt_ibc.is_some() || opt_isc.is_some() {
+        cfg.num_intra_hmvp_cand = if cfg.ibc_enable || cfg.isc_enable {
+            AVS3_MAX_INTRA_HMVP_CAND
+        } else {
+            0
+        };
     }
     if let Some(v) = opt_rdoq {
         cfg.rdoq_enable = v;
@@ -439,6 +463,21 @@ fn run() -> Result<(), String> {
     if let Some(v) = opt_affine {
         cfg.affine_enable = v;
     }
+    if let Some(v) = opt_ccsao {
+        cfg.ccsao_enable = v;
+    }
+    if let Some(v) = opt_bgc {
+        cfg.bgc_enable = v;
+    }
+    if let Some(v) = opt_bio {
+        cfg.bio_enable = v;
+    }
+    if let Some(v) = opt_dmvr {
+        cfg.dmvr_enable = v;
+    }
+    if let Some(v) = opt_obmc {
+        cfg.obmc_enable = v;
+    }
     if let Some(crf_val) = opt_crf {
         if cfg.bitrate_kbps > 0 {
             return Err("--crf cannot be combined with --bitrate > 0".to_string());
@@ -456,6 +495,18 @@ fn run() -> Result<(), String> {
     cfg.low_delay = !(cfg.intra_period != 1 && cfg.gop_size > 1);
     if opt_smvd.is_none() && (cfg.low_delay || cfg.intra_period == 1) {
         cfg.smvd_enable = false;
+    }
+    if opt_bgc.is_none() && (cfg.low_delay || cfg.intra_period == 1) {
+        cfg.bgc_enable = false;
+    }
+    if opt_bio.is_none() && (cfg.low_delay || cfg.intra_period == 1) {
+        cfg.bio_enable = false;
+    }
+    if opt_dmvr.is_none() && (cfg.low_delay || cfg.intra_period == 1) {
+        cfg.dmvr_enable = false;
+    }
+    if opt_obmc.is_none() && (cfg.low_delay || cfg.intra_period == 1) {
+        cfg.obmc_enable = false;
     }
     if opt_awp.is_none() && cfg.intra_period == 1 {
         cfg.awp_enable = false;
@@ -560,7 +611,7 @@ fn run() -> Result<(), String> {
             format!("CQP={}", cfg.qp)
         };
         println!(
-            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={} smvd={} esao={} alf={} ealf={} awp={} affine={}",
+            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={}",
             cfg.width,
             cfg.height,
             sqh.bit_depth,
@@ -577,10 +628,17 @@ fn run() -> Result<(), String> {
             u8::from(cfg.rdoq_enable),
             u8::from(cfg.smvd_enable),
             u8::from(cfg.esao_enable),
+            u8::from(cfg.ccsao_enable),
             u8::from(cfg.alf_enable),
             u8::from(cfg.ealf_enable),
             u8::from(cfg.awp_enable),
-            u8::from(cfg.affine_enable)
+            u8::from(cfg.affine_enable),
+            u8::from(cfg.bgc_enable),
+            u8::from(cfg.bio_enable),
+            u8::from(cfg.dmvr_enable),
+            u8::from(cfg.obmc_enable),
+            u8::from(cfg.ibc_enable),
+            u8::from(cfg.isc_enable)
         );
     }
 

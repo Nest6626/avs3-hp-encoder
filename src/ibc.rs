@@ -62,6 +62,11 @@ impl IntraHmvpTable {
 
     /// Section 9.5.6.4.1, 9.5.6.4.4, and 9.5.6.7: Update Intra-HMVP after an IBC CU.
     pub fn update(&mut self, bv: Mv, x: usize, y: usize, w: usize, h: usize) {
+        self.update_with_size(bv, x, y, w * h);
+    }
+
+    /// Section 9.5.6.7: Update Intra-HMVP with explicit `size` (`w * h` for IBC, `StrLen` for ISC).
+    pub fn update_with_size(&mut self, bv: Mv, x: usize, y: usize, size: usize) {
         self.hbvp_not_empty = true;
         if self.max_cand == 0 {
             return;
@@ -71,7 +76,7 @@ impl IntraHmvpTable {
             bv,
             x,
             y,
-            size: w * h,
+            size,
             cnt: 0,
         };
 
@@ -163,36 +168,71 @@ pub fn derive_cbvp_all(
         }
     }
 
-    /* Section 9.5.6.4.2.1 Step 2b: Spatial IBC candidates A & B (I-picture, same LCU only) */
+    /* Section 9.5.6.4.2.1 Step 2b: Spatial IBC / ISC candidates A & B */
     let lcu = sqh.lcu_size;
     let mut cand_a: Option<Mv> = None;
     let mut cand_b: Option<Mv> = None;
 
-    if pic_type == PicType::I {
-        if x >= 8 {
-            let ax = x - 8;
-            let ay = y + (h >> 1);
-            if ax / lcu == x / lcu && ay < pic.coded_h {
-                let scu = (ay >> 2) * pic.scu_w + (ax >> 2);
-                if pic.coded_flag[scu] != 0
-                    && pic.patch_id[scu] == patch_id
-                    && pic.pred_mode[scu] == PredMode::Ibc as u8
-                {
-                    cand_a = Some(pic.bv[scu]);
-                }
+    /* Step 2b(1): I-picture, (x-8, y+h/2) same LCU, IBC or ISC */
+    if pic_type == PicType::I && x >= 8 {
+        let ax = x - 8;
+        let ay = y + (h >> 1);
+        if ax / lcu == x / lcu && ay < pic.coded_h {
+            let scu = (ay >> 2) * pic.scu_w + (ax >> 2);
+            let pm = pic.pred_mode[scu];
+            if pic.coded_flag[scu] != 0
+                && pic.patch_id[scu] == patch_id
+                && (pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8)
+            {
+                cand_a = Some(pic.bv[scu]);
             }
         }
-        if y >= 8 {
-            let bx = x + (w >> 1);
-            let by = y - 8;
-            if by / lcu == y / lcu && bx < pic.coded_w {
-                let scu = (by >> 2) * pic.scu_w + (bx >> 2);
-                if pic.coded_flag[scu] != 0
-                    && pic.patch_id[scu] == patch_id
-                    && pic.pred_mode[scu] == PredMode::Ibc as u8
-                {
-                    cand_b = Some(pic.bv[scu]);
-                }
+    }
+    /* Step 2b(2): fallback (x-4, y+h/2) reconstructed ISC with non-collinear/non-rect substring */
+    if cand_a.is_none() && x >= 4 {
+        let ax = x - 4;
+        let ay = y + (h >> 1);
+        if ay < pic.coded_h {
+            let scu = (ay >> 2) * pic.scu_w + (ax >> 2);
+            if pic.coded_flag[scu] != 0
+                && pic.patch_id[scu] == patch_id
+                && pic.pred_mode[scu] == PredMode::Isc as u8
+                && !pic.isc_cbvp_ok.is_empty()
+                && pic.isc_cbvp_ok[scu] != 0
+            {
+                cand_a = Some(pic.bv[scu]);
+            }
+        }
+    }
+
+    /* Step 2b(3): I-picture, (x+w/2, y-8) same LCU, IBC or ISC */
+    if pic_type == PicType::I && y >= 8 {
+        let bx = x + (w >> 1);
+        let by = y - 8;
+        if by / lcu == y / lcu && bx < pic.coded_w {
+            let scu = (by >> 2) * pic.scu_w + (bx >> 2);
+            let pm = pic.pred_mode[scu];
+            if pic.coded_flag[scu] != 0
+                && pic.patch_id[scu] == patch_id
+                && (pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8)
+            {
+                cand_b = Some(pic.bv[scu]);
+            }
+        }
+    }
+    /* Step 2b(4): fallback (x+w/2, y-4) reconstructed ISC with non-collinear/non-rect substring */
+    if cand_b.is_none() && y >= 4 {
+        let bx = x + (w >> 1);
+        let by = y - 4;
+        if bx < pic.coded_w {
+            let scu = (by >> 2) * pic.scu_w + (bx >> 2);
+            if pic.coded_flag[scu] != 0
+                && pic.patch_id[scu] == patch_id
+                && pic.pred_mode[scu] == PredMode::Isc as u8
+                && !pic.isc_cbvp_ok.is_empty()
+                && pic.isc_cbvp_ok[scu] != 0
+            {
+                cand_b = Some(pic.bv[scu]);
             }
         }
     }

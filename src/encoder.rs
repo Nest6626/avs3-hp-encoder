@@ -8,14 +8,14 @@ use std::collections::VecDeque;
 
 use crate::bitstream::Bitstream;
 use crate::cabac_syntax::{
-    awp_index_max_val, cabac_encode_cu, cabac_encode_intra_chroma_mode,
+    awp_index_max_val, cabac_encode_cu_with_isc, cabac_encode_intra_chroma_mode,
     cabac_encode_intra_luma_mode, cabac_encode_lcu_end, cabac_encode_lcu_hdr,
     cabac_encode_lcu_loop_filter_flags, cabac_encode_split, child_size_occur4, cudqp_on_node,
     get_allowed_splits, need_cons_pred_mode, sbt_dir, sbt_info_pack, sbt_is_enabled, sbt_pos,
     sbt_quad, smvd_apply_flag, CudqpState,
 };
 use crate::deblock::deblock_pic;
-use crate::loop_filter::{alf_encode_picture, esao_encode_picture};
+use crate::loop_filter::{alf_encode_picture, ccsao_encode_picture, esao_encode_picture};
 use crate::dpb::{
     dpb_build_rpl_ldp, dpb_build_rpl_rab, dpb_init, dpb_insert_pic, dpb_pop_output,
     dpb_take_free_slot, dpb_update_before_pic,
@@ -28,10 +28,16 @@ use crate::ibc::{
     derive_cbvp_all, ibc_encode_decode_bv, ibc_pred_chroma, ibc_pred_luma, ibc_search_cu,
     is_ibc_bv_valid, IntraHmvpTable,
 };
+use crate::isc::{
+    is_isc_cu_valid, isc_fill_scu_sv_map, isc_os_predict_cu, isc_os_search_cu_into,
+    isc_update_intra_hmvp, IscSearchScratch,
+};
 use crate::inter_mc::{
-    awp_blend_chroma, awp_blend_luma, awp_derive_weights_into, inter_pred_cu_scratch,
-    mc_affine_block, me_refine_bi_fast, me_search_smvd_fast, me_search_uni_fast,
-    mv_respects_max_ref_x, MeScratch,
+    apply_bgc_block, apply_bio_block, apply_obmc_block, awp_blend_chroma, awp_blend_luma,
+    awp_derive_weights_into, inter_pred_cu_scratch, mc_affine_block, mc_affine_block_bgc,
+    mc_chroma_uni_with_tmp, mc_dmvr_block, mc_luma_bio_grad, mc_luma_uni_with_tmp,
+    me_refine_bi_fast, me_search_smvd_fast, me_search_uni_fast, mv_respects_max_ref_x,
+    refs_dmvr_symmetric, refs_opposite_sides, MeScratch,
 };
 use crate::intra_pred::{
     chroma_mode_to_syntax, derive_mpm, get_chroma_ref, get_luma_ref, pred_chroma_with_ref,
@@ -43,9 +49,9 @@ use crate::mvp::{
     affine_amvr_shift, apply_umve_offset, awp_effective_index, check_affine_cand_memory_access,
     check_affine_memory_access, derive_affine_merge_cands, derive_affine_mvp,
     derive_affine_subblock_mvs, derive_awp_cand_list, derive_mvp, derive_mvp_with_amvr,
-    derive_skip_direct_cand_at, derive_skip_direct_cands, derive_umve_bases, derive_umve_cand,
-    resolve_awp_pair, store_cu_motion, store_cu_motion_affine, store_cu_motion_awp, AwpMotion,
-    HmvpTable, MotionCand,
+    derive_obmc_neighbor_motions, derive_skip_direct_cand_at, derive_skip_direct_cands,
+    derive_umve_bases, derive_umve_cand, resolve_awp_pair, store_cu_motion,
+    store_cu_motion_affine, store_cu_motion_awp, AwpMotion, HmvpTable, MotionCand, ObmcUniMotion,
 };
 use crate::preset::{resolve_threads, Preset, PresetParams};
 use crate::quant::{
@@ -57,8 +63,8 @@ use crate::tables::derive_chroma_qp;
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{
     clip3, clip_pel, is_inter_mode, is_intra_like, rounding_shift, AlfPicParam, Avs3Cfg,
-    Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, Dpb, EncStat,
-    EsaoPicParam, InterDir, Mv, Pel, PicType, PredMode, Res, SplitMode, TreeComp,
+    Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, CcsaoPicParam, Coeff, ConsPred, CuInfo, Dpb,
+    EncStat, EsaoPicParam, InterDir, IscPart, Mv, Pel, PicType, PredMode, Res, SplitMode, TreeComp,
     AVS3_MAX_LCU_SIZE, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_L,
     CHROMA_TSCPM_LT, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, INTRA_BI, INTRA_DC, INTRA_HOR,
     INTRA_PCM, INTRA_PLANE, INTRA_VER, NUM_INTRA_MODES,
@@ -464,6 +470,7 @@ struct PlanArena {
     cur_plan: Vec<PlanRec>,
     cur_plan_len: usize,
     best_plan: Vec<Vec<PlanRec>>,
+    isc_pool: Vec<IscPart>,
 }
 
 impl PlanArena {
@@ -474,6 +481,7 @@ impl PlanArena {
             best_plan: (0..MAX_PLAN_DEPTH)
                 .map(|_| vec![PlanRec::default(); MAX_PLAN_RECS])
                 .collect(),
+            isc_pool: Vec::with_capacity(256),
         }
     }
 }
@@ -504,6 +512,13 @@ struct EncScratch {
     awp_cand_y: Vec<Pel>,
     affine_mv_l0: Vec<[i32; 2]>,
     affine_mv_l1: Vec<[i32; 2]>,
+    bi_p0_y: Vec<Pel>,
+    bi_p1_y: Vec<Pel>,
+    bi_p0_u: Vec<Pel>,
+    bi_p1_u: Vec<Pel>,
+    bi_p0_v: Vec<Pel>,
+    bi_p1_v: Vec<Pel>,
+    isc_search: IscSearchScratch,
 }
 
 impl EncScratch {
@@ -536,6 +551,13 @@ impl EncScratch {
             awp_cand_y: vec![0; 5 * 64 * 64],
             affine_mv_l0: vec![[0; 2]; 32 * 32],
             affine_mv_l1: vec![[0; 2]; 32 * 32],
+            bi_p0_y: vec![0; max_y],
+            bi_p1_y: vec![0; max_y],
+            bi_p0_u: vec![0; max_c],
+            bi_p1_u: vec![0; max_c],
+            bi_p0_v: vec![0; max_c],
+            bi_p1_v: vec![0; max_c],
+            isc_search: IscSearchScratch::new(),
         }
     }
 }
@@ -545,6 +567,7 @@ impl EncScratch {
 struct PatchPlanBuf {
     recs: Vec<PlanRec>,
     lcu_ranges: Vec<(usize, usize)>,
+    isc_parts: Vec<IscPart>,
 }
 
 /// Per-worker reusable resources for deterministic multi-patch `std::thread::scope` execution.
@@ -621,6 +644,7 @@ struct EncCore {
     arena: PlanArena,
     scratch: EncScratch,
     replay_pic: Option<Avs3Pic>,
+    ccsao_dbf_pic: Option<Avs3Pic>,
     st_patch_plans: Vec<PatchPlanBuf>,
     workers: Vec<PatchWorker>,
 }
@@ -684,6 +708,9 @@ fn clear_scu_region(pic: &mut Avs3Pic, x0: usize, y0: usize, w: usize, h: usize)
             pic.coded_flag[idx] = 0;
             pic.cu_id[idx] = 0;
             pic.affine_flag[idx] = 0;
+            pic.bgc_flag[idx] = 0;
+            pic.bgc_idx[idx] = 0;
+            pic.isc_cbvp_ok[idx] = 0;
             pic.cu_pos_size[idx] = (0, 0, 0, 0);
         }
     }
@@ -800,6 +827,702 @@ fn derive_cu_qps(
 
     cu.qp_cb = derive_chroma_qp(cu.qp_y, fw.ph.chroma_quant_param_delta_cb as i32, bd);
     cu.qp_cr = derive_chroma_qp(cu.qp_y, fw.ph.chroma_quant_param_delta_cr as i32, bd);
+}
+
+#[inline]
+fn avg_bi_strided(
+    p0: &[Pel],
+    s0: usize,
+    p1: &[Pel],
+    s1: usize,
+    dst: &mut [Pel],
+    dst_stride: usize,
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        let r0 = j * s0;
+        let r1 = j * s1;
+        let rd = j * dst_stride;
+        for i in 0..w {
+            dst[rd + i] = ((u32::from(p0[r0 + i]) + u32::from(p1[r1 + i]) + 1) >> 1) as Pel;
+        }
+    }
+}
+
+/// Normative Inter prediction (T/AI 109.2-2021 Sections 9.8.1–9.8.4) for non-Affine,
+/// non-AWP, non-Chroma-only CUs:
+///   1. Sample & gradient generation: DMVR (`9.8.2.4`, incl. per-subblock `SbTMVP`) or regular MC (`9.8.2.2`) + BIO gradients (`9.8.2.5.3`)
+///   2. Synthesis: BIO (`9.8.3.2`, incl. per-subblock `SbTMVP`), OBMC (`9.8.3.5` + `9.5.7.11`), or standard average (`9.8.3.3`)
+///   3. Refinement: BGC (`9.8.4.2`) on Bi-pred CUs.
+fn inter_pred_cu_normative(
+    fw: &FrameWork<'_>,
+    rec_pic: &Avs3Pic,
+    cu: &CuInfo,
+    has_chroma: bool,
+    scratch: &mut EncScratch,
+) {
+    let sqh = fw.sqh;
+    let bd = sqh.bit_depth;
+    let x = cu.x;
+    let y = cu.y;
+    let w = cu.w;
+    let h = cu.h;
+    let cw = w >> 1;
+    let ch = h >> 1;
+    let area_y = w * h;
+    let area_c = cw * ch;
+
+    /* Zero-overhead fast path when BIO, DMVR, and OBMC are all disabled */
+    if sqh.bio_enable_flag == 0 && sqh.dmvr_enable_flag == 0 && sqh.obmc_enable_flag == 0 {
+        inter_pred_cu_scratch(
+            fw.dpb,
+            cu,
+            bd,
+            Some((&mut scratch.pred_y[..area_y], w)),
+            if has_chroma {
+                Some((&mut scratch.pred_u[..area_c], cw))
+            } else {
+                None
+            },
+            if has_chroma {
+                Some((&mut scratch.pred_v[..area_c], cw))
+            } else {
+                None
+            },
+            &mut scratch.me,
+        );
+        return;
+    }
+
+    /* Case A: SbTMVP (Sec 9.8.2.1 p.324 per-subblock DMVR + Sec 9.8.3.1 Case 4 per-subblock BIO) */
+    if cu.sbtmvp_flag != 0 {
+        let sw = w >> 1;
+        let sh = h >> 1;
+        let scw = cw >> 1;
+        let sch = ch >> 1;
+        let s_area_y = sw * sh;
+        let s_area_c = scw * sch;
+
+        for s in 0..4usize {
+            let sx = x + (s & 1) * sw;
+            let sy = y + (s >> 1) * sh;
+            let dst_y_off = (s >> 1) * sh * w + (s & 1) * sw;
+            let dst_c_off = (s >> 1) * sch * cw + (s & 1) * scw;
+            let r0 = cu.sub_ref_idx[s][0];
+            let r1 = cu.sub_ref_idx[s][1];
+            let mv0 = cu.sub_mv[s][0];
+            let mv1 = cu.sub_mv[s][1];
+
+            if r0 >= 0 && r1 >= 0 {
+                let ref0 = fw.dpb.ref_pic(0, r0 as usize).expect("sbtmvp ref0");
+                let ref1 = fw.dpb.ref_pic(1, r1 as usize).expect("sbtmvp ref1");
+                let dmvr_on = sqh.dmvr_enable_flag != 0
+                    && refs_dmvr_symmetric(ref0.poi, ref1.poi, rec_pic.poi)
+                    && !(ref0.poi == ref1.poi && mv0 == mv1);
+                let bio_on = sqh.bio_enable_flag != 0
+                    && refs_opposite_sides(ref0.poi, ref1.poi, rec_pic.poi);
+
+                if dmvr_on {
+                    let grads = if bio_on {
+                        Some((
+                            &mut scratch.me.grad_x0[..s_area_y],
+                            &mut scratch.me.grad_y0[..s_area_y],
+                            &mut scratch.me.grad_x1[..s_area_y],
+                            &mut scratch.me.grad_y1[..s_area_y],
+                            sw,
+                        ))
+                    } else {
+                        None
+                    };
+                    mc_dmvr_block(
+                        ref0,
+                        ref1,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        mv0,
+                        mv1,
+                        bd,
+                        Some((&mut scratch.bi_p0_y[..s_area_y], sw)),
+                        Some((&mut scratch.bi_p1_y[..s_area_y], sw)),
+                        if has_chroma {
+                            Some((&mut scratch.bi_p0_u[..s_area_c], scw))
+                        } else {
+                            None
+                        },
+                        if has_chroma {
+                            Some((&mut scratch.bi_p1_u[..s_area_c], scw))
+                        } else {
+                            None
+                        },
+                        if has_chroma {
+                            Some((&mut scratch.bi_p0_v[..s_area_c], scw))
+                        } else {
+                            None
+                        },
+                        if has_chroma {
+                            Some((&mut scratch.bi_p1_v[..s_area_c], scw))
+                        } else {
+                            None
+                        },
+                        grads,
+                        &mut scratch.me.tmp_mc,
+                    );
+                } else {
+                    mc_luma_uni_with_tmp(
+                        ref0,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        mv0,
+                        bd,
+                        &mut scratch.bi_p0_y[..s_area_y],
+                        sw,
+                        &mut scratch.me.tmp_mc,
+                    );
+                    mc_luma_uni_with_tmp(
+                        ref1,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        mv1,
+                        bd,
+                        &mut scratch.bi_p1_y[..s_area_y],
+                        sw,
+                        &mut scratch.me.tmp_mc,
+                    );
+                    if bio_on {
+                        mc_luma_bio_grad(
+                            ref0,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            mv0,
+                            &mut scratch.me.grad_x0[..s_area_y],
+                            &mut scratch.me.grad_y0[..s_area_y],
+                            sw,
+                            &mut scratch.me.tmp_mc,
+                        );
+                        mc_luma_bio_grad(
+                            ref1,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            mv1,
+                            &mut scratch.me.grad_x1[..s_area_y],
+                            &mut scratch.me.grad_y1[..s_area_y],
+                            sw,
+                            &mut scratch.me.tmp_mc,
+                        );
+                    }
+                    if has_chroma {
+                        mc_chroma_uni_with_tmp(
+                            ref0,
+                            COMP_U,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            mv0,
+                            bd,
+                            &mut scratch.bi_p0_u[..s_area_c],
+                            scw,
+                            &mut scratch.me.tmp_mc,
+                        );
+                        mc_chroma_uni_with_tmp(
+                            ref1,
+                            COMP_U,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            mv1,
+                            bd,
+                            &mut scratch.bi_p1_u[..s_area_c],
+                            scw,
+                            &mut scratch.me.tmp_mc,
+                        );
+                        mc_chroma_uni_with_tmp(
+                            ref0,
+                            COMP_V,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            mv0,
+                            bd,
+                            &mut scratch.bi_p0_v[..s_area_c],
+                            scw,
+                            &mut scratch.me.tmp_mc,
+                        );
+                        mc_chroma_uni_with_tmp(
+                            ref1,
+                            COMP_V,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            mv1,
+                            bd,
+                            &mut scratch.bi_p1_v[..s_area_c],
+                            scw,
+                            &mut scratch.me.tmp_mc,
+                        );
+                    }
+                }
+
+                if bio_on {
+                    apply_bio_block(
+                        &scratch.bi_p0_y[..s_area_y],
+                        sw,
+                        &scratch.bi_p1_y[..s_area_y],
+                        sw,
+                        &scratch.me.grad_x0[..s_area_y],
+                        &scratch.me.grad_y0[..s_area_y],
+                        &scratch.me.grad_x1[..s_area_y],
+                        &scratch.me.grad_y1[..s_area_y],
+                        sw,
+                        &mut scratch.pred_y[dst_y_off..],
+                        w,
+                        sw,
+                        sh,
+                        bd,
+                    );
+                } else {
+                    avg_bi_strided(
+                        &scratch.bi_p0_y[..s_area_y],
+                        sw,
+                        &scratch.bi_p1_y[..s_area_y],
+                        sw,
+                        &mut scratch.pred_y[dst_y_off..],
+                        w,
+                        sw,
+                        sh,
+                    );
+                }
+                if has_chroma {
+                    avg_bi_strided(
+                        &scratch.bi_p0_u[..s_area_c],
+                        scw,
+                        &scratch.bi_p1_u[..s_area_c],
+                        scw,
+                        &mut scratch.pred_u[dst_c_off..],
+                        cw,
+                        scw,
+                        sch,
+                    );
+                    avg_bi_strided(
+                        &scratch.bi_p0_v[..s_area_c],
+                        scw,
+                        &scratch.bi_p1_v[..s_area_c],
+                        scw,
+                        &mut scratch.pred_v[dst_c_off..],
+                        cw,
+                        scw,
+                        sch,
+                    );
+                }
+            } else {
+                let (list, ridx, mv) = if r1 >= 0 {
+                    (1usize, r1 as usize, mv1)
+                } else {
+                    (0usize, r0.max(0) as usize, mv0)
+                };
+                let ref_pic = fw.dpb.ref_pic(list, ridx).expect("sbtmvp uni ref");
+                mc_luma_uni_with_tmp(
+                    ref_pic,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    mv,
+                    bd,
+                    &mut scratch.pred_y[dst_y_off..],
+                    w,
+                    &mut scratch.me.tmp_mc,
+                );
+                if has_chroma {
+                    mc_chroma_uni_with_tmp(
+                        ref_pic,
+                        COMP_U,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        mv,
+                        bd,
+                        &mut scratch.pred_u[dst_c_off..],
+                        cw,
+                        &mut scratch.me.tmp_mc,
+                    );
+                    mc_chroma_uni_with_tmp(
+                        ref_pic,
+                        COMP_V,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        mv,
+                        bd,
+                        &mut scratch.pred_v[dst_c_off..],
+                        cw,
+                        &mut scratch.me.tmp_mc,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    /* Case B: Regular Non-SbTMVP CU (Skip / Direct / UMVE / Inter / SMVD) */
+    if cu.inter_dir == InterDir::Bi {
+        let ref0 = fw.dpb.ref_pic(0, cu.ref_idx[0] as usize).expect("bi ref0");
+        let ref1 = fw.dpb.ref_pic(1, cu.ref_idx[1] as usize).expect("bi ref1");
+
+        /* Sec 9.8.2.1 p.325: DMVR gating */
+        let dmvr_on = sqh.dmvr_enable_flag != 0
+            && (cu.pred_mode == PredMode::Skip || cu.pred_mode == PredMode::Direct)
+            && cu.umve_flag == 0
+            && w >= 8
+            && h >= 8
+            && refs_dmvr_symmetric(ref0.poi, ref1.poi, rec_pic.poi)
+            && !(ref0.poi == ref1.poi && cu.mv[0] == cu.mv[1]);
+
+        /* Sec 9.8.3.1 p.349: BIO gating (amvr_idx == 0 and opposite-side refs) */
+        let bio_on = sqh.bio_enable_flag != 0
+            && cu.amvr_idx == 0
+            && refs_opposite_sides(ref0.poi, ref1.poi, rec_pic.poi);
+
+        if !dmvr_on && !bio_on {
+            inter_pred_cu_scratch(
+                fw.dpb,
+                cu,
+                bd,
+                Some((&mut scratch.pred_y[..area_y], w)),
+                if has_chroma {
+                    Some((&mut scratch.pred_u[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.pred_v[..area_c], cw))
+                } else {
+                    None
+                },
+                &mut scratch.me,
+            );
+            return;
+        }
+
+        /* Step 1: Sample & gradient generation */
+        if dmvr_on {
+            let grads = if bio_on {
+                Some((
+                    &mut scratch.me.grad_x0[..area_y],
+                    &mut scratch.me.grad_y0[..area_y],
+                    &mut scratch.me.grad_x1[..area_y],
+                    &mut scratch.me.grad_y1[..area_y],
+                    w,
+                ))
+            } else {
+                None
+            };
+            mc_dmvr_block(
+                ref0,
+                ref1,
+                x,
+                y,
+                w,
+                h,
+                cu.mv[0],
+                cu.mv[1],
+                bd,
+                Some((&mut scratch.bi_p0_y[..area_y], w)),
+                Some((&mut scratch.bi_p1_y[..area_y], w)),
+                if has_chroma {
+                    Some((&mut scratch.bi_p0_u[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.bi_p1_u[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.bi_p0_v[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.bi_p1_v[..area_c], cw))
+                } else {
+                    None
+                },
+                grads,
+                &mut scratch.me.tmp_mc,
+            );
+        } else {
+            mc_luma_uni_with_tmp(
+                ref0,
+                x,
+                y,
+                w,
+                h,
+                cu.mv[0],
+                bd,
+                &mut scratch.bi_p0_y[..area_y],
+                w,
+                &mut scratch.me.tmp_mc,
+            );
+            mc_luma_uni_with_tmp(
+                ref1,
+                x,
+                y,
+                w,
+                h,
+                cu.mv[1],
+                bd,
+                &mut scratch.bi_p1_y[..area_y],
+                w,
+                &mut scratch.me.tmp_mc,
+            );
+            if bio_on {
+                mc_luma_bio_grad(
+                    ref0,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cu.mv[0],
+                    &mut scratch.me.grad_x0[..area_y],
+                    &mut scratch.me.grad_y0[..area_y],
+                    w,
+                    &mut scratch.me.tmp_mc,
+                );
+                mc_luma_bio_grad(
+                    ref1,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cu.mv[1],
+                    &mut scratch.me.grad_x1[..area_y],
+                    &mut scratch.me.grad_y1[..area_y],
+                    w,
+                    &mut scratch.me.tmp_mc,
+                );
+            }
+            if has_chroma {
+                mc_chroma_uni_with_tmp(
+                    ref0,
+                    COMP_U,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cu.mv[0],
+                    bd,
+                    &mut scratch.bi_p0_u[..area_c],
+                    cw,
+                    &mut scratch.me.tmp_mc,
+                );
+                mc_chroma_uni_with_tmp(
+                    ref1,
+                    COMP_U,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cu.mv[1],
+                    bd,
+                    &mut scratch.bi_p1_u[..area_c],
+                    cw,
+                    &mut scratch.me.tmp_mc,
+                );
+                mc_chroma_uni_with_tmp(
+                    ref0,
+                    COMP_V,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cu.mv[0],
+                    bd,
+                    &mut scratch.bi_p0_v[..area_c],
+                    cw,
+                    &mut scratch.me.tmp_mc,
+                );
+                mc_chroma_uni_with_tmp(
+                    ref1,
+                    COMP_V,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cu.mv[1],
+                    bd,
+                    &mut scratch.bi_p1_v[..area_c],
+                    cw,
+                    &mut scratch.me.tmp_mc,
+                );
+            }
+        }
+
+        /* Step 2: Synthesis (BIO on luma if bio_on, standard avg otherwise; chroma always avg) */
+        if bio_on {
+            apply_bio_block(
+                &scratch.bi_p0_y[..area_y],
+                w,
+                &scratch.bi_p1_y[..area_y],
+                w,
+                &scratch.me.grad_x0[..area_y],
+                &scratch.me.grad_y0[..area_y],
+                &scratch.me.grad_x1[..area_y],
+                &scratch.me.grad_y1[..area_y],
+                w,
+                &mut scratch.pred_y[..area_y],
+                w,
+                w,
+                h,
+                bd,
+            );
+        } else {
+            avg_bi_strided(
+                &scratch.bi_p0_y[..area_y],
+                w,
+                &scratch.bi_p1_y[..area_y],
+                w,
+                &mut scratch.pred_y[..area_y],
+                w,
+                w,
+                h,
+            );
+        }
+        if has_chroma {
+            avg_bi_strided(
+                &scratch.bi_p0_u[..area_c],
+                cw,
+                &scratch.bi_p1_u[..area_c],
+                cw,
+                &mut scratch.pred_u[..area_c],
+                cw,
+                cw,
+                ch,
+            );
+            avg_bi_strided(
+                &scratch.bi_p0_v[..area_c],
+                cw,
+                &scratch.bi_p1_v[..area_c],
+                cw,
+                &mut scratch.pred_v[..area_c],
+                cw,
+                cw,
+                ch,
+            );
+        }
+
+        /* Step 3: BGC refinement on top of PredMatrixComb (Sec 9.8.4.1–2) */
+        if cu.bgc_flag != 0 {
+            let bidx = cu.bgc_idx & 1;
+            apply_bgc_block(
+                &scratch.bi_p0_y[..area_y],
+                &scratch.bi_p1_y[..area_y],
+                &mut scratch.pred_y[..area_y],
+                w,
+                h,
+                bidx,
+                bd,
+            );
+            if has_chroma {
+                apply_bgc_block(
+                    &scratch.bi_p0_u[..area_c],
+                    &scratch.bi_p1_u[..area_c],
+                    &mut scratch.pred_u[..area_c],
+                    cw,
+                    ch,
+                    bidx,
+                    bd,
+                );
+                apply_bgc_block(
+                    &scratch.bi_p0_v[..area_c],
+                    &scratch.bi_p1_v[..area_c],
+                    &mut scratch.pred_v[..area_c],
+                    cw,
+                    ch,
+                    bidx,
+                    bd,
+                );
+            }
+        }
+        return;
+    }
+
+    /* Uni-directional L0 / L1: Regular MC + optional OBMC (Sec 9.8.3.1 p.349 + 9.5.7.11 + 9.8.3.5) */
+    inter_pred_cu_scratch(
+        fw.dpb,
+        cu,
+        bd,
+        Some((&mut scratch.pred_y[..area_y], w)),
+        if has_chroma {
+            Some((&mut scratch.pred_u[..area_c], cw))
+        } else {
+            None
+        },
+        if has_chroma {
+            Some((&mut scratch.pred_v[..area_c], cw))
+        } else {
+            None
+        },
+        &mut scratch.me,
+    );
+
+    if sqh.obmc_enable_flag != 0 && fw.ph.pic_type == PicType::B && area_y >= 64 {
+        let mut top_m = [ObmcUniMotion::INVALID; 32];
+        let mut left_m = [ObmcUniMotion::INVALID; 32];
+        let nw = w >> 2;
+        let nh = h >> 2;
+        derive_obmc_neighbor_motions(
+            rec_pic,
+            fw.dpb,
+            x,
+            y,
+            w,
+            h,
+            fw.patch_id,
+            &mut top_m[..nw],
+            &mut left_m[..nh],
+        );
+        apply_obmc_block(
+            fw.dpb,
+            x,
+            y,
+            w,
+            h,
+            fw.ph.picture_obmc_blending_set_index,
+            &top_m[..nw],
+            &left_m[..nh],
+            bd,
+            Some((&mut scratch.pred_y[..area_y], w)),
+            if has_chroma {
+                Some((&mut scratch.pred_u[..area_c], cw))
+            } else {
+                None
+            },
+            if has_chroma {
+                Some((&mut scratch.pred_v[..area_c], cw))
+            } else {
+                None
+            },
+            &mut scratch.me,
+        );
+    }
 }
 
 /* =========================================================================
@@ -1155,6 +1878,7 @@ fn calc_cudqp_delta(
  * Used identically for both RDO replay and final bitstream commit!
  * ========================================================================= */
 
+#[allow(clippy::too_many_arguments)]
 fn encode_and_commit_cu(
     fw: &FrameWork<'_>,
     ae: &mut MaecEncoder,
@@ -1162,6 +1886,7 @@ fn encode_and_commit_cu(
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
     cu_in: &CuInfo,
+    isc_pool: &[IscPart],
 ) -> u64 {
     let sqh = fw.sqh;
     let bd = sqh.bit_depth;
@@ -1196,11 +1921,13 @@ fn encode_and_commit_cu(
         cu.smvd_flag = false;
         cu.awp_flag = false;
         cu.affine_flag = false;
+        cu.bgc_flag = 0;
+        cu.bgc_idx = 0;
 
         if is_intra {
             cu.pred_mode = PredMode::Intra;
-            /* Section 7.2.4 p.144: PriorCuMode == 2 (IBC) -> DM luma mode is Intra_Luma_DC */
-            let dm_luma = if br_pm == PredMode::Ibc as u8 {
+            /* Section 7.2.4 p.144: PriorCuMode == 2 (IBC / ISC) -> DM luma mode is Intra_Luma_DC */
+            let dm_luma = if br_pm == PredMode::Ibc as u8 || br_pm == PredMode::Isc as u8 {
                 INTRA_DC
             } else {
                 rec_pic.intra_mode[br_scu]
@@ -1358,7 +2085,7 @@ fn encode_and_commit_cu(
         sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
         sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
 
-        cabac_encode_cu(
+        cabac_encode_cu_with_isc(
             ae,
             sqh,
             fw.ph,
@@ -1379,6 +2106,7 @@ fn encode_and_commit_cu(
             },
             Some(&mut state.cudqp),
             false,
+            None,
         );
         return sse_total;
     }
@@ -1405,6 +2133,8 @@ fn encode_and_commit_cu(
         cu.umve_flag = 0;
         cu.amvr_idx = 0;
         cu.smvd_flag = false;
+        cu.bgc_flag = 0;
+        cu.bgc_idx = 0;
         cu.mpm = derive_mpm(rec_pic, x, y, fw.patch_id);
 
         let luma_ref = get_luma_ref(rec_pic, x, y, w, h, fw.patch_id);
@@ -1615,7 +2345,8 @@ fn encode_and_commit_cu(
         cu.ist_tu_flag = 0;
         cu.umve_flag = 0;
         cu.amvr_idx = 0;
-        cu.smvd_flag = false;
+        cu.bgc_flag = 0;
+        cu.bgc_idx = 0;
 
         let (cbvps, use_pred) = derive_cbvp_all(
             &state.intra_hmvp,
@@ -1828,6 +2559,69 @@ fn encode_and_commit_cu(
         if has_chroma && cu.cbf == [0, 0, 0] {
             cu.ctp_zero_flag = 1;
         }
+    } else if cu.pred_mode == PredMode::Isc {
+        /* Section 7.1.11 / 9.5.6.5 / 9.7.3: Intra String Copy (ISC) Ordinary String (no residual) */
+        cu.ctp_zero_flag = 0;
+        cu.cbf = [0, 0, 0];
+        cu.sbtmvp_flag = 0;
+        cu.smvd_flag = false;
+        cu.awp_flag = false;
+        cu.affine_flag = false;
+        cu.sbt_info = 0;
+        cu.ist_tu_flag = 0;
+        cu.umve_flag = 0;
+        cu.amvr_idx = 0;
+        cu.bgc_flag = 0;
+        cu.bgc_idx = 0;
+
+        let p0 = cu.isc_parts_start as usize;
+        let plen = cu.isc_parts_len as usize;
+        let parts = &isc_pool[p0..p0 + plen];
+        debug_assert!(is_isc_cu_valid(
+            sqh,
+            rec_pic,
+            fw.pht,
+            &state.intra_hmvp,
+            x,
+            y,
+            w,
+            h,
+            fw.patch_id,
+            parts
+        ));
+
+        isc_os_predict_cu(
+            rec_pic,
+            x,
+            y,
+            w,
+            h,
+            parts,
+            &mut scratch.rec_y[..area_y],
+            w,
+            if has_chroma {
+                Some((&mut scratch.rec_u[..area_c], cw))
+            } else {
+                None
+            },
+            if has_chroma {
+                Some((&mut scratch.rec_v[..area_c], cw))
+            } else {
+                None
+            },
+        );
+
+        write_y_block(rec_pic, x, y, w, h, &scratch.rec_y[..area_y], w);
+        sse_total += sse(orig_y, fw.orig_pic.stride_y, &scratch.rec_y[..area_y], w, w, h);
+
+        if has_chroma {
+            let orig_u = &fw.orig_pic.u_buf[fw.orig_pic.c_offset(cx as isize, cy as isize)..];
+            let orig_v = &fw.orig_pic.v_buf[fw.orig_pic.c_offset(cx as isize, cy as isize)..];
+            write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
+            write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
+            sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
+            sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+        }
     } else {
         /* Inter / Skip / Direct (including Enhanced UMVE, AMVR, SMVD, AWP & Affine) */
         if cu.pred_mode == PredMode::Skip || cu.pred_mode == PredMode::Direct {
@@ -1837,6 +2631,8 @@ fn encode_and_commit_cu(
                 cu.umve_flag = 0;
                 cu.affine_flag = false;
                 cu.sbtmvp_flag = 0;
+                cu.bgc_flag = 0;
+                cu.bgc_idx = 0;
                 let awp_cands = derive_awp_cand_list(
                     sqh,
                     fw.ph,
@@ -1964,6 +2760,16 @@ fn encode_and_commit_cu(
                 let cand = aff_cands[(cu.affine_cand_idx as usize).min(4)];
                 cu.inter_dir = cand.inter_dir;
                 cu.ref_idx = cand.ref_idx;
+                cu.bgc_flag = if sqh.bgc_enable_flag != 0 && cand.inter_dir == InterDir::Bi {
+                    cand.bgc_flag
+                } else {
+                    0
+                };
+                cu.bgc_idx = if cu.bgc_flag != 0 {
+                    cand.bgc_idx & 1
+                } else {
+                    0
+                };
                 let sub_size =
                     if cand.inter_dir == InterDir::Bi || fw.ph.affine_subblock_size_flag != 0 {
                         8usize
@@ -1991,7 +2797,7 @@ fn encode_and_commit_cu(
                         &mut scratch.affine_mv_l1[..n_sb],
                     );
                 }
-                mc_affine_block(
+                mc_affine_block_bgc(
                     fw.dpb,
                     x,
                     y,
@@ -2002,6 +2808,11 @@ fn encode_and_commit_cu(
                     sub_size,
                     &scratch.affine_mv_l0[..n_sb],
                     &scratch.affine_mv_l1[..n_sb],
+                    if cu.bgc_flag != 0 {
+                        Some(cu.bgc_idx)
+                    } else {
+                        None
+                    },
                     bd,
                     Some((&mut scratch.pred_y[..area_y], w)),
                     if has_chroma {
@@ -2054,27 +2865,24 @@ fn encode_and_commit_cu(
                 cu.inter_dir = cand.inter_dir;
                 cu.ref_idx = cand.ref_idx;
                 cu.mv = cand.mv;
+                cu.bgc_flag = if sqh.bgc_enable_flag != 0
+                    && !cand.is_sbtmvp
+                    && cand.inter_dir == InterDir::Bi
+                {
+                    cand.bgc_flag
+                } else {
+                    0
+                };
+                cu.bgc_idx = if cu.bgc_flag != 0 {
+                    cand.bgc_idx & 1
+                } else {
+                    0
+                };
                 if cand.is_sbtmvp {
                     cu.sub_ref_idx = cand.sub_ref_idx;
                     cu.sub_mv = cand.sub_mv;
                 }
-                inter_pred_cu_scratch(
-                    fw.dpb,
-                    &cu,
-                    bd,
-                    Some((&mut scratch.pred_y[..area_y], w)),
-                    if has_chroma {
-                        Some((&mut scratch.pred_u[..area_c], cw))
-                    } else {
-                        None
-                    },
-                    if has_chroma {
-                        Some((&mut scratch.pred_v[..area_c], cw))
-                    } else {
-                        None
-                    },
-                    &mut scratch.me,
-                );
+                inter_pred_cu_normative(fw, rec_pic, &cu, has_chroma, scratch);
             }
         } else if cu.affine_flag {
             /* PredMode::Inter + Affine 4-parameter AMVP (Sec 9.5.7.6.3 & 9.5.7.7.3) */
@@ -2179,7 +2987,16 @@ fn encode_and_commit_cu(
                 cu.affine_mvd[1] = [[0; 2]; 2];
             }
 
-            mc_affine_block(
+            if sqh.bgc_enable_flag == 0 || cu.inter_dir != InterDir::Bi || area_y < 256 {
+                cu.bgc_flag = 0;
+                cu.bgc_idx = 0;
+            } else if cu.bgc_flag == 0 {
+                cu.bgc_idx = 0;
+            } else {
+                cu.bgc_idx &= 1;
+            }
+
+            mc_affine_block_bgc(
                 fw.dpb,
                 x,
                 y,
@@ -2190,6 +3007,11 @@ fn encode_and_commit_cu(
                 sub_size,
                 &scratch.affine_mv_l0[..n_sb],
                 &scratch.affine_mv_l1[..n_sb],
+                if cu.bgc_flag != 0 {
+                    Some(cu.bgc_idx)
+                } else {
+                    None
+                },
                 bd,
                 Some((&mut scratch.pred_y[..area_y], w)),
                 if has_chroma {
@@ -2223,6 +3045,14 @@ fn encode_and_commit_cu(
                 && smvd_apply_flag(fw.ph)
                 && cu.inter_dir == InterDir::Bi;
             cu.smvd_flag = use_smvd;
+            if sqh.bgc_enable_flag == 0 || cu.inter_dir != InterDir::Bi || area_y < 256 {
+                cu.bgc_flag = 0;
+                cu.bgc_idx = 0;
+            } else if cu.bgc_flag == 0 {
+                cu.bgc_idx = 0;
+            } else {
+                cu.bgc_idx &= 1;
+            }
 
             if use_smvd {
                 cu.ref_idx = [0, 0];
@@ -2342,23 +3172,7 @@ fn encode_and_commit_cu(
                     cu.mvp[1] = Mv::ZERO;
                 }
             }
-            inter_pred_cu_scratch(
-                fw.dpb,
-                &cu,
-                bd,
-                Some((&mut scratch.pred_y[..area_y], w)),
-                if has_chroma {
-                    Some((&mut scratch.pred_u[..area_c], cw))
-                } else {
-                    None
-                },
-                if has_chroma {
-                    Some((&mut scratch.pred_v[..area_c], cw))
-                } else {
-                    None
-                },
-                &mut scratch.me,
-            );
+            inter_pred_cu_normative(fw, rec_pic, &cu, has_chroma, scratch);
         }
 
         let force_zero_res =
@@ -2631,7 +3445,14 @@ fn encode_and_commit_cu(
     }
 
     /* Encode CU syntax + SRCC before marking current CU's own SCUs coded */
-    cabac_encode_cu(
+    let isc_parts_opt = if cu.pred_mode == PredMode::Isc {
+        let p0 = cu.isc_parts_start as usize;
+        let plen = cu.isc_parts_len as usize;
+        Some(&isc_pool[p0..p0 + plen])
+    } else {
+        None
+    };
+    cabac_encode_cu_with_isc(
         ae,
         sqh,
         fw.ph,
@@ -2656,6 +3477,7 @@ fn encode_and_commit_cu(
         },
         Some(&mut state.cudqp),
         hbvp_not_empty_before,
+        isc_parts_opt,
     );
 
     /* Commit SCU metadata maps across all 4x4 SCUs of this CU */
@@ -2676,9 +3498,10 @@ fn encode_and_commit_cu(
             rec_pic.patch_id[idx] = fw.patch_id;
             rec_pic.qp_map[idx] = cu.qp_y as u8;
             rec_pic.cbf_y[idx] = cbf_any;
+            rec_pic.isc_cbvp_ok[idx] = 0;
             if cu.pred_mode == PredMode::Intra {
                 rec_pic.intra_mode[idx] = cu.luma_mode;
-            } else if cu.pred_mode == PredMode::Ibc {
+            } else if matches!(cu.pred_mode, PredMode::Ibc | PredMode::Isc) {
                 rec_pic.intra_mode[idx] = INTRA_DC;
             }
         }
@@ -2699,15 +3522,25 @@ fn encode_and_commit_cu(
     }
     state.last_luma_cu_qp = cu.qp_y;
 
-    /* Section 9.5.6.4.4 / 9.5.7.9: Update Intra-HMVP for IBC, Inter-HMVP for regular Inter (NOT SbTMVP/AWP/Affine!) */
-    if cu.pred_mode == PredMode::Ibc {
+    /* Section 9.5.6.4.4 / 9.5.6.5.3 / 9.5.7.9: Update Intra-HMVP for IBC/ISC, Inter-HMVP for regular Inter (NOT SbTMVP/AWP/Affine!) */
+    if cu.pred_mode == PredMode::Isc {
+        let parts = isc_parts_opt.expect("isc_parts required for PredMode::Isc");
+        isc_fill_scu_sv_map(rec_pic, x, y, w, h, parts);
+        isc_update_intra_hmvp(&mut state.intra_hmvp, x, y, w, parts);
+    } else if cu.pred_mode == PredMode::Ibc {
         state.intra_hmvp.update(cu.bv, x, y, w, h);
     } else if is_inter_mode(cu.pred_mode as u8)
         && cu.sbtmvp_flag == 0
         && !cu.awp_flag
         && !cu.affine_flag
     {
-        state.hmvp.update(cu.inter_dir, cu.mv, cu.ref_idx);
+        state.hmvp.update_with_bgc(
+            cu.inter_dir,
+            cu.mv,
+            cu.ref_idx,
+            cu.bgc_flag,
+            cu.bgc_idx,
+        );
     }
 
     sse_total
@@ -2733,6 +3566,7 @@ fn replay_tree_node(
     tree_comp: TreeComp,
     cons_pred: ConsPred,
     plan: &[PlanRec],
+    isc_pool: &[IscPart],
     cursor: &mut usize,
 ) {
     let rec = plan[*cursor];
@@ -2761,7 +3595,7 @@ fn replay_tree_node(
         let cu_rec = plan[*cursor];
         *cursor += 1;
         debug_assert!(!cu_rec.is_split);
-        encode_and_commit_cu(fw, ae, state, scratch, rec_pic, &cu_rec.cu);
+        encode_and_commit_cu(fw, ae, state, scratch, rec_pic, &cu_rec.cu, isc_pool);
         return;
     }
 
@@ -2783,24 +3617,24 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, hw, hh, depth + 1, true, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             if x0 + hw < pic_w {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0 + hw, y0, hw, hh, depth + 1, true,
-                    child_comp, child_cons, plan, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor,
                 );
             }
             if y0 + hh < pic_h {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0, y0 + hh, hw, hh, depth + 1, true,
-                    child_comp, child_cons, plan, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor,
                 );
             }
             if x0 + hw < pic_w && y0 + hh < pic_h {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0 + hw, y0 + hh, hw, hh, depth + 1, true,
-                    child_comp, child_cons, plan, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor,
                 );
             }
         }
@@ -2808,12 +3642,12 @@ fn replay_tree_node(
             let hw = w >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, hw, h, depth + 1, false, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             if x0 + hw < pic_w {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0 + hw, y0, hw, h, depth + 1, false,
-                    child_comp, child_cons, plan, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor,
                 );
             }
         }
@@ -2821,12 +3655,12 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, w, hh, depth + 1, false, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             if y0 + hh < pic_h {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0, y0 + hh, w, hh, depth + 1, false,
-                    child_comp, child_cons, plan, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor,
                 );
             }
         }
@@ -2836,19 +3670,19 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, qw, h, depth + 1, false, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + qw, y0, hw, hh, depth + 1, false, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + qw, y0 + hh, hw, hh, depth + 1, false,
-                child_comp, child_cons, plan, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor,
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + 3 * qw, y0, qw, h, depth + 1, false,
-                child_comp, child_cons, plan, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor,
             );
         }
         SplitMode::EqtHor => {
@@ -2857,19 +3691,19 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, w, qh, depth + 1, false, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0 + qh, hw, hh, depth + 1, false, child_comp,
-                child_cons, plan, cursor,
+                child_cons, plan, isc_pool, cursor,
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + hw, y0 + qh, hw, hh, depth + 1, false,
-                child_comp, child_cons, plan, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor,
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0 + 3 * qh, w, qh, depth + 1, false,
-                child_comp, child_cons, plan, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor,
             );
         }
         SplitMode::None => unreachable!(),
@@ -2879,7 +3713,7 @@ fn replay_tree_node(
         let ch_rec = plan[*cursor];
         *cursor += 1;
         debug_assert!(!ch_rec.is_split);
-        encode_and_commit_cu(fw, ae, state, scratch, rec_pic, &ch_rec.cu);
+        encode_and_commit_cu(fw, ae, state, scratch, rec_pic, &ch_rec.cu, isc_pool);
     }
 }
 
@@ -3095,6 +3929,7 @@ fn search_intra_cu(
     state: &mut TreeState,
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
+    isc_pool: &mut Vec<IscPart>,
     x: usize,
     y: usize,
     w: usize,
@@ -3300,7 +4135,7 @@ fn search_intra_cu(
             }
 
             let b0 = ae_rdo.bits_q8();
-            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand);
+            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
             let cost = dist as f64 + fw.lambda_sse * bits;
@@ -3368,7 +4203,7 @@ fn search_intra_cu(
             cand.qp_delta = cu_qp_delta;
 
             let b0 = ae_rdo.bits_q8();
-            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand);
+            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
             let cost = dist as f64 + fw.lambda_sse * bits;
@@ -3380,6 +4215,84 @@ fn search_intra_cu(
                 best_dist = dist;
                 best_bits_q8 = dbits;
             } else {
+                best_is_last = false;
+            }
+        }
+    }
+
+    /* Stage 2c: Intra String Copy (ISC) Ordinary String RDO when enabled & CU <= 32x32 */
+    if fw.ph.picture_isc_os_enable_flag != 0
+        && w <= 32
+        && h <= 32
+        && matches!(cons_pred, ConsPred::None | ConsPred::Intra)
+    {
+        /* Restore pre-CU baseline so current CU SCUs are uncoded during ISC search */
+        ae_rdo.load_rdo(&st_base);
+        *state = state_saved.clone();
+        clear_scu_region(rec_pic, x, y, w, h);
+        best_is_last = false;
+
+        let has_chroma = tree_comp == TreeComp::LumaChroma;
+        let cw = w >> 1;
+        let ch = h >> 1;
+        let area_c = cw * ch;
+        let isc_opt = isc_os_search_cu_into(
+            fw.orig_pic,
+            rec_pic,
+            sqh,
+            fw.pht,
+            &state_saved.intra_hmvp,
+            &mut scratch.isc_search,
+            x,
+            y,
+            w,
+            h,
+            has_chroma,
+            fw.patch_id,
+            fw.lambda_sse,
+            best_cost * 1.15,
+            isc_pool,
+            &mut scratch.pred_y[..area_y],
+            w,
+            if has_chroma {
+                Some((&mut scratch.pred_u[..area_c], cw))
+            } else {
+                None
+            },
+            if has_chroma {
+                Some((&mut scratch.pred_v[..area_c], cw))
+            } else {
+                None
+            },
+        );
+        if let Some(stats) = isc_opt {
+            let mut cand = CuInfo::default();
+            cand.x = x;
+            cand.y = y;
+            cand.w = w;
+            cand.h = h;
+            cand.depth = depth;
+            cand.tree_comp = tree_comp;
+            cand.cons_pred = cons_pred;
+            cand.pred_mode = PredMode::Isc;
+            cand.isc_parts_start = stats.parts_start;
+            cand.isc_parts_len = stats.parts_len;
+            cand.qp_delta = cu_qp_delta;
+
+            let b0 = ae_rdo.bits_q8();
+            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
+            let dbits = ae_rdo.bits_q8() - b0;
+            let bits = dbits as f64 * (1.0 / 256.0);
+            let cost = dist as f64 + fw.lambda_sse * bits;
+
+            if cost < best_cost {
+                best_cost = cost;
+                best_cu = cand;
+                best_is_last = true;
+                best_dist = dist;
+                best_bits_q8 = dbits;
+            } else {
+                isc_pool.truncate(stats.parts_start as usize);
                 best_is_last = false;
             }
         }
@@ -3870,7 +4783,7 @@ fn eval_inter_cand(
     *state = state_saved.clone();
     clear_scu_region(rec_pic, cand.x, cand.y, cand.w, cand.h);
     let b0 = ae_rdo.bits_q8();
-    let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, cand);
+    let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, cand, &[]);
     let bits = (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0);
     (dist as f64 + fw.lambda_sse * bits, dist)
 }
@@ -3882,6 +4795,7 @@ fn search_inter_and_intra_cu(
     state: &mut TreeState,
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
+    isc_pool: &mut Vec<IscPart>,
     x: usize,
     y: usize,
     w: usize,
@@ -3901,7 +4815,7 @@ fn search_inter_and_intra_cu(
      *   - area < 64: NO Skip, NO Direct, NO Bi-pred */
     if fw.ph.pic_type == PicType::I || cons_pred == ConsPred::Intra || fw.pir_force_intra {
         return search_intra_cu(
-            fw, ae_rdo, state, scratch, rec_pic, x, y, w, h, depth, tree_comp, cons_pred,
+            fw, ae_rdo, state, scratch, rec_pic, isc_pool, x, y, w, h, depth, tree_comp, cons_pred,
         );
     }
 
@@ -4058,6 +4972,17 @@ fn search_inter_and_intra_cu(
                         tmp_cu.inter_dir = mc.inter_dir;
                         tmp_cu.ref_idx = mc.ref_idx;
                         tmp_cu.mv = mc.mv;
+                        tmp_cu.bgc_flag = if sqh.bgc_enable_flag != 0 && mc.inter_dir == InterDir::Bi
+                        {
+                            mc.bgc_flag
+                        } else {
+                            0
+                        };
+                        tmp_cu.bgc_idx = if tmp_cu.bgc_flag != 0 {
+                            mc.bgc_idx & 1
+                        } else {
+                            0
+                        };
                         inter_pred_cu_scratch(
                             fw.dpb,
                             &tmp_cu,
@@ -4516,7 +5441,7 @@ fn search_inter_and_intra_cu(
                     continue;
                 }
 
-                mc_affine_block(
+                mc_affine_block_bgc(
                     fw.dpb,
                     x,
                     y,
@@ -4527,6 +5452,14 @@ fn search_inter_and_intra_cu(
                     sub_size,
                     &scratch.affine_mv_l0[..n_sb],
                     &scratch.affine_mv_l1[..n_sb],
+                    if sqh.bgc_enable_flag != 0
+                        && ac.inter_dir == InterDir::Bi
+                        && ac.bgc_flag != 0
+                    {
+                        Some(ac.bgc_idx & 1)
+                    } else {
+                        None
+                    },
                     sqh.bit_depth,
                     Some((&mut scratch.pred_y[..area], w)),
                     None,
@@ -4918,6 +5851,7 @@ fn search_inter_and_intra_cu(
                 [best_r0 as i8, best_r1 as i8],
                 [bi0, bi1],
             );
+            let mut best_bi_amvp: Option<(CuInfo, f64)> = None;
             for &(amvr_idx, mv_pair) in &amvr_cands[..n_amvr] {
                 let mut cand = CuInfo::default();
                 cand.x = x;
@@ -4948,6 +5882,9 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
+                if best_bi_amvp.is_none_or(|(_, bc)| cost < bc) {
+                    best_bi_amvp = Some((cand, cost));
+                }
                 if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
                     best_res_inter = Some((cand, cost));
                 }
@@ -4959,6 +5896,40 @@ fn search_inter_and_intra_cu(
                     best_is_last = true;
                 } else {
                     best_is_last = false;
+                }
+            }
+            /* BGC (Bi-directional Gradient Correction, Sec 9.8.4.2) RDO on best Bi AMVP CU */
+            if sqh.bgc_enable_flag != 0 && area >= 256 {
+                if let Some((base_bi, _)) = best_bi_amvp {
+                    for bgc_idx in 0u8..2u8 {
+                        let mut cand = base_bi;
+                        cand.bgc_flag = 1;
+                        cand.bgc_idx = bgc_idx;
+                        let b0 = st_base.frac_bits_q8;
+                        let (cost, dist) = eval_inter_cand(
+                            fw,
+                            ae_rdo,
+                            &st_base,
+                            state,
+                            &state_saved,
+                            scratch,
+                            rec_pic,
+                            &cand,
+                        );
+                        let dbits = ae_rdo.bits_q8() - b0;
+                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                            best_res_inter = Some((cand, cost));
+                        }
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_inter_sse = dist;
+                            best_bits_q8 = dbits;
+                            best_cu = cand;
+                            best_is_last = true;
+                        } else {
+                            best_is_last = false;
+                        }
+                    }
                 }
             }
         }
@@ -5066,6 +6037,7 @@ fn search_inter_and_intra_cu(
                 }
             }
 
+            let mut best_smvd: Option<(CuInfo, f64)> = None;
             for &(amvr_idx, mv_pair) in &top_smvd[..top_cnt] {
                 let mut cand = CuInfo::default();
                 cand.x = x;
@@ -5097,6 +6069,9 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
+                if best_smvd.is_none_or(|(_, bc)| cost < bc) {
+                    best_smvd = Some((cand, cost));
+                }
                 if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
                     best_res_inter = Some((cand, cost));
                 }
@@ -5108,6 +6083,40 @@ fn search_inter_and_intra_cu(
                     best_is_last = true;
                 } else {
                     best_is_last = false;
+                }
+            }
+            /* BGC RDO on best SMVD Bi CU (Table 35: bgc_flag coexists with SMVD) */
+            if sqh.bgc_enable_flag != 0 && area >= 256 {
+                if let Some((base_smvd, _)) = best_smvd {
+                    for bgc_idx in 0u8..2u8 {
+                        let mut cand = base_smvd;
+                        cand.bgc_flag = 1;
+                        cand.bgc_idx = bgc_idx;
+                        let b0 = st_base.frac_bits_q8;
+                        let (cost, dist) = eval_inter_cand(
+                            fw,
+                            ae_rdo,
+                            &st_base,
+                            state,
+                            &state_saved,
+                            scratch,
+                            rec_pic,
+                            &cand,
+                        );
+                        let dbits = ae_rdo.bits_q8() - b0;
+                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                            best_res_inter = Some((cand, cost));
+                        }
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_inter_sse = dist;
+                            best_bits_q8 = dbits;
+                            best_cu = cand;
+                            best_is_last = true;
+                        } else {
+                            best_is_last = false;
+                        }
+                    }
                 }
             }
         }
@@ -5351,49 +6360,60 @@ fn search_inter_and_intra_cu(
                         &scratch.affine_mv_l1[..n_sb],
                         fw.pir_max_ref_x,
                     ) {
-                        let mut cand = CuInfo::default();
-                        cand.x = x;
-                        cand.y = y;
-                        cand.w = w;
-                        cand.h = h;
-                        cand.depth = depth;
-                        cand.tree_comp = tree_comp;
-                        cand.cons_pred = cons_pred;
-                        cand.pred_mode = PredMode::Inter;
-                        cand.inter_dir = InterDir::Bi;
-                        cand.ref_idx = [best_r0 as i8, best_r1 as i8];
-                        cand.affine_flag = true;
-                        cand.affine_amvr_idx = bi_amvr;
-                        cand.affine_cpmv[0] = cp0;
-                        cand.affine_cpmv[1] = cp1;
-                        cand.smvd_flag = false;
-                        cand.ctp_zero_flag = u8::from(side_gt_64);
-                        cand.qp_delta = cu_qp_delta;
+                        let mut base_aff_bi = CuInfo::default();
+                        base_aff_bi.x = x;
+                        base_aff_bi.y = y;
+                        base_aff_bi.w = w;
+                        base_aff_bi.h = h;
+                        base_aff_bi.depth = depth;
+                        base_aff_bi.tree_comp = tree_comp;
+                        base_aff_bi.cons_pred = cons_pred;
+                        base_aff_bi.pred_mode = PredMode::Inter;
+                        base_aff_bi.inter_dir = InterDir::Bi;
+                        base_aff_bi.ref_idx = [best_r0 as i8, best_r1 as i8];
+                        base_aff_bi.affine_flag = true;
+                        base_aff_bi.affine_amvr_idx = bi_amvr;
+                        base_aff_bi.affine_cpmv[0] = cp0;
+                        base_aff_bi.affine_cpmv[1] = cp1;
+                        base_aff_bi.smvd_flag = false;
+                        base_aff_bi.ctp_zero_flag = u8::from(side_gt_64);
+                        base_aff_bi.qp_delta = cu_qp_delta;
 
-                        let b0 = st_base.frac_bits_q8;
-                        let (cost, dist) = eval_inter_cand(
-                            fw,
-                            ae_rdo,
-                            &st_base,
-                            state,
-                            &state_saved,
-                            scratch,
-                            rec_pic,
-                            &cand,
-                        );
-                        let dbits = ae_rdo.bits_q8() - b0;
-                        has_valid_inter = true;
-                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                            best_res_inter = Some((cand, cost));
-                        }
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best_inter_sse = dist;
-                            best_bits_q8 = dbits;
-                            best_cu = cand;
-                            best_is_last = true;
-                        } else {
-                            best_is_last = false;
+                        let bgc_trials: &[(u8, u8)] =
+                            if sqh.bgc_enable_flag != 0 && area >= 256 {
+                                &[(0, 0), (1, 0), (1, 1)]
+                            } else {
+                                &[(0, 0)]
+                            };
+                        for &(bf, bi) in bgc_trials {
+                            let mut cand = base_aff_bi;
+                            cand.bgc_flag = bf;
+                            cand.bgc_idx = bi;
+                            let b0 = st_base.frac_bits_q8;
+                            let (cost, dist) = eval_inter_cand(
+                                fw,
+                                ae_rdo,
+                                &st_base,
+                                state,
+                                &state_saved,
+                                scratch,
+                                rec_pic,
+                                &cand,
+                            );
+                            let dbits = ae_rdo.bits_q8() - b0;
+                            has_valid_inter = true;
+                            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
+                                best_res_inter = Some((cand, cost));
+                            }
+                            if cost < best_cost {
+                                best_cost = cost;
+                                best_inter_sse = dist;
+                                best_bits_q8 = dbits;
+                                best_cu = cand;
+                                best_is_last = true;
+                            } else {
+                                best_is_last = false;
+                            }
                         }
                     }
                 }
@@ -5501,7 +6521,7 @@ fn search_inter_and_intra_cu(
         clear_scu_region(rec_pic, x, y, w, h);
 
         let (intra_cu, intra_cost, intra_dist, intra_bits_q8, intra_committed) = search_intra_cu(
-            fw, ae_rdo, state, scratch, rec_pic, x, y, w, h, depth, tree_comp, cons_pred,
+            fw, ae_rdo, state, scratch, rec_pic, isc_pool, x, y, w, h, depth, tree_comp, cons_pred,
         );
         if intra_cost < best_cost {
             best_cost = intra_cost;
@@ -5739,7 +6759,19 @@ fn search_tree_node(
         if sp == SplitMode::None {
             let (best_leaf, _leaf_cost, leaf_dist, leaf_bits_q8, already_committed) =
                 search_inter_and_intra_cu(
-                    fw, ae_rdo, state, scratch, rec_pic, x0, y0, w, h, depth, tree_comp, cons_pred,
+                    fw,
+                    ae_rdo,
+                    state,
+                    scratch,
+                    rec_pic,
+                    &mut arena.isc_pool,
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    depth,
+                    tree_comp,
+                    cons_pred,
                 );
 
             /* Record winning leaf in plan */
@@ -5757,11 +6789,22 @@ fn search_tree_node(
                 leaf_dist
             } else {
                 let cb0 = ae_rdo.bits_q8();
-                let d = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &best_leaf);
+                let d = encode_and_commit_cu(
+                    fw,
+                    ae_rdo,
+                    state,
+                    scratch,
+                    rec_pic,
+                    &best_leaf,
+                    &arena.isc_pool,
+                );
                 let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
                 total_cost += d as f64 + fw.lambda_sse * cbits;
                 d
             };
+            if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
+                scratch.isc_search.index_cu(rec_pic, x0, y0, w, h);
+            }
 
             /* Fast early termination on clean zero-residual flat/skip blocks (disabled on placebo) */
             if !fw.is_placebo {
@@ -5945,7 +6988,7 @@ fn search_tree_node(
                 let br_pm = rec_pic.pred_mode[br_scu];
                 if is_intra_like(br_pm) {
                     ch_cu.pred_mode = PredMode::Intra;
-                    let dm_luma = if br_pm == PredMode::Ibc as u8 {
+                    let dm_luma = if br_pm == PredMode::Ibc as u8 || br_pm == PredMode::Isc as u8 {
                         INTRA_DC
                     } else {
                         rec_pic.intra_mode[br_scu]
@@ -5967,7 +7010,15 @@ fn search_tree_node(
                 };
 
                 let cb0 = ae_rdo.bits_q8();
-                let csse = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &ch_cu);
+                let csse = encode_and_commit_cu(
+                    fw,
+                    ae_rdo,
+                    state,
+                    scratch,
+                    rec_pic,
+                    &ch_cu,
+                    &arena.isc_pool,
+                );
                 let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
                 total_cost += csse as f64 + fw.lambda_sse * cbits;
             }
@@ -6011,8 +7062,14 @@ fn search_tree_node(
                 tree_comp,
                 cons_pred,
                 &arena.cur_plan,
+                &arena.isc_pool,
                 &mut cursor,
             );
+            if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
+                let iw = w.min(rec_pic.coded_w.saturating_sub(x0));
+                let ih = h.min(rec_pic.coded_h.saturating_sub(y0));
+                scratch.isc_search.index_cu(rec_pic, x0, y0, iw, ih);
+            }
         }
     }
 
@@ -6046,6 +7103,7 @@ fn select_leaf_single_pass(
     state: &TreeState,
     scratch: &mut EncScratch,
     rec_pic: &Avs3Pic,
+    isc_pool: &mut Vec<IscPart>,
     x: usize,
     y: usize,
     w: usize,
@@ -6109,6 +7167,19 @@ fn select_leaf_single_pass(
                 cu.ref_idx = cand.ref_idx;
                 cu.sub_mv = cand.sub_mv;
                 cu.sub_ref_idx = cand.sub_ref_idx;
+                cu.bgc_flag = if sqh.bgc_enable_flag != 0
+                    && !cand.is_sbtmvp
+                    && cand.inter_dir == InterDir::Bi
+                {
+                    cand.bgc_flag
+                } else {
+                    0
+                };
+                cu.bgc_idx = if cu.bgc_flag != 0 {
+                    cand.bgc_idx & 1
+                } else {
+                    0
+                };
 
                 inter_pred_cu_scratch(
                     fw.dpb,
@@ -6164,6 +7235,16 @@ fn select_leaf_single_pass(
                         cu.inter_dir = uc.inter_dir;
                         cu.mv = uc.mv;
                         cu.ref_idx = uc.ref_idx;
+                        cu.bgc_flag = if sqh.bgc_enable_flag != 0 && uc.inter_dir == InterDir::Bi {
+                            uc.bgc_flag
+                        } else {
+                            0
+                        };
+                        cu.bgc_idx = if cu.bgc_flag != 0 {
+                            uc.bgc_idx & 1
+                        } else {
+                            0
+                        };
 
                         inter_pred_cu_scratch(
                             fw.dpb,
@@ -6296,6 +7377,8 @@ fn select_leaf_single_pass(
             cu.pred_mode = PredMode::Inter;
             cu.umve_flag = 0;
             cu.sbtmvp_flag = 0;
+            cu.bgc_flag = 0;
+            cu.bgc_idx = 0;
             cu.amvr_idx = eff_amvr;
             cu.ctp_zero_flag = u8::from(side_gt_64);
             cu.inter_dir = if list == 0 { InterDir::L0 } else { InterDir::L1 };
@@ -6381,6 +7464,8 @@ fn select_leaf_single_pass(
             best_cu.umve_flag = 0;
             best_cu.sbtmvp_flag = 0;
             best_cu.amvr_idx = 0;
+            best_cu.bgc_flag = 0;
+            best_cu.bgc_idx = 0;
             best_cu.ctp_zero_flag = 0;
         }
 
@@ -6419,6 +7504,7 @@ fn select_leaf_single_pass(
                         w,
                         h,
                     );
+                    best_cost = ic.cost * ibc_bias;
                     best_sad = ibc_sad;
                     best_est_bits = 10.0;
                     best_cu.pred_mode = PredMode::Ibc;
@@ -6428,7 +7514,74 @@ fn select_leaf_single_pass(
                     best_cu.umve_flag = 0;
                     best_cu.sbtmvp_flag = 0;
                     best_cu.amvr_idx = 0;
+                    best_cu.bgc_flag = 0;
+                    best_cu.bgc_idx = 0;
                     best_cu.ctp_zero_flag = 0;
+                }
+            }
+        }
+
+        /* Fast ISC Ordinary String check when picture_isc_os_enable_flag != 0 (e.g. zl-ultrafast --tune zl-scc) */
+        if fw.ph.picture_isc_os_enable_flag != 0
+            && w <= 32
+            && h <= 32
+            && matches!(cons_pred, ConsPred::None | ConsPred::Intra)
+        {
+            let has_chroma = tree_comp == TreeComp::LumaChroma;
+            let cw = w >> 1;
+            let ch = h >> 1;
+            let area_c = cw * ch;
+            if let Some(stats) = isc_os_search_cu_into(
+                fw.orig_pic,
+                rec_pic,
+                sqh,
+                fw.pht,
+                &state.intra_hmvp,
+                &mut scratch.isc_search,
+                x,
+                y,
+                w,
+                h,
+                has_chroma,
+                fw.patch_id,
+                fw.lambda_sse,
+                1e30,
+                isc_pool,
+                &mut scratch.pred_y[..area],
+                w,
+                if has_chroma {
+                    Some((&mut scratch.pred_u[..area_c], cw))
+                } else {
+                    None
+                },
+                if has_chroma {
+                    Some((&mut scratch.pred_v[..area_c], cw))
+                } else {
+                    None
+                },
+            ) {
+                let isc_d = if w <= 16 && h <= 16 {
+                    satd(orig_y, fw.orig_pic.stride_y, &scratch.pred_y[..area], w, w, h)
+                } else {
+                    sad_u16(orig_y, fw.orig_pic.stride_y, &scratch.pred_y[..area], w, w, h)
+                };
+                let isc_cost = (isc_d as f64) + fw.lambda_sad * stats.est_bits;
+                let isc_bias = if force_intra { 0.98 } else { 0.95 };
+                if isc_cost * isc_bias < best_cost {
+                    let isc_sad = sad_u16(orig_y, fw.orig_pic.stride_y, &scratch.pred_y[..area], w, w, h);
+                    best_sad = isc_sad;
+                    best_est_bits = stats.est_bits;
+                    best_cu.pred_mode = PredMode::Isc;
+                    best_cu.isc_parts_start = stats.parts_start;
+                    best_cu.isc_parts_len = stats.parts_len;
+                    best_cu.umve_flag = 0;
+                    best_cu.sbtmvp_flag = 0;
+                    best_cu.amvr_idx = 0;
+                    best_cu.bgc_flag = 0;
+                    best_cu.bgc_idx = 0;
+                    best_cu.ctp_zero_flag = 0;
+                } else {
+                    isc_pool.truncate(stats.parts_start as usize);
                 }
             }
         }
@@ -6459,7 +7612,7 @@ fn should_split_qt_fast(
     if leaf_cu.pred_mode == PredMode::Skip && sad_per_pel <= 2.2 * bd_scale {
         return false;
     }
-    if leaf_cu.pred_mode == PredMode::Ibc && sad_per_pel <= 2.0 * bd_scale {
+    if matches!(leaf_cu.pred_mode, PredMode::Ibc | PredMode::Isc) && sad_per_pel <= 2.0 * bd_scale {
         return false;
     }
 
@@ -6510,6 +7663,7 @@ fn encode_lcu_single_pass(
     state: &mut TreeState,
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
+    isc_pool: &mut Vec<IscPart>,
     x0: usize,
     y0: usize,
     w: usize,
@@ -6563,8 +7717,9 @@ fn encode_lcu_single_pass(
     let (chosen_split, leaf_opt, leaf_est_bits) = if let Some(sp) = forced_split {
         (sp, None, 2u64)
     } else {
+        isc_pool.clear();
         let (leaf_cu, leaf_sad, est_b) = select_leaf_single_pass(
-            fw, state, scratch, rec_pic, x0, y0, w, h, depth, tree_comp, cons_pred,
+            fw, state, scratch, rec_pic, isc_pool, x0, y0, w, h, depth, tree_comp, cons_pred,
         );
         let side_gt_64 = w > 64 || h > 64;
         /* Table B.2: CU > 64 only allows SKIP or INTER; never commit Intra on >64 */
@@ -6629,7 +7784,10 @@ fn encode_lcu_single_pass(
 
     if chosen_split == SplitMode::None {
         let cu = leaf_opt.expect("leaf CU required for SplitMode::None");
-        let _sse = encode_and_commit_cu(fw, ae_real, state, scratch, rec_pic, &cu);
+        let _sse = encode_and_commit_cu(fw, ae_real, state, scratch, rec_pic, &cu, isc_pool);
+        if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
+            scratch.isc_search.index_cu(rec_pic, x0, y0, w, h);
+        }
         let scu0 = (y0 >> 2) * rec_pic.scu_w + (x0 >> 2);
         let cbf_bonus = if rec_pic.cbf_y[scu0] != 0 {
             ((w * h) >> 4).max(8) as u64
@@ -6653,51 +7811,51 @@ fn encode_lcu_single_pass(
             let hw = w >> 1;
             let hh = h >> 1;
             bits_acc += encode_lcu_single_pass(
-                fw, ae_real, state, scratch, rec_pic, x0, y0, hw, hh, depth + 1, true, child_comp,
-                child_cons,
+                fw, ae_real, state, scratch, rec_pic, isc_pool, x0, y0, hw, hh, depth + 1, true,
+                child_comp, child_cons,
             );
             if x0 + hw < pic_w {
                 bits_acc += encode_lcu_single_pass(
-                    fw, ae_real, state, scratch, rec_pic, x0 + hw, y0, hw, hh, depth + 1, true,
-                    child_comp, child_cons,
+                    fw, ae_real, state, scratch, rec_pic, isc_pool, x0 + hw, y0, hw, hh, depth + 1,
+                    true, child_comp, child_cons,
                 );
             }
             if y0 + hh < pic_h {
                 bits_acc += encode_lcu_single_pass(
-                    fw, ae_real, state, scratch, rec_pic, x0, y0 + hh, hw, hh, depth + 1, true,
-                    child_comp, child_cons,
+                    fw, ae_real, state, scratch, rec_pic, isc_pool, x0, y0 + hh, hw, hh, depth + 1,
+                    true, child_comp, child_cons,
                 );
             }
             if x0 + hw < pic_w && y0 + hh < pic_h {
                 bits_acc += encode_lcu_single_pass(
-                    fw, ae_real, state, scratch, rec_pic, x0 + hw, y0 + hh, hw, hh, depth + 1,
-                    true, child_comp, child_cons,
+                    fw, ae_real, state, scratch, rec_pic, isc_pool, x0 + hw, y0 + hh, hw, hh,
+                    depth + 1, true, child_comp, child_cons,
                 );
             }
         }
         SplitMode::BtVer => {
             let hw = w >> 1;
             bits_acc += encode_lcu_single_pass(
-                fw, ae_real, state, scratch, rec_pic, x0, y0, hw, h, depth + 1, false, child_comp,
-                child_cons,
+                fw, ae_real, state, scratch, rec_pic, isc_pool, x0, y0, hw, h, depth + 1, false,
+                child_comp, child_cons,
             );
             if x0 + hw < pic_w {
                 bits_acc += encode_lcu_single_pass(
-                    fw, ae_real, state, scratch, rec_pic, x0 + hw, y0, hw, h, depth + 1, false,
-                    child_comp, child_cons,
+                    fw, ae_real, state, scratch, rec_pic, isc_pool, x0 + hw, y0, hw, h, depth + 1,
+                    false, child_comp, child_cons,
                 );
             }
         }
         SplitMode::BtHor => {
             let hh = h >> 1;
             bits_acc += encode_lcu_single_pass(
-                fw, ae_real, state, scratch, rec_pic, x0, y0, w, hh, depth + 1, false, child_comp,
-                child_cons,
+                fw, ae_real, state, scratch, rec_pic, isc_pool, x0, y0, w, hh, depth + 1, false,
+                child_comp, child_cons,
             );
             if y0 + hh < pic_h {
                 bits_acc += encode_lcu_single_pass(
-                    fw, ae_real, state, scratch, rec_pic, x0, y0 + hh, w, hh, depth + 1, false,
-                    child_comp, child_cons,
+                    fw, ae_real, state, scratch, rec_pic, isc_pool, x0, y0 + hh, w, hh, depth + 1,
+                    false, child_comp, child_cons,
                 );
             }
         }
@@ -6721,7 +7879,7 @@ fn encode_lcu_single_pass(
         } else {
             ch_cu.pred_mode = PredMode::Inter;
         }
-        let _csse = encode_and_commit_cu(fw, ae_real, state, scratch, rec_pic, &ch_cu);
+        let _csse = encode_and_commit_cu(fw, ae_real, state, scratch, rec_pic, &ch_cu, &[]);
         bits_acc += 4;
     }
 
@@ -6779,6 +7937,9 @@ fn copy_patch_region(dst: &mut Avs3Pic, src: &Avs3Pic, pht: &Avs3PatchHdr, lcu_s
         dst.ref_idx[1][row_d..row_d + sw].copy_from_slice(&src.ref_idx[1][row_s..row_s + sw]);
         dst.bv[row_d..row_d + sw].copy_from_slice(&src.bv[row_s..row_s + sw]);
         dst.affine_flag[row_d..row_d + sw].copy_from_slice(&src.affine_flag[row_s..row_s + sw]);
+        dst.bgc_flag[row_d..row_d + sw].copy_from_slice(&src.bgc_flag[row_s..row_s + sw]);
+        dst.bgc_idx[row_d..row_d + sw].copy_from_slice(&src.bgc_idx[row_s..row_s + sw]);
+        dst.isc_cbvp_ok[row_d..row_d + sw].copy_from_slice(&src.isc_cbvp_ok[row_s..row_s + sw]);
         dst.cu_pos_size[row_d..row_d + sw].copy_from_slice(&src.cu_pos_size[row_s..row_s + sw]);
     }
 }
@@ -6819,6 +7980,7 @@ fn encode_single_patch(
     } else if let Some(pb) = save_plan.as_deref_mut() {
         pb.recs.clear();
         pb.lcu_ranges.clear();
+        pb.isc_parts.clear();
     }
     if rec_pic.bit_depth == 8 && rec_pic.y_buf_u8.len() == rec_pic.y_buf.len() {
         rec_pic.y_u8_valid = true;
@@ -6862,6 +8024,9 @@ fn encode_single_patch(
         /* Section 9.4 Step 1: Reset Inter-HMVP and Intra-HMVP at start of every LCU row in patch */
         state.hmvp.reset(sqh.num_of_hmvp_cand as usize);
         state.intra_hmvp.reset(sqh.num_of_intra_hmvp_cand as usize);
+        if ph.picture_isc_os_enable_flag != 0 {
+            scratch.isc_search.reset_lcu_row();
+        }
 
         for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
             let x0 = lx * lcu_size;
@@ -6912,6 +8077,7 @@ fn encode_single_patch(
                     state,
                     scratch,
                     rec_pic,
+                    &mut arena.isc_pool,
                     x0,
                     y0,
                     lcu_size,
@@ -6931,6 +8097,7 @@ fn encode_single_patch(
 
                 /* Phase 1: RDO partition + mode search */
                 arena.cur_plan_len = 0;
+                arena.isc_pool.clear();
                 search_tree_node(
                     &fw,
                     ae_rdo,
@@ -6952,6 +8119,15 @@ fn encode_single_patch(
                 if let Some(pb) = save_plan.as_deref_mut() {
                     let start = pb.recs.len();
                     pb.recs.extend_from_slice(&arena.cur_plan[..arena.cur_plan_len]);
+                    for rec in &mut pb.recs[start..] {
+                        if !rec.is_split && rec.cu.pred_mode == PredMode::Isc {
+                            let s0 = rec.cu.isc_parts_start as usize;
+                            let slen = rec.cu.isc_parts_len as usize;
+                            let d0 = pb.isc_parts.len();
+                            pb.isc_parts.extend_from_slice(&arena.isc_pool[s0..s0 + slen]);
+                            rec.cu.isc_parts_start = d0 as u32;
+                        }
+                    }
                     pb.lcu_ranges.push((start, arena.cur_plan_len));
                 }
 
@@ -6975,8 +8151,14 @@ fn encode_single_patch(
                     TreeComp::LumaChroma,
                     ConsPred::None,
                     &arena.cur_plan,
+                    &arena.isc_pool,
                     &mut cursor,
                 );
+                if ph.picture_isc_os_enable_flag != 0 {
+                    let iw = lcu_size.min(rec_pic.coded_w.saturating_sub(x0));
+                    let ih = lcu_size.min(rec_pic.coded_h.saturating_sub(y0));
+                    scratch.isc_search.index_cu(rec_pic, x0, y0, iw, ih);
+                }
             }
 
             cabac_encode_lcu_end(ae_real, is_last_lcu);
@@ -7088,6 +8270,7 @@ fn replay_single_patch_with_lf(
                 TreeComp::LumaChroma,
                 ConsPred::None,
                 &plan_buf.recs,
+                &plan_buf.isc_parts,
                 &mut cursor,
             );
 
@@ -7195,6 +8378,7 @@ impl EncCore {
         rec_pic.temporal_id = temporal_id;
         rec_pic.pic_type = pic_type;
         rec_pic.qp = ph.picture_qp as i32;
+        rec_pic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
 
         /* Periodic Intra Refresh rolling LCU column index on P-frames */
         let pir_refresh_col = if self.cfg.intra_refresh && pic_type == PicType::P && doi > 0 {
@@ -7222,7 +8406,9 @@ impl EncCore {
 
         let mut after_pic_hdr_len = 0usize;
         let mut patch_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_patches);
-        let two_stage_lf = self.sqh.esao_enable_flag != 0 || self.sqh.alf_enable_flag != 0;
+        let two_stage_lf = self.sqh.esao_enable_flag != 0
+            || self.sqh.ccsao_enable_flag != 0
+            || self.sqh.alf_enable_flag != 0;
 
         /* Deterministic CBR/VBV Underflow Re-encode Guard (runs once unless BBV budget exceeded) */
         let max_attempts = if use_bbv_delay && (self.rc.enabled || self.rc.vbv_capped) {
@@ -7240,12 +8426,14 @@ impl EncCore {
                 rec_pic.clear_maps();
                 rec_pic.patch_id.fill(u16::MAX);
                 ph.esao = EsaoPicParam::default();
+                ph.ccsao = CcsaoPicParam::default();
                 ph.alf = AlfPicParam::default();
                 ph.alf.is_ealf = self.sqh.ealf_enable_flag != 0;
                 ph.alf.luma_filter_num = 1;
                 ph.picture_alf_enable_flag = [0; 3];
             }
             rec_pic.qp = ph.picture_qp as i32;
+            rec_pic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
             let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, pic_type);
             let lambda_sad = lambda_sse.sqrt();
             let rdoq_enable = self.cfg.rdoq_enable && (!self.params.single_pass_commit || two_stage_lf);
@@ -7317,6 +8505,7 @@ impl EncCore {
                             worker.rec_pic.temporal_id = temporal_id;
                             worker.rec_pic.pic_type = pic_type;
                             worker.rec_pic.qp = ph_ref.picture_qp as i32;
+                            worker.rec_pic.cu_delta_qp_flag = ph_ref.cu_delta_qp_flag;
                             worker.rec_pic.coded_flag.fill(0);
                             worker.rec_pic.patch_id.fill(u16::MAX);
 
@@ -7440,6 +8629,7 @@ impl EncCore {
                             worker.rec_pic.temporal_id = temporal_id;
                             worker.rec_pic.pic_type = pic_type;
                             worker.rec_pic.qp = ph_ref.picture_qp as i32;
+                            worker.rec_pic.cu_delta_qp_flag = ph_ref.cu_delta_qp_flag;
                             worker.rec_pic.coded_flag.fill(0);
                             worker.rec_pic.patch_id.fill(u16::MAX);
 
@@ -7501,9 +8691,37 @@ impl EncCore {
                 /* Stage 1.5: In-Loop Deblocking Filter (Sec 9.10) */
                 deblock_pic(&mut rec_pic, &self.sqh, &ph, Some(&self.dpb));
 
-                /* Stage 2: Solve & Apply ESAO (Sec 9.11.2) -> ALF/EALF (Sec 9.12) */
+                /* Stage 2: Solve & Apply ESAO (Sec 9.11.2) -> CCSAO (Sec 9.11.3) -> ALF/EALF (Sec 9.12) */
+                if self.sqh.ccsao_enable_flag != 0 {
+                    let dbf_pic = self.ccsao_dbf_pic.get_or_insert_with(|| {
+                        Avs3Pic::new(
+                            self.sqh.horizontal_size as usize,
+                            self.sqh.vertical_size as usize,
+                            self.sqh.lcu_size,
+                            self.sqh.bit_depth,
+                            false,
+                        )
+                    });
+                    dbf_pic.y_buf.copy_from_slice(&rec_pic.y_buf);
+                    dbf_pic.u_buf.copy_from_slice(&rec_pic.u_buf);
+                    dbf_pic.v_buf.copy_from_slice(&rec_pic.v_buf);
+                }
                 if self.sqh.esao_enable_flag != 0 {
                     esao_encode_picture(orig_pic, &mut rec_pic, &self.sqh, &mut ph, lambda_sse);
+                }
+                if self.sqh.ccsao_enable_flag != 0 {
+                    let dbf_ref = self
+                        .ccsao_dbf_pic
+                        .as_ref()
+                        .expect("ccsao_dbf_pic snapshot initialized");
+                    ccsao_encode_picture(
+                        orig_pic,
+                        dbf_ref,
+                        &mut rec_pic,
+                        &self.sqh,
+                        &mut ph,
+                        lambda_sse,
+                    );
                 }
                 if self.sqh.alf_enable_flag != 0 {
                     alf_encode_picture(orig_pic, &mut rec_pic, &self.sqh, &mut ph, lambda_sse);
@@ -7538,6 +8756,7 @@ impl EncCore {
                     replay_pic.temporal_id = temporal_id;
                     replay_pic.pic_type = pic_type;
                     replay_pic.qp = ph.picture_qp as i32;
+                    replay_pic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
                     replay_pic.clear_maps();
                     replay_pic.patch_id.fill(u16::MAX);
 
@@ -7795,6 +9014,7 @@ impl Avs3Encoder {
                 arena: PlanArena::new(),
                 scratch: EncScratch::new(),
                 replay_pic: None,
+                ccsao_dbf_pic: None,
                 st_patch_plans: Vec::new(),
                 workers,
             },
@@ -9029,5 +10249,394 @@ mod tests {
         assert_eq!(rec_t1, rec_t2, "Wave 3 AWP+Affine MT vs ST recon mismatch");
         assert_eq!(bs_t1, bs_s0, "Wave 3 AWP+Affine SIMD vs scalar bitstream mismatch");
         assert_eq!(rec_t1, rec_s0, "Wave 3 AWP+Affine SIMD vs scalar recon mismatch");
+    }
+
+    #[test]
+    fn test_m8_wave1_ccsao_bgc_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        /* Brightness-ramping textured scene with luma-correlated chroma to exercise BGC & CCSAO */
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            let fade = (t as i32) * 14;
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let sx = (x + t * 3) as i32;
+                    let sy = (y + t * 2) as i32;
+                    let base = 40 + ((sx * 3 + sy * 5 + ((sx ^ sy) & 31)) & 127);
+                    row[x] = (base + fade).clamp(0, 255) as Pel;
+                }
+            }
+            for y in 0..64 {
+                let mut luma_row = [0i32; 128];
+                {
+                    let yr = pic.y_row((y * 2) as isize);
+                    for x in 0..128 {
+                        luma_row[x] = yr[x * 2] as i32;
+                    }
+                }
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..128 {
+                        u[x] = (96 + ((luma_row[x] - 128) >> 2) + ((x as i32 + y as i32) & 15))
+                            .clamp(0, 255) as Pel;
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..128 {
+                        v[x] = (160 - ((luma_row[x] - 128) >> 2) - ((x as i32) & 15))
+                            .clamp(0, 255) as Pel;
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_w1 =
+            |threads: usize, simd: bool, ccsao: bool, bgc: bool| -> (Vec<u8>, Vec<Pel>) {
+                set_simd_enabled(simd);
+                let mut cfg = Avs3Cfg::default();
+                cfg.width = 256;
+                cfg.height = 128;
+                apply_preset_to_cfg(&mut cfg, Preset::Medium, Tune::Default);
+                cfg.qp = 28;
+                cfg.intra_period = 16;
+                cfg.gop_size = 4;
+                cfg.low_delay = false;
+                cfg.ccsao_enable = ccsao;
+                cfg.bgc_enable = bgc;
+                cfg.esao_enable = true;
+                cfg.alf_enable = true;
+                cfg.ealf_enable = true;
+                cfg.amvr_enable = true;
+                cfg.umve_enable = true;
+                cfg.rdoq_enable = true;
+                cfg.smvd_enable = true;
+                cfg.awp_enable = true;
+                cfg.affine_enable = true;
+                cfg.emit_md5 = true;
+                cfg.patch_cols = 2;
+                cfg.patch_rows = 1;
+                cfg.threads = threads;
+
+                let mut enc = Avs3Encoder::new(&cfg).expect("create m8w1 enc");
+                let mut bs = Vec::new();
+                let mut rec_all = Vec::new();
+                let mut out = Vec::new();
+                for t in 0..5 {
+                    let p = make_frame(t);
+                    if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                        if st.has_pkt {
+                            bs.extend_from_slice(&out);
+                        }
+                    }
+                    while let Some(rec) = enc.pop_recon(false) {
+                        for y in 0..rec.height {
+                            rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                        }
+                        for y in 0..(rec.height >> 1) {
+                            rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                            rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                        }
+                    }
+                }
+                loop {
+                    match enc.encode(None, &mut out).unwrap() {
+                        Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                        _ => break,
+                    }
+                    while let Some(rec) = enc.pop_recon(false) {
+                        for y in 0..rec.height {
+                            rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                        }
+                        for y in 0..(rec.height >> 1) {
+                            rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                            rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                        }
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(true) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+                set_simd_enabled(true);
+                (bs, rec_all)
+            };
+
+        let (bs_base, rec_base) = run_w1(1, true, false, false);
+        let (bs_t1, rec_t1) = run_w1(1, true, true, true);
+        let (bs_t2, rec_t2) = run_w1(2, true, true, true);
+        let (bs_s0, rec_s0) = run_w1(1, false, true, true);
+        assert_ne!(bs_base, bs_t1, "CCSAO+BGC must activate and modify bitstream");
+        assert_ne!(rec_base, rec_t1, "CCSAO+BGC must modify reconstructed samples");
+        assert_eq!(bs_t1, bs_t2, "M8 Wave 1 CCSAO+BGC MT vs ST bitstream mismatch");
+        assert_eq!(rec_t1, rec_t2, "M8 Wave 1 CCSAO+BGC MT vs ST recon mismatch");
+        assert_eq!(bs_t1, bs_s0, "M8 Wave 1 CCSAO+BGC SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_t1, rec_s0, "M8 Wave 1 CCSAO+BGC SIMD vs scalar recon mismatch");
+    }
+
+    #[test]
+    fn test_m8_wave2_bio_dmvr_obmc_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        /* Smoothly moving textured scene with local acceleration & brightness drift
+         * to trigger DMVR, BIO, OBMC, and BGC simultaneously across B-frames. */
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            let fade = (t as i32) * 10;
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let dx = if x < 128 { t * 2 } else { t * 3 + (t * t) / 2 };
+                    let dy = if y < 64 { t } else { t * 2 };
+                    let sx = (x + dx) as i32;
+                    let sy = (y + dy) as i32;
+                    let base = 48 + ((sx * 3 + sy * 5 + ((sx ^ sy) & 31)) & 127);
+                    row[x] = (base + fade).clamp(0, 255) as Pel;
+                }
+            }
+            for y in 0..64 {
+                let u = pic.u_row_mut(y as isize);
+                for x in 0..128 {
+                    u[x] = (104 + ((x + y + t * 2) & 47)) as Pel;
+                }
+                let v = pic.v_row_mut(y as isize);
+                for x in 0..128 {
+                    v[x] = (152 - ((x + y + t) & 47)) as Pel;
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_w2 = |threads: usize, simd: bool, bio: bool, dmvr: bool, obmc: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.qp = 28;
+            cfg.intra_period = 16;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.bio_enable = bio;
+            cfg.dmvr_enable = dmvr;
+            cfg.obmc_enable = obmc;
+            cfg.bgc_enable = true;
+            cfg.amvr_enable = true;
+            cfg.umve_enable = true;
+            cfg.smvd_enable = true;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create m8w2 enc");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..5 {
+                let p = make_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+                for y in 0..(rec.height >> 1) {
+                    rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                    rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        let (bs_base, rec_base) = run_w2(1, true, false, false, false);
+        let (bs_t1, rec_t1) = run_w2(1, true, true, true, true);
+        let (bs_t2, rec_t2) = run_w2(2, true, true, true, true);
+        let (bs_s0, rec_s0) = run_w2(1, false, true, true, true);
+        assert_ne!(bs_base, bs_t1, "BIO+DMVR+OBMC must activate and modify bitstream");
+        assert_ne!(rec_base, rec_t1, "BIO+DMVR+OBMC must modify reconstructed samples");
+        assert_eq!(bs_t1, bs_t2, "M8 Wave 2 BIO+DMVR+OBMC MT vs ST bitstream mismatch");
+        assert_eq!(rec_t1, rec_t2, "M8 Wave 2 BIO+DMVR+OBMC MT vs ST recon mismatch");
+        assert_eq!(bs_t1, bs_s0, "M8 Wave 2 BIO+DMVR+OBMC SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_t1, rec_s0, "M8 Wave 2 BIO+DMVR+OBMC SIMD vs scalar recon mismatch");
+    }
+
+    #[test]
+    fn test_m8_wave3_isc_scc_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        /* Synthetic screen content with sharp repeating glyphs, UI bars, and horizontal copies
+         * at varying offsets so ISC Ordinary String and IBC both activate heavily across patches. */
+        let make_scc_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let gx = (x + t * 5) % 24;
+                    let gy = (y + t * 2) % 16;
+                    /* Sharp dark glyph strokes on clean light desktop background + UI color strip */
+                    let val = if y < 16 {
+                        if (x & 7) < 4 { 32 } else { 224 }
+                    } else if (gx == 3 || gx == 11 || (gy == 4 && gx >= 3 && gx <= 11)
+                        || (gy == 10 && gx >= 3 && gx <= 11))
+                        && gy >= 2
+                        && gy <= 13
+                    {
+                        24
+                    } else if gx == 17 && (gy >= 3 && gy <= 12) {
+                        180
+                    } else {
+                        240
+                    };
+                    row[x] = val as Pel;
+                }
+            }
+            for y in 0..64 {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..128 {
+                        let bar = ((x + t * 3) / 16) & 1;
+                        u[x] = if y < 8 { 160 } else if bar == 0 { 128 } else { 112 };
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..128 {
+                        let bar = ((x + t * 3) / 16) & 1;
+                        v[x] = if y < 8 { 96 } else if bar == 0 { 128 } else { 144 };
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_isc = |threads: usize, simd: bool, isc: bool, ibc: bool, lf: bool, preset: Preset, tune: Tune| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, preset, tune);
+            cfg.qp = 26;
+            cfg.intra_period = 16;
+            cfg.gop_size = 1;
+            cfg.low_delay = true;
+            cfg.ibc_enable = ibc;
+            cfg.isc_enable = isc;
+            cfg.esao_enable = lf;
+            cfg.ccsao_enable = lf;
+            cfg.ealf_enable = lf;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create m8w3 isc enc");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..2 {
+                let p = make_scc_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+                for y in 0..(rec.height >> 1) {
+                    rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                    rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        /* 1. RDO path with ISC + IBC + two-stage ESAO/CCSAO/EALF */
+        let (bs_no_isc, rec_no_isc) = run_isc(1, true, false, false, false, Preset::Fast, Tune::Default);
+        let (bs_isc_only, rec_isc_only) = run_isc(1, true, true, false, false, Preset::Fast, Tune::Default);
+        assert_ne!(bs_no_isc, bs_isc_only, "ISC must activate on synthetic screen content");
+        assert_ne!(rec_no_isc, rec_isc_only, "ISC must modify reconstructed pixels");
+        assert!(
+            bs_isc_only.len() < bs_no_isc.len(),
+            "ISC should compress repeating screen content better: isc={} vs base={}",
+            bs_isc_only.len(),
+            bs_no_isc.len()
+        );
+
+        let (bs_t1, rec_t1) = run_isc(1, true, true, true, true, Preset::Fast, Tune::Scc);
+        let (bs_t2, rec_t2) = run_isc(2, true, true, true, true, Preset::Fast, Tune::Scc);
+        let (bs_s0, rec_s0) = run_isc(1, false, true, true, true, Preset::Fast, Tune::Scc);
+        assert_eq!(bs_t1, bs_t2, "M8 Wave 3 ISC+IBC+LF MT vs ST bitstream mismatch");
+        assert_eq!(rec_t1, rec_t2, "M8 Wave 3 ISC+IBC+LF MT vs ST recon mismatch");
+        assert_eq!(bs_t1, bs_s0, "M8 Wave 3 ISC+IBC+LF SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_t1, rec_s0, "M8 Wave 3 ISC+IBC+LF SIMD vs scalar recon mismatch");
+
+        /* 2. Single-pass path (--preset zl-ultrafast --tune zl-scc) MT & SIMD determinism */
+        let (bs_sp1, rec_sp1) = run_isc(1, true, true, true, false, Preset::ZlUltrafast, Tune::ZerolatencyScc);
+        let (bs_sp2, rec_sp2) = run_isc(2, true, true, true, false, Preset::ZlUltrafast, Tune::ZerolatencyScc);
+        assert_eq!(bs_sp1, bs_sp2, "M8 Wave 3 single-pass ISC MT vs ST bitstream mismatch");
+        assert_eq!(rec_sp1, rec_sp2, "M8 Wave 3 single-pass ISC MT vs ST recon mismatch");
     }
 }

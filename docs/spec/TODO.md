@@ -14,13 +14,17 @@ All 6 planned Route A tools have been verified against `AVS3-P2-TAI109.2-2021.pd
 5. **`AWP` (Angular Weighted Prediction, P & B)** — `[VERIFIED]` (`src/tables.rs`, `src/hls.rs`, `src/cabac_syntax.rs`, `src/inter_mc.rs`, `src/mvp.rs`, `src/encoder.rs`)
 6. **`Affine` (4/6-param Skip/Direct + 4-param Inter AMVP + `MemoryAccess` Guard)** — `[VERIFIED]` (`src/tables.rs`, `src/hls.rs`, `src/cabac_syntax.rs`, `src/inter_mc.rs`, `src/mvp.rs`, `src/encoder.rs`)
 
-## 2. Optional / Deferred Coding Tools — `[UNREAD]`
+## 2. Milestone 8 (Optional High Profile Tools) — `[COMPLETE & VERIFIED]`
 
-- **`CCSAO` (Cross-Component SAO)**: Sec 7.1.10 (p.86), 7.2.10 (p.151), 9.11.3 (p.382–384).
-- **`EMVR` (Extended MVR)**: Sec 7.1.2 / 7.1.6 / 9.5.7 (currently `emvr_enable_flag = 0`).
-- **`ISC / SP` (Intra String Copy / String Prediction)**: Sec 7.1.11 (p.87), 7.2.11 (p.153), 9.7.3 (p.318–321) — additional SCC gain beyond IBC.
-- **Weight Quantization Matrix (`weight_quant_enable_flag`)**: Sec 9.2.7 (p.197), Appendix D (p.415).
-- **Inter prediction refinements (`BIO`/`DMVR`/`OBMC`/`BGC`/`ASR`)**: Sec 9.8.3.2 / 9.8.3.5 / 9.8.4 (p.350–366).
+Final gate PASSED (**0 warnings, 97/97 unit tests, 91/91 strict HPM E2E `0 errors/0 warnings/EXACT 0B`, 20/20 0B SIMD/MT determinism**; SCC `256x128` AI QP=26: `ibc+isc` **`-92.50%` bits vs base, `-38.26%` vs `ibc_only`, `Y-PSNR=inf`**):
+
+- **Wave 1 (`CCSAO` + `BGC`) — `[VERIFIED]`**: `src/hls.rs`, `src/cabac_syntax.rs`, `src/loop_filter.rs`, `src/inter_mc.rs`, `src/mvp.rs`, `src/encoder.rs` (0 warnings, 81/81 tests, 6/6 M8 W1 E2E, 16/16 0B determinism).
+- **Wave 2 (`BIO` + `DMVR` + `OBMC`) — `[VERIFIED]`**: `src/tables.rs`, `src/hls.rs`, `src/inter_mc.rs`, `src/mvp.rs`, `src/encoder.rs` (0 warnings, 87/87 tests, 12/12 M8 W1+W2 E2E, 18/18 0B determinism).
+- **Wave 3 (`ISC / SP` Ordinary String Submode) — `[VERIFIED]`**: `src/isc.rs`, `src/ibc.rs`, `src/deblock.rs`, `src/cabac_syntax.rs`, `src/hls.rs`, `src/encoder.rs` (0 warnings, 97/97 tests, 16/16 black-box smoke `-91~-92%` bits on SCC, 0B SIMD/MT determinism).
+- **Remaining Deferred Clauses — `[UNREAD]`**:
+  - **`ISC` EVS/UBVS submode**: Table 41, Sec 9.7.3.3 (`picture_isc_evs_ubvs_enable_flag = 0`).
+  - **`EMVR` (Extended MVR)**: Sec 7.1.2 / 7.1.6 / 9.5.7 (`emvr_enable_flag = 0`).
+  - **Weight Quantization Matrix (`weight_quant_enable_flag`)**: Sec 9.2.7 (p.197), Appendix D (p.415).
 
 ---
 

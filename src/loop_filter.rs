@@ -2394,6 +2394,856 @@ pub fn alf_encode_picture(
 }
 
 /* =========================================================================
+ * CCSAO — Cross-Component SAO (Section 9.11.3, Tables 125–126)
+ * ========================================================================= */
+
+/// Table 125: CCSAO band mode luma coordinate offsets (`PictureCcsaoCandIndex in 0..=8`).
+const CCSAO_CAND_POS_X: [isize; 9] = [-1, 0, 1, -1, 0, 1, -1, 0, 1];
+const CCSAO_CAND_POS_Y: [[isize; 4]; 9] = [
+    [-1, 0, 2, 4],
+    [-1, 0, 2, 4],
+    [-1, 0, 2, 4],
+    [0, 0, 2, 4],
+    [0, 0, 2, 4],
+    [0, 0, 2, 4],
+    [1, 1, 2, 4],
+    [1, 1, 2, 4],
+    [1, 1, 2, 4],
+];
+
+/// Table 126: CCSAO edge mode luma coordinate offsets (`PictureCcsaoEdgeType in 0..=3`).
+const CCSAO_EDGE_TYPE_X: [[isize; 2]; 4] = [[-1, 1], [0, 0], [-1, 1], [1, -1]];
+const CCSAO_EDGE_TYPE_Y: [[[isize; 4]; 2]; 4] = [
+    [[0, 0, 2, 4], [0, 0, 2, 4]],
+    [[-1, 0, 2, 4], [1, 1, 2, 4]],
+    [[-1, 0, 2, 4], [1, 1, 2, 4]],
+    [[-1, 0, 2, 4], [1, 1, 2, 4]],
+];
+
+/// Section 9.11.3.2: Derive CCSAO chroma unit E3 `(cx0, cx1, cy0, cy1)` and `is_bottom_lcu`.
+/// Insets left column and top row by 1 chroma sample at picture (cplf=1) or patch (cplf=0) edges.
+#[inline]
+fn ccsao_chroma_unit(
+    pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    lcu_col: usize,
+    lcu_row: usize,
+) -> ((usize, usize, usize, usize), bool) {
+    let lcu = sqh.lcu_size.max(32);
+    let lx = lcu_col * lcu;
+    let ly = lcu_row * lcu;
+    let rx = (lx + lcu).min(pic.coded_w);
+    let by = (ly + lcu).min(pic.coded_h);
+    let (dx0, dx1, dy0, dy1) = lcu_patch_bounds_luma(pic, sqh, lcu_col, lcu_row);
+
+    let dom_cx0 = dx0 >> 1;
+    let dom_cx1 = dx1 >> 1;
+    let dom_cy0 = dy0 >> 1;
+    let dom_cy1 = dy1 >> 1;
+
+    let cx_start = (lx >> 1).max(dom_cx0);
+    let cy_start = (ly >> 1).max(dom_cy0);
+    let cx_end = (rx >> 1).min(dom_cx1);
+    let cy_end = (by >> 1).min(dom_cy1);
+
+    let x0 = if cx_start <= dom_cx0 {
+        cx_start + 1
+    } else {
+        cx_start
+    };
+    let y0 = if cy_start <= dom_cy0 {
+        cy_start + 1
+    } else {
+        cy_start
+    };
+    let is_bottom_lcu = cy_end >= dom_cy1;
+    ((x0, cx_end, y0, cy_end), is_bottom_lcu)
+}
+
+#[inline]
+fn ccsao_line_index(y_c: usize, lcu_h_c: usize, is_bottom_lcu: bool) -> usize {
+    if is_bottom_lcu {
+        return 0;
+    }
+    let ry = y_c % lcu_h_c;
+    if ry + 4 >= lcu_h_c {
+        lcu_h_c - 1 - ry
+    } else {
+        0
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ccsao_band_class(
+    dbf_y: &[i32],
+    w_y: usize,
+    dbf_c: &[i32],
+    w_c: usize,
+    x_c: usize,
+    y_c: usize,
+    line_idx: usize,
+    cand_idx: usize,
+    luma_bands: usize,
+    chroma_bands: usize,
+    bit_depth: i32,
+) -> usize {
+    let x_l = ((x_c << 1) as isize + CCSAO_CAND_POS_X[cand_idx]) as usize;
+    let y_l = ((y_c << 1) as isize + CCSAO_CAND_POS_Y[cand_idx][line_idx]) as usize;
+    let pl = dbf_y[y_l * w_y + x_l] as usize;
+    let pc = dbf_c[y_c * w_c + x_c] as usize;
+    let band_l = (pl * luma_bands) >> bit_depth;
+    let band_c = (pc * chroma_bands) >> bit_depth;
+    band_l * chroma_bands + band_c
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ccsao_edge_class(
+    dbf_y: &[i32],
+    w_y: usize,
+    dbf_c: &[i32],
+    w_c: usize,
+    x_c: usize,
+    y_c: usize,
+    line_idx: usize,
+    edge_type: usize,
+    edge_band_idx: usize,
+    edge_thr_idx: usize,
+    bit_depth: i32,
+) -> usize {
+    let x_l = x_c << 1;
+    let yc2 = (y_c << 1) as isize;
+    let y_l_off = match line_idx {
+        3 => 4isize,
+        2 => 2isize,
+        _ => 0isize,
+    };
+    let y_l = (yc2 + y_l_off) as usize;
+    let pl = dbf_y[y_l * w_y + x_l];
+    let a1 = CCSAO_EDGE_TYPE_X[edge_type][0];
+    let a2 = CCSAO_EDGE_TYPE_Y[edge_type][0][line_idx];
+    let b1 = CCSAO_EDGE_TYPE_X[edge_type][1];
+    let b2 = CCSAO_EDGE_TYPE_Y[edge_type][1][line_idx];
+    let pa = dbf_y[((yc2 + a2) as usize) * w_y + ((x_l as isize + a1) as usize)];
+    let pb = dbf_y[((yc2 + b2) as usize) * w_y + ((x_l as isize + b1) as usize)];
+    let diff1 = pl - pa;
+    let diff2 = pl - pb;
+    let thr = (edge_thr_idx as i32 + 1) * 2;
+    let c1 = if diff1 < 0 {
+        if diff1 < -thr {
+            0usize
+        } else {
+            1usize
+        }
+    } else if diff1 < thr {
+        2usize
+    } else {
+        3usize
+    };
+    let c2 = if diff2 < 0 {
+        if diff2 < -thr {
+            0usize
+        } else {
+            1usize
+        }
+    } else if diff2 < thr {
+        2usize
+    } else {
+        3usize
+    };
+    let band_num = if edge_band_idx <= 1 {
+        edge_band_idx + 1
+    } else {
+        edge_band_idx - 1
+    };
+    let band = if edge_band_idx < 2 {
+        ((pl as usize) * band_num) >> bit_depth
+    } else {
+        ((dbf_c[y_c * w_c + x_c] as usize) * band_num) >> bit_depth
+    };
+    band * 16 + c1 * 4 + c2
+}
+
+/// Apply normative CCSAO filtering in-place to `rec` (`Cb`/`Cr`), classifying from post-DBF
+/// pre-ESAO `dbf_ref` and adding offsets to post-ESAO `rec` (T/AI 109.2-2021 Section 9.11.3).
+pub fn ccsao_filter_picture(dbf_ref: &Avs3Pic, rec: &mut Avs3Pic, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    if !ph.ccsao.pic_enable[0] && !ph.ccsao.pic_enable[1] {
+        return;
+    }
+
+    let w_y = rec.coded_w;
+    let h_y = rec.coded_h;
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    if w_c == 0 || h_c == 0 {
+        return;
+    }
+
+    let bd = rec.bit_depth;
+    let max_pel = (1i32 << bd) - 1;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let lcu_h_c = sqh.lcu_size.max(32) >> 1;
+
+    let dbf_y = snapshot_plane(&dbf_ref.y_buf, dbf_ref.stride_y, dbf_ref.margin_y, w_y, h_y);
+
+    for cidx in 0..2 {
+        if !ph.ccsao.pic_enable[cidx] {
+            continue;
+        }
+        let dbf_c = if cidx == 0 {
+            snapshot_plane(&dbf_ref.u_buf, dbf_ref.stride_c, dbf_ref.margin_c, w_c, h_c)
+        } else {
+            snapshot_plane(&dbf_ref.v_buf, dbf_ref.stride_c, dbf_ref.margin_c, w_c, h_c)
+        };
+        let lcu_ctrl = ph.ccsao.lcu_ctrl[cidx];
+        let set_num = if lcu_ctrl {
+            usize::from(ph.ccsao.set_num[cidx].clamp(1, 4))
+        } else {
+            1
+        };
+
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if lcu_ctrl && ph.ccsao.lcu_enable[cidx].get(lcu_idx).copied().unwrap_or(1) == 0 {
+                    continue;
+                }
+                let set_idx = if lcu_ctrl && set_num > 1 {
+                    (ph.ccsao.lcu_set_idx[cidx].get(lcu_idx).copied().unwrap_or(0) as usize)
+                        .min(set_num - 1)
+                } else {
+                    0
+                };
+                let ((x0, x1, y0, y1), is_bottom_lcu) = ccsao_chroma_unit(rec, sqh, lc, lr);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+
+                let mode = ph.ccsao.mode[cidx][set_idx] & 1;
+                let offsets = &ph.ccsao.offset[cidx][set_idx];
+                let stride_c = rec.stride_c;
+                let margin_c = rec.margin_c;
+                let dst_buf = if cidx == 0 {
+                    &mut rec.u_buf
+                } else {
+                    &mut rec.v_buf
+                };
+
+                if mode == 0 {
+                    let cand_idx = usize::from(ph.ccsao.cand_idx[cidx][set_idx].min(8));
+                    let luma_bands = usize::from(ph.ccsao.luma_band_minus1[cidx][set_idx].min(15)) + 1;
+                    let chroma_bands =
+                        usize::from(ph.ccsao.chroma_band_minus1[cidx][set_idx].min(1)) + 1;
+                    for y_c in y0..y1 {
+                        let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bottom_lcu);
+                        let dst_row = (y_c + margin_c) * stride_c + margin_c;
+                        for x_c in x0..x1 {
+                            let cls = ccsao_band_class(
+                                &dbf_y,
+                                w_y,
+                                &dbf_c,
+                                w_c,
+                                x_c,
+                                y_c,
+                                line_idx,
+                                cand_idx,
+                                luma_bands,
+                                chroma_bands,
+                                bd,
+                            );
+                            let off = i32::from(offsets[cls]);
+                            if off != 0 {
+                                dst_buf[dst_row + x_c] =
+                                    clip_pel(i32::from(dst_buf[dst_row + x_c]) + off, max_pel);
+                            }
+                        }
+                    }
+                } else {
+                    let edge_type = usize::from(ph.ccsao.edge_type[cidx][set_idx].min(3));
+                    let edge_band_idx = usize::from(ph.ccsao.edge_band_idx[cidx][set_idx].min(3));
+                    let edge_thr_idx = usize::from(ph.ccsao.edge_thr_idx[cidx][set_idx].min(7));
+                    for y_c in y0..y1 {
+                        let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bottom_lcu);
+                        let dst_row = (y_c + margin_c) * stride_c + margin_c;
+                        for x_c in x0..x1 {
+                            let cls = ccsao_edge_class(
+                                &dbf_y,
+                                w_y,
+                                &dbf_c,
+                                w_c,
+                                x_c,
+                                y_c,
+                                line_idx,
+                                edge_type,
+                                edge_band_idx,
+                                edge_thr_idx,
+                                bd,
+                            );
+                            let off = i32::from(offsets[cls]);
+                            if off != 0 {
+                                dst_buf[dst_row + x_c] =
+                                    clip_pel(i32::from(dst_buf[dst_row + x_c]) + off, max_pel);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CcsaoCand {
+    est_rd: f64,
+    mode: u8,
+    cand_idx: u8,
+    luma_band_m1: u8,
+    chroma_band_m1: u8,
+    edge_type: u8,
+    edge_band_idx: u8,
+    edge_thr_idx: u8,
+    class_num: usize,
+    offsets: [i8; 32],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_ccsao_lcu_sse(
+    orig_c: &[i32],
+    rec_c: &[i32],
+    dbf_y: &[i32],
+    dbf_c: &[i32],
+    w_y: usize,
+    w_c: usize,
+    vis_cw: usize,
+    vis_ch: usize,
+    unit: (usize, usize, usize, usize),
+    is_bottom_lcu: bool,
+    lcu_h_c: usize,
+    cand: &CcsaoCand,
+    bit_depth: i32,
+) -> (i64, i64) {
+    let max_pel = (1i32 << bit_depth) - 1;
+    let (x0, x1, y0, y1) = unit;
+    let ex1 = x1.min(vis_cw);
+    let ey1 = y1.min(vis_ch);
+    let mut sb = 0i64;
+    let mut sa = 0i64;
+    for y_c in y0..ey1 {
+        let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bottom_lcu);
+        let row = y_c * w_c;
+        for x_c in x0..ex1 {
+            let p = rec_c[row + x_c];
+            let o = orig_c[row + x_c];
+            let cls = if cand.mode == 0 {
+                ccsao_band_class(
+                    dbf_y,
+                    w_y,
+                    dbf_c,
+                    w_c,
+                    x_c,
+                    y_c,
+                    line_idx,
+                    usize::from(cand.cand_idx),
+                    usize::from(cand.luma_band_m1) + 1,
+                    usize::from(cand.chroma_band_m1) + 1,
+                    bit_depth,
+                )
+            } else {
+                ccsao_edge_class(
+                    dbf_y,
+                    w_y,
+                    dbf_c,
+                    w_c,
+                    x_c,
+                    y_c,
+                    line_idx,
+                    usize::from(cand.edge_type),
+                    usize::from(cand.edge_band_idx),
+                    usize::from(cand.edge_thr_idx),
+                    bit_depth,
+                )
+            };
+            let pf = (p + i32::from(cand.offsets[cls])).clamp(0, max_pel);
+            let db = o - p;
+            let da = o - pf;
+            sb += i64::from(db * db);
+            sa += i64::from(da * da);
+        }
+    }
+    (sb, sa)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_ccsao_offsets_masked(
+    orig_c: &[i32],
+    rec_c: &[i32],
+    dbf_y: &[i32],
+    dbf_c: &[i32],
+    w_y: usize,
+    w_c: usize,
+    vis_cw: usize,
+    vis_ch: usize,
+    lcu_units: &[((usize, usize, usize, usize), bool)],
+    lcu_mask: &[bool],
+    lcu_h_c: usize,
+    cand: &CcsaoCand,
+    bit_depth: i32,
+    lambda_sse: f64,
+) -> [i8; 32] {
+    let mut sum_err = [0i64; 32];
+    let mut cnt = [0u32; 32];
+    for (idx, &(unit, is_bot)) in lcu_units.iter().enumerate() {
+        if !lcu_mask[idx] {
+            continue;
+        }
+        let (x0, x1, y0, y1) = unit;
+        let ex1 = x1.min(vis_cw);
+        let ey1 = y1.min(vis_ch);
+        for y_c in y0..ey1 {
+            let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bot);
+            let row = y_c * w_c;
+            for x_c in x0..ex1 {
+                let cls = if cand.mode == 0 {
+                    ccsao_band_class(
+                        dbf_y,
+                        w_y,
+                        dbf_c,
+                        w_c,
+                        x_c,
+                        y_c,
+                        line_idx,
+                        usize::from(cand.cand_idx),
+                        usize::from(cand.luma_band_m1) + 1,
+                        usize::from(cand.chroma_band_m1) + 1,
+                        bit_depth,
+                    )
+                } else {
+                    ccsao_edge_class(
+                        dbf_y,
+                        w_y,
+                        dbf_c,
+                        w_c,
+                        x_c,
+                        y_c,
+                        line_idx,
+                        usize::from(cand.edge_type),
+                        usize::from(cand.edge_band_idx),
+                        usize::from(cand.edge_thr_idx),
+                        bit_depth,
+                    )
+                };
+                sum_err[cls] += i64::from(orig_c[row + x_c] - rec_c[row + x_c]);
+                cnt[cls] += 1;
+            }
+        }
+    }
+    let mut out = [0i8; 32];
+    for cls in 0..cand.class_num {
+        let (off, _) = solve_esao_offset(sum_err[cls], cnt[cls], lambda_sse);
+        out[cls] = off;
+    }
+    out
+}
+
+fn encode_ccsao_comp(
+    orig_pic: &Avs3Pic,
+    dbf_y: &[i32],
+    dbf_ref: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    cidx: usize,
+    lambda_sse: f64,
+) {
+    let w_y = rec_pic.coded_w;
+    let h_y = rec_pic.coded_h;
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    let vis_cw = (orig_pic.width >> 1).min(w_c);
+    let vis_ch = (orig_pic.height >> 1).min(h_c);
+    let bd = rec_pic.bit_depth;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let num_lcus = lcu_cols * lcu_rows;
+    let lcu_h_c = sqh.lcu_size.max(32) >> 1;
+
+    ph.ccsao.pic_enable[cidx] = false;
+    ph.ccsao.lcu_ctrl[cidx] = false;
+    ph.ccsao.set_num[cidx] = 1;
+    ph.ccsao.lcu_enable[cidx] = vec![0u8; num_lcus];
+    ph.ccsao.lcu_set_idx[cidx] = vec![0u8; num_lcus];
+    if w_c == 0 || h_c == 0 || vis_cw == 0 || vis_ch == 0 {
+        return;
+    }
+
+    let (orig_buf, dbf_buf, rec_buf) = if cidx == 0 {
+        (&orig_pic.u_buf, &dbf_ref.u_buf, &rec_pic.u_buf)
+    } else {
+        (&orig_pic.v_buf, &dbf_ref.v_buf, &rec_pic.v_buf)
+    };
+    let orig_c = snapshot_plane(orig_buf, orig_pic.stride_c, orig_pic.margin_c, w_c, h_c);
+    let dbf_c = snapshot_plane(dbf_buf, dbf_ref.stride_c, dbf_ref.margin_c, w_c, h_c);
+    let rec_c = snapshot_plane(rec_buf, rec_pic.stride_c, rec_pic.margin_c, w_c, h_c);
+
+    let mut lcu_units = Vec::with_capacity(num_lcus);
+    for lr in 0..lcu_rows {
+        for lc in 0..lcu_cols {
+            lcu_units.push(ccsao_chroma_unit(rec_pic, sqh, lc, lr));
+        }
+    }
+
+    let levels = 1usize << bd;
+    let mut best_mode0: Option<CcsaoCand> = None;
+    let mut best_mode1: Option<CcsaoCand> = None;
+
+    // Mode 0 (Band): exact (p_luma, chroma_half) histogram folding across all 9 cand positions & 32 band combos
+    let mut hist_sum = vec![0i64; levels * 2];
+    let mut hist_cnt = vec![0u32; levels * 2];
+    for cand_idx in 0usize..9 {
+        hist_sum.fill(0);
+        hist_cnt.fill(0);
+        for &((x0, x1, y0, y1), is_bot) in &lcu_units {
+            let ex1 = x1.min(vis_cw);
+            let ey1 = y1.min(vis_ch);
+            for y_c in y0..ey1 {
+                let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bot);
+                let y_l = ((y_c << 1) as isize + CCSAO_CAND_POS_Y[cand_idx][line_idx]) as usize;
+                let row_y = y_l * w_y;
+                let row_c = y_c * w_c;
+                for x_c in x0..ex1 {
+                    let x_l = ((x_c << 1) as isize + CCSAO_CAND_POS_X[cand_idx]) as usize;
+                    let pl = dbf_y[row_y + x_l] as usize;
+                    let ch = ((dbf_c[row_c + x_c] as usize) * 2) >> bd;
+                    let idx = (pl << 1) + ch;
+                    hist_sum[idx] += i64::from(orig_c[row_c + x_c] - rec_c[row_c + x_c]);
+                    hist_cnt[idx] += 1;
+                }
+            }
+        }
+        for luma_bands in 1usize..=16 {
+            let mut b_sum_2 = [0i64; 32];
+            let mut b_cnt_2 = [0u32; 32];
+            for pl in 0..levels {
+                let bl = (pl * luma_bands) >> bd;
+                b_sum_2[bl << 1] += hist_sum[pl << 1];
+                b_cnt_2[bl << 1] += hist_cnt[pl << 1];
+                b_sum_2[(bl << 1) + 1] += hist_sum[(pl << 1) + 1];
+                b_cnt_2[(bl << 1) + 1] += hist_cnt[(pl << 1) + 1];
+            }
+            for chroma_bands in 1usize..=2 {
+                let class_num = luma_bands * chroma_bands;
+                let mut offsets = [0i8; 32];
+                let mut rd_est = lambda_sse * 12.0; // pic_en + lcu_ctrl + 10b mode0 hdr
+                let mut any_nz = false;
+                for bl in 0..luma_bands {
+                    if chroma_bands == 1 {
+                        let se = b_sum_2[bl << 1] + b_sum_2[(bl << 1) + 1];
+                        let cn = b_cnt_2[bl << 1] + b_cnt_2[(bl << 1) + 1];
+                        let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                        offsets[bl] = off;
+                        rd_est += j;
+                        if off != 0 {
+                            any_nz = true;
+                        }
+                    } else {
+                        for bc in 0..2 {
+                            let cls = (bl << 1) + bc;
+                            let (off, j) = solve_esao_offset(b_sum_2[cls], b_cnt_2[cls], lambda_sse);
+                            offsets[cls] = off;
+                            rd_est += j;
+                            if off != 0 {
+                                any_nz = true;
+                            }
+                        }
+                    }
+                }
+                if any_nz && best_mode0.as_ref().is_none_or(|b| rd_est < b.est_rd) {
+                    best_mode0 = Some(CcsaoCand {
+                        est_rd: rd_est,
+                        mode: 0,
+                        cand_idx: cand_idx as u8,
+                        luma_band_m1: (luma_bands - 1) as u8,
+                        chroma_band_m1: (chroma_bands - 1) as u8,
+                        edge_type: 0,
+                        edge_band_idx: 0,
+                        edge_thr_idx: 0,
+                        class_num,
+                        offsets,
+                    });
+                }
+            }
+        }
+    }
+
+    // Mode 1 (Edge): 4 orientations x 8 thresholds x 4 band configs via compact L1-resident histogram
+    for edge_type in 0usize..4 {
+        let mut e_sum = [[[0i64; 16]; 4]; 8];
+        let mut e_cnt = [[[0u32; 16]; 4]; 8];
+        let a1 = CCSAO_EDGE_TYPE_X[edge_type][0];
+        let b1 = CCSAO_EDGE_TYPE_X[edge_type][1];
+        for &((x0, x1, y0, y1), is_bot) in &lcu_units {
+            let ex1 = x1.min(vis_cw);
+            let ey1 = y1.min(vis_ch);
+            for y_c in y0..ey1 {
+                let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bot);
+                let yc2 = (y_c << 1) as isize;
+                let y_l_off = match line_idx {
+                    3 => 4isize,
+                    2 => 2isize,
+                    _ => 0isize,
+                };
+                let row_y = ((yc2 + y_l_off) as usize) * w_y;
+                let row_a = ((yc2 + CCSAO_EDGE_TYPE_Y[edge_type][0][line_idx]) as usize) * w_y;
+                let row_b = ((yc2 + CCSAO_EDGE_TYPE_Y[edge_type][1][line_idx]) as usize) * w_y;
+                let row_c = y_c * w_c;
+                for x_c in x0..ex1 {
+                    let x_l = x_c << 1;
+                    let pl = dbf_y[row_y + x_l];
+                    let pa = dbf_y[row_a + ((x_l as isize + a1) as usize)];
+                    let pb = dbf_y[row_b + ((x_l as isize + b1) as usize)];
+                    let d1 = pl - pa;
+                    let d2 = pl - pb;
+                    let lh = ((pl as usize) * 2) >> bd;
+                    let ch = ((dbf_c[row_c + x_c] as usize) * 2) >> bd;
+                    let bk = (lh << 1) + ch;
+                    let err = i64::from(orig_c[row_c + x_c] - rec_c[row_c + x_c]);
+                    for thr_idx in 0usize..8 {
+                        let thr = (thr_idx as i32 + 1) * 2;
+                        let c1 = if d1 < 0 {
+                            usize::from(d1 >= -thr)
+                        } else if d1 < thr {
+                            2
+                        } else {
+                            3
+                        };
+                        let c2 = if d2 < 0 {
+                            usize::from(d2 >= -thr)
+                        } else if d2 < thr {
+                            2
+                        } else {
+                            3
+                        };
+                        let sub = (c1 << 2) + c2;
+                        e_sum[thr_idx][bk][sub] += err;
+                        e_cnt[thr_idx][bk][sub] += 1;
+                    }
+                }
+            }
+        }
+        for thr_idx in 0usize..8 {
+            for edge_band_idx in 0usize..4 {
+                let band_num = if edge_band_idx <= 1 {
+                    edge_band_idx + 1
+                } else {
+                    edge_band_idx - 1
+                };
+                let class_num = band_num * 16;
+                let mut offsets = [0i8; 32];
+                let mut rd_est = lambda_sse * 10.0; // pic_en + lcu_ctrl + 8b mode1 hdr
+                let mut any_nz = false;
+                for sub in 0usize..16 {
+                    if band_num == 1 {
+                        let se = e_sum[thr_idx][0][sub]
+                            + e_sum[thr_idx][1][sub]
+                            + e_sum[thr_idx][2][sub]
+                            + e_sum[thr_idx][3][sub];
+                        let cn = e_cnt[thr_idx][0][sub]
+                            + e_cnt[thr_idx][1][sub]
+                            + e_cnt[thr_idx][2][sub]
+                            + e_cnt[thr_idx][3][sub];
+                        let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                        offsets[sub] = off;
+                        rd_est += j;
+                        if off != 0 {
+                            any_nz = true;
+                        }
+                    } else if edge_band_idx == 1 {
+                        // Luma 2-band (lh=0 -> bk 0,1; lh=1 -> bk 2,3)
+                        for lh in 0usize..2 {
+                            let se =
+                                e_sum[thr_idx][lh << 1][sub] + e_sum[thr_idx][(lh << 1) + 1][sub];
+                            let cn =
+                                e_cnt[thr_idx][lh << 1][sub] + e_cnt[thr_idx][(lh << 1) + 1][sub];
+                            let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                            offsets[lh * 16 + sub] = off;
+                            rd_est += j;
+                            if off != 0 {
+                                any_nz = true;
+                            }
+                        }
+                    } else {
+                        // Chroma 2-band (ch=0 -> bk 0,2; ch=1 -> bk 1,3)
+                        for ch in 0usize..2 {
+                            let se = e_sum[thr_idx][ch][sub] + e_sum[thr_idx][ch + 2][sub];
+                            let cn = e_cnt[thr_idx][ch][sub] + e_cnt[thr_idx][ch + 2][sub];
+                            let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                            offsets[ch * 16 + sub] = off;
+                            rd_est += j;
+                            if off != 0 {
+                                any_nz = true;
+                            }
+                        }
+                    }
+                }
+                if any_nz && best_mode1.as_ref().is_none_or(|b| rd_est < b.est_rd) {
+                    best_mode1 = Some(CcsaoCand {
+                        est_rd: rd_est,
+                        mode: 1,
+                        cand_idx: 0,
+                        luma_band_m1: 0,
+                        chroma_band_m1: 0,
+                        edge_type: edge_type as u8,
+                        edge_band_idx: edge_band_idx as u8,
+                        edge_thr_idx: thr_idx as u8,
+                        class_num,
+                        offsets,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut top_cands: Vec<CcsaoCand> = Vec::with_capacity(2);
+    if let Some(c) = best_mode0 {
+        top_cands.push(c);
+    }
+    if let Some(c) = best_mode1 {
+        top_cands.push(c);
+    }
+    if top_cands.is_empty() {
+        return;
+    }
+
+    let mut best_gain_rd = 0.0f64;
+    let mut best_cand: Option<CcsaoCand> = None;
+    let mut best_lcu_ctrl = false;
+    let mut best_lcu_en = vec![0u8; num_lcus];
+
+    for cand in &top_cands {
+        let mode_bits = if cand.mode == 0 { 10.0 } else { 8.0 };
+        let coeff_bits: f64 = (0..cand.class_num)
+            .map(|i| se_bits(i32::from(cand.offsets[i])))
+            .sum();
+
+        // Mode A: lcu_ctrl = false
+        let mut sb_vec = Vec::with_capacity(num_lcus);
+        let mut sa_vec = Vec::with_capacity(num_lcus);
+        let mut tot_ds_all = 0i64;
+        for &(unit, is_bot) in &lcu_units {
+            let (sb, sa) = eval_ccsao_lcu_sse(
+                &orig_c, &rec_c, dbf_y, &dbf_c, w_y, w_c, vis_cw, vis_ch, unit, is_bot, lcu_h_c,
+                cand, bd,
+            );
+            tot_ds_all += sa - sb;
+            sb_vec.push(sb);
+            sa_vec.push(sa);
+        }
+        let rd_no_ctrl = (tot_ds_all as f64) + lambda_sse * (2.0 + mode_bits + coeff_bits);
+        if rd_no_ctrl < best_gain_rd {
+            best_gain_rd = rd_no_ctrl;
+            best_cand = Some(cand.clone());
+            best_lcu_ctrl = false;
+            best_lcu_en.fill(1);
+        }
+
+        // Mode B: lcu_ctrl = true, set_num = 1 (with 1 refinement round over enabled LCUs)
+        let mut mask = vec![false; num_lcus];
+        let mut any_on = false;
+        let mut any_off = false;
+        for idx in 0..num_lcus {
+            if ((sa_vec[idx] - sb_vec[idx]) as f64) + lambda_sse < 0.0 {
+                mask[idx] = true;
+                any_on = true;
+            } else {
+                any_off = true;
+            }
+        }
+        if any_on && any_off {
+            let mut ref_cand = cand.clone();
+            ref_cand.offsets = solve_ccsao_offsets_masked(
+                &orig_c, &rec_c, dbf_y, &dbf_c, w_y, w_c, vis_cw, vis_ch, &lcu_units, &mask,
+                lcu_h_c, cand, bd, lambda_sse,
+            );
+            let mut tot_ds = 0i64;
+            let mut en_vec = vec![0u8; num_lcus];
+            for (idx, &(unit, is_bot)) in lcu_units.iter().enumerate() {
+                let (sb, sa) = eval_ccsao_lcu_sse(
+                    &orig_c, &rec_c, dbf_y, &dbf_c, w_y, w_c, vis_cw, vis_ch, unit, is_bot,
+                    lcu_h_c, &ref_cand, bd,
+                );
+                if ((sa - sb) as f64) + lambda_sse < 0.0 {
+                    en_vec[idx] = 1;
+                    tot_ds += sa - sb;
+                }
+            }
+            if en_vec.iter().any(|&e| e != 0) {
+                let ref_bits: f64 = (0..ref_cand.class_num)
+                    .map(|i| se_bits(i32::from(ref_cand.offsets[i])))
+                    .sum();
+                let rd_ctrl = (tot_ds as f64)
+                    + lambda_sse * (4.0 + mode_bits + ref_bits + (num_lcus as f64));
+                if rd_ctrl < best_gain_rd {
+                    best_gain_rd = rd_ctrl;
+                    best_cand = Some(ref_cand);
+                    best_lcu_ctrl = true;
+                    best_lcu_en = en_vec;
+                }
+            }
+        }
+    }
+
+    if let Some(winner) = best_cand {
+        ph.ccsao.pic_enable[cidx] = true;
+        ph.ccsao.lcu_ctrl[cidx] = best_lcu_ctrl;
+        ph.ccsao.set_num[cidx] = 1;
+        ph.ccsao.mode[cidx][0] = winner.mode;
+        ph.ccsao.cand_idx[cidx][0] = winner.cand_idx;
+        ph.ccsao.luma_band_minus1[cidx][0] = winner.luma_band_m1;
+        ph.ccsao.chroma_band_minus1[cidx][0] = winner.chroma_band_m1;
+        ph.ccsao.edge_type[cidx][0] = winner.edge_type;
+        ph.ccsao.edge_band_idx[cidx][0] = winner.edge_band_idx;
+        ph.ccsao.edge_thr_idx[cidx][0] = winner.edge_thr_idx;
+        ph.ccsao.offset[cidx][0] = winner.offsets;
+        ph.ccsao.lcu_enable[cidx] = best_lcu_en;
+    }
+}
+
+/// Optimize CCSAO parameters for `rec` vs `orig` (classifying from post-DBF pre-ESAO `dbf_ref`),
+/// update `ph.ccsao`, and apply the winning CCSAO offsets in-place to `rec`.
+pub fn ccsao_encode_picture(
+    orig: &Avs3Pic,
+    dbf_ref: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+) {
+    let num_lcus = sqh.pic_width_in_lcu.max(1) * sqh.pic_height_in_lcu.max(1);
+    ph.ccsao = Default::default();
+    for cidx in 0..2 {
+        ph.ccsao.lcu_enable[cidx] = vec![0u8; num_lcus];
+        ph.ccsao.lcu_set_idx[cidx] = vec![0u8; num_lcus];
+    }
+    if sqh.ccsao_enable_flag == 0 || rec.coded_w == 0 || rec.coded_h == 0 {
+        return;
+    }
+
+    let dbf_y = snapshot_plane(
+        &dbf_ref.y_buf,
+        dbf_ref.stride_y,
+        dbf_ref.margin_y,
+        rec.coded_w,
+        rec.coded_h,
+    );
+    encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 0, lambda_sse);
+    encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lambda_sse);
+
+    ccsao_filter_picture(dbf_ref, rec, sqh, ph);
+}
+
+/* =========================================================================
  * Unit Tests
  * ========================================================================= */
 
@@ -2805,5 +3655,106 @@ mod tests {
 
         alf_filter_picture(&mut rec_replay, &sqh, &ph);
         assert_eq!(rec.y_buf, rec_replay.y_buf);
+    }
+
+    #[test]
+    fn test_ccsao_mode0_mode1_boundary_lineindex_and_rd_gain() {
+        for &(bd, cplf) in &[(8i32, true), (10i32, false)] {
+            let (mut sqh, mut ph, mut orig, mut rec) =
+                make_sqh_and_pics(192, 136, bd, false, false, false, cplf, 2, 2);
+            sqh.ccsao_enable_flag = 1;
+            let max_pel = (1i32 << bd) - 1;
+            let shift = bd - 8;
+
+            // Construct strong luma-correlated chroma error (luma high -> Cb low by -4, Cr high by +4)
+            for y in 0..orig.coded_h {
+                let oy = orig.y_offset(0, y as isize);
+                let ry = rec.y_offset(0, y as isize);
+                for x in 0..orig.coded_w {
+                    let yv = (if ((x >> 3) + (y >> 3)) & 1 == 0 { 64 } else { 196 }) << shift;
+                    orig.y_buf[oy + x] = yv.clamp(0, max_pel) as Pel;
+                    rec.y_buf[ry + x] = yv.clamp(0, max_pel) as Pel;
+                }
+            }
+            let cw = orig.coded_w >> 1;
+            let ch = orig.coded_h >> 1;
+            for cy in 0..ch {
+                let oc = orig.c_offset(0, cy as isize);
+                let rc = rec.c_offset(0, cy as isize);
+                for cx in 0..cw {
+                    let y_hi = i32::from(rec.y_pixel((cx << 1) as isize, (cy << 1) as isize))
+                        >= (128 << shift);
+                    let u_orig = (128i32 << shift) as Pel;
+                    let v_orig = (128i32 << shift) as Pel;
+                    orig.u_buf[oc + cx] = u_orig;
+                    orig.v_buf[oc + cx] = v_orig;
+                    let du = if y_hi { -(4i32 << shift) } else { 3i32 << shift };
+                    let dv = if y_hi { 5i32 << shift } else { -(3i32 << shift) };
+                    rec.u_buf[rc + cx] = (i32::from(u_orig) + du).clamp(0, max_pel) as Pel;
+                    rec.v_buf[rc + cx] = (i32::from(v_orig) + dv).clamp(0, max_pel) as Pel;
+                }
+            }
+
+            let dbf_ref = rec.clone();
+            let sse_u0 = plane_sse(&orig, &rec, 1);
+            let sse_v0 = plane_sse(&orig, &rec, 2);
+            let u_tl_before = rec.u_pixel(0, 0);
+            let mut rec_replay = rec.clone();
+
+            ccsao_encode_picture(&orig, &dbf_ref, &mut rec, &sqh, &mut ph, 0.5);
+
+            assert!(ph.ccsao.pic_enable[0], "CCSAO Cb should enable");
+            assert!(ph.ccsao.pic_enable[1], "CCSAO Cr should enable");
+            // Top-left chroma pixel (0,0) is inset by E3 -> must remain untouched
+            assert_eq!(rec.u_pixel(0, 0), u_tl_before);
+            assert!(plane_sse(&orig, &rec, 1) < sse_u0);
+            assert!(plane_sse(&orig, &rec, 2) < sse_v0);
+            for cidx in 0..2 {
+                for &v in &ph.ccsao.offset[cidx][0] {
+                    assert!((-15..=15).contains(&v));
+                }
+            }
+
+            // Replaying ccsao_filter_picture on (dbf_ref, pre-CCSAO rec) must match 0-LSB
+            ccsao_filter_picture(&dbf_ref, &mut rec_replay, &sqh, &ph);
+            assert_eq!(rec.u_buf, rec_replay.u_buf);
+            assert_eq!(rec.v_buf, rec_replay.v_buf);
+        }
+
+        // Verify exact Mode 1 (Edge) + lineIndex=3 (+4 luma row clamp on non-bottom LCU)
+        let (mut sqh, mut ph, _, mut rec) =
+            make_sqh_and_pics(128, 128, 8, false, false, false, true, 1, 1);
+        sqh.ccsao_enable_flag = 1;
+        for y in 0..128 {
+            let r = rec.y_offset(0, y as isize);
+            for x in 0..128 {
+                rec.y_buf[r + x] = 100;
+            }
+        }
+        // Row y_c = 28 (lcu_h_c = 32 -> ry = 28 = 32-4 -> lineIndex = 3 -> yL = 56 + 4 = 60!)
+        // Put edge spike at luma (x=10, y=60) so diff1 = 150-100 = +50 >= thr, diff2 = +50 >= thr -> c1=3, c2=3 -> cls=15
+        let sp = rec.y_offset(10, 60);
+        rec.y_buf[sp] = 150;
+        for cy in 0..64 {
+            let rc = rec.c_offset(0, cy as isize);
+            for cx in 0..64 {
+                rec.u_buf[rc + cx] = 120;
+            }
+        }
+        let dbf_ref = rec.clone();
+        // Mutate rec.u_buf post-ESAO by +2 to prove CCSAO adds offset to post-ESAO rec, classifying from dbf_ref
+        let u_pos = rec.c_offset(5, 28);
+        rec.u_buf[u_pos] = 122;
+
+        ph.ccsao.pic_enable = [true, false];
+        ph.ccsao.lcu_ctrl = [false, false];
+        ph.ccsao.mode[0][0] = 1; // Mode 1 Edge
+        ph.ccsao.edge_type[0][0] = 0; // X=[-1, 1], Y=[0,0,2,4]
+        ph.ccsao.edge_band_idx[0][0] = 0; // 1 band -> cls = c1*4 + c2
+        ph.ccsao.edge_thr_idx[0][0] = 2; // thr = 6
+        ph.ccsao.offset[0][0][15] = 7; // c1=3, c2=3
+
+        ccsao_filter_picture(&dbf_ref, &mut rec, &sqh, &ph);
+        assert_eq!(rec.u_pixel(5, 28), 129); // 122 + 7 = 129
     }
 }
