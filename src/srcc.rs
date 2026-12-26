@@ -2,6 +2,8 @@
 //! (T/AI 109.2-2021 Section 7.1.7 Table 36, Section 8.3.3.2.23-25,
 //! Section 8.3.4.20-21, Appendix E, Appendix H).
 
+use std::sync::OnceLock;
+
 use crate::maec::{
     MaecEncoder, CTX_COEFF_GTX, CTX_SCAN_REGION_X, CTX_SCAN_REGION_Y, CTX_SIG_FLAG,
 };
@@ -21,10 +23,68 @@ const GROUP_INDEX: [usize; 32] = [
 ];
 
 /* =========================================================================
- * Appendix E: initScanOrder(scanOrder, xSize, ySize, width)
+ * Appendix E: Static Packed Diagonal Scan Table (OnceLock, 1..=32 x 1..=32)
  * ========================================================================= */
 
-/// Public Appendix E diagonal scan order builder for SRCC-coupled RDOQ.
+struct ScanOrderTable {
+    data: Box<[u16]>,
+    offsets: [[u32; 32]; 32],
+}
+
+static SCAN_ORDER_TABLE: OnceLock<ScanOrderTable> = OnceLock::new();
+
+fn build_scan_order_table() -> ScanOrderTable {
+    // Total entries across all (x_size, y_size) in 1..=32 x 1..=32: (32*33/2)^2 = 278,784 u16 (~544 KB).
+    let mut data = Vec::with_capacity(278_784);
+    let mut offsets = [[0u32; 32]; 32];
+
+    for x_size in 1..=32usize {
+        for y_size in 1..=32usize {
+            offsets[x_size - 1][y_size - 1] = data.len() as u32;
+            let num_line = x_size + y_size - 1;
+            data.push(0u16); // (0, 0)
+            for l in 1..num_line {
+                if (l & 1) != 0 {
+                    let mut x = l.min(x_size - 1) as isize;
+                    let mut y = l.saturating_sub(x_size - 1) as isize;
+                    while x >= 0 && (y as usize) < y_size {
+                        data.push((((y as usize) << 5) | (x as usize)) as u16);
+                        x -= 1;
+                        y += 1;
+                    }
+                } else {
+                    let mut y = l.min(y_size - 1) as isize;
+                    let mut x = l.saturating_sub(y_size - 1) as isize;
+                    while y >= 0 && (x as usize) < x_size {
+                        data.push((((y as usize) << 5) | (x as usize)) as u16);
+                        x += 1;
+                        y -= 1;
+                    }
+                }
+            }
+        }
+    }
+    debug_assert_eq!(data.len(), 278_784);
+    ScanOrderTable {
+        data: data.into_boxed_slice(),
+        offsets,
+    }
+}
+
+/// Return a precomputed static Appendix E diagonal scan slice for `(x_size, y_size) in 1..=32 x 1..=32`.
+///
+/// Each `u16` entry packs `(py << 5) | px`, so callers unpack `px = code & 31`, `py = code >> 5`,
+/// and `blkpos = (py << log2_w) | px` without per-TU stack zeroing or loop construction.
+#[inline]
+pub fn get_scan_order_yx(x_size: usize, y_size: usize) -> &'static [u16] {
+    debug_assert!((1..=32).contains(&x_size) && (1..=32).contains(&y_size));
+    let tbl = SCAN_ORDER_TABLE.get_or_init(build_scan_order_table);
+    let start = tbl.offsets[x_size - 1][y_size - 1] as usize;
+    let len = x_size * y_size;
+    &tbl.data[start..start + len]
+}
+
+/// Public Appendix E diagonal scan order builder for compatibility.
 pub fn init_scan_order_pub(
     scan_order: &mut [u16; 1024],
     x_size: usize,
@@ -238,58 +298,184 @@ pub fn srcc_gtx_ctx(
  * Section 8.3.4.21 Table 82: 0th-order Exp-Golomb Bypass Coding
  * ========================================================================= */
 
+#[inline]
 fn encode_eg0_ep(ae: &mut MaecEncoder, val: u32) {
     let code = val + 1;
-    let mut m = 0u32;
-    while (1u32 << (m + 1)) <= code {
-        m += 1;
-    }
-    for _ in 0..m {
-        ae.encode_ep(0);
-    }
-    ae.encode_ep(1);
-    if m > 0 {
-        ae.encode_ep_bins(code - (1u32 << m), m);
+    let m = 31 - code.leading_zeros();
+    if m <= 15 {
+        // m leading zeros + leading '1' of `code` + m suffix bits in one MSB-first pass
+        ae.encode_ep_bins(code, 2 * m + 1);
+    } else {
+        ae.encode_ep_bins(0, m);
+        ae.encode_ep_bins(code, m + 1);
     }
 }
 
 /* =========================================================================
- * Section 8.3.3.2.24 & 8.3.3.2.25: Luma Position-Region Offset
+ * Section 8.3.3.2.24 & 8.3.3.2.25: Precomputed TU-Level SRCC Context Thresholds
  * ========================================================================= */
+
+const INTRA_REGION_LUT: [usize; 7] = [4, 4, 12, 8, 8, 8, 8];
+
+/// Precomputed TU-level SRCC context thresholds and base offsets (Sec 8.3.3.2.24–25).
+///
+/// Precomputes `sr_x/4`, `sr_x/2`, `3*sr_x/4` (and `y` equivalents) plus `sig_base`/`gtx_base`
+/// once per TU so inner coefficient loops in `srcc_encode_block` and `quant::quant_block_rdoq`
+/// use branchless threshold counts + LUT lookup and TU-local `fill_ctx_pair_costs_q8` caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SrccRegionThresholds {
+    pub sr_x: usize,
+    pub sr_y: usize,
+    pub t1x: usize,
+    pub t2x: usize,
+    pub t3x: usize,
+    pub t1y: usize,
+    pub t2y: usize,
+    pub t3y: usize,
+    /// Relative offset into `CTX_SIG_FLAG` (`0`, `17`, `34` for luma; `51` for chroma).
+    pub sig_base: usize,
+    /// Number of contiguous `CTX_SIG_FLAG` models used by this TU (`17` luma, `9` chroma).
+    pub sig_len: usize,
+    /// Relative offset into `CTX_COEFF_GTX` (`0` for luma; `17` for chroma).
+    pub gtx_base: usize,
+    /// Number of contiguous `CTX_COEFF_GTX` models used by this TU (`17` luma, `5` chroma).
+    pub gtx_len: usize,
+    pub is_chroma: bool,
+    pub is_intra: bool,
+}
+
+impl SrccRegionThresholds {
+    #[inline(always)]
+    pub const fn new(sr_x: usize, sr_y: usize, is_chroma: bool, is_intra: bool) -> Self {
+        let scan_area = (sr_x + 1) * (sr_y + 1);
+        let (sig_base, sig_len, gtx_base, gtx_len) = if is_chroma {
+            (51, 9, 17, 5)
+        } else {
+            let sb = if scan_area <= 4 {
+                0
+            } else if scan_area <= 16 {
+                17
+            } else {
+                34
+            };
+            (sb, 17, 0, 17)
+        };
+        Self {
+            sr_x,
+            sr_y,
+            t1x: sr_x >> 2,
+            t2x: sr_x >> 1,
+            t3x: (sr_x * 3) >> 2,
+            t1y: sr_y >> 2,
+            t2y: sr_y >> 1,
+            t3y: (sr_y * 3) >> 2,
+            sig_base,
+            sig_len,
+            gtx_base,
+            gtx_len,
+            is_chroma,
+            is_intra,
+        }
+    }
+
+    /// Absolute base context index in `MaecEncoder::ctx` for this TU's `significant_flag` slice.
+    #[inline(always)]
+    pub const fn sig_ctx_base(&self) -> usize {
+        CTX_SIG_FLAG + self.sig_base
+    }
+
+    /// Absolute base context index in `MaecEncoder::ctx` for this TU's `coeff_abs_level_gt*` slice.
+    #[inline(always)]
+    pub const fn gtx_ctx_base(&self) -> usize {
+        CTX_COEFF_GTX + self.gtx_base
+    }
+
+    /// Branchless luma region offset (`0`, `4`, `8`, or `12`), identical to `luma_region_offset`.
+    #[inline(always)]
+    pub const fn luma_region_offset(&self, px: usize, py: usize) -> usize {
+        if (px | py) == 0 {
+            return 0;
+        }
+        if self.is_intra {
+            let ix =
+                (px > self.t1x) as usize + (px > self.t2x) as usize + (px > self.t3x) as usize;
+            let iy =
+                (py > self.t1y) as usize + (py > self.t2y) as usize + (py > self.t3y) as usize;
+            INTRA_REGION_LUT[ix + iy]
+        } else if px <= self.t2x && py <= self.t2y {
+            4
+        } else {
+            8
+        }
+    }
+
+    /// Relative context index in `0..self.sig_len` for TU-local RDOQ cache indexing.
+    #[inline(always)]
+    pub const fn sig_ctx_rel(&self, px: usize, py: usize, num_gt0: usize) -> usize {
+        if px == self.sr_x && py == self.sr_y {
+            return 0;
+        }
+        let reg = if !self.is_chroma {
+            self.luma_region_offset(px, py)
+        } else if (px | py) != 0 {
+            4
+        } else {
+            0
+        };
+        let n = if num_gt0 < 3 { num_gt0 } else { 3 };
+        reg + n + 1
+    }
+
+    /// Absolute `CTX_SIG_FLAG + ...` context index.
+    #[inline(always)]
+    pub const fn sig_ctx(&self, px: usize, py: usize, num_gt0: usize) -> usize {
+        CTX_SIG_FLAG + self.sig_base + self.sig_ctx_rel(px, py, num_gt0)
+    }
+
+    /// Relative `(gt1_rel, gt2_rel)` context indices in `0..self.gtx_len` for TU-local RDOQ cache indexing.
+    #[inline(always)]
+    pub const fn gtx_ctx_rel(
+        &self,
+        first_nz_coded: bool,
+        px: usize,
+        py: usize,
+        num_gt1: usize,
+        num_gt2: usize,
+    ) -> (usize, usize) {
+        if !first_nz_coded {
+            return (0, 0);
+        }
+        let reg = if !self.is_chroma {
+            self.luma_region_offset(px, py)
+        } else {
+            0
+        };
+        let n1 = if num_gt1 < 3 { num_gt1 } else { 3 };
+        let n2 = if num_gt2 < 3 { num_gt2 } else { 3 };
+        (reg + n1 + 1, reg + n2 + 1)
+    }
+
+    /// Absolute `(ctx_gt1, ctx_gt2)` context indices in `CTX_COEFF_GTX + ...`.
+    #[inline(always)]
+    pub const fn gtx_ctx(
+        &self,
+        first_nz_coded: bool,
+        px: usize,
+        py: usize,
+        num_gt1: usize,
+        num_gt2: usize,
+    ) -> (usize, usize) {
+        let (r1, r2) = self.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
+        (
+            CTX_COEFF_GTX + self.gtx_base + r1,
+            CTX_COEFF_GTX + self.gtx_base + r2,
+        )
+    }
+}
 
 #[inline]
 fn luma_region_offset(px: usize, py: usize, sr_x: usize, sr_y: usize, is_intra: bool) -> usize {
-    if px == 0 && py == 0 {
-        return 0;
-    }
-    if is_intra {
-        let ix = if px <= sr_x / 2 {
-            if px <= sr_x / 4 { 0 } else { 1 }
-        } else if px <= (sr_x * 3) / 4 {
-            2
-        } else {
-            3
-        };
-        let iy = if py <= sr_y / 2 {
-            if py <= sr_y / 4 { 0 } else { 1 }
-        } else if py <= (sr_y * 3) / 4 {
-            2
-        } else {
-            3
-        };
-        let s = ix + iy;
-        if s <= 1 {
-            4
-        } else if s > 2 {
-            8
-        } else {
-            12
-        }
-    } else if px <= sr_x / 2 && py <= sr_y / 2 {
-        4
-    } else {
-        8
-    }
+    SrccRegionThresholds::new(sr_x, sr_y, false, is_intra).luma_region_offset(px, py)
 }
 
 /* =========================================================================
@@ -343,21 +529,23 @@ pub fn srcc_encode_block(
     encode_scan_region(ae, sr_x, w, is_chroma, CTX_SCAN_REGION_X);
     encode_scan_region(ae, sr_y, h, is_chroma, CTX_SCAN_REGION_Y);
 
-    // 2. Build reverse diagonal scan order over (0,0)..(sr_x, sr_y)
-    let mut scan_order = [0u16; 1024];
-    let scan_area = init_scan_order(&mut scan_order, sr_x + 1, sr_y + 1, w);
+    // 2. Fetch precomputed static Appendix E diagonal scan over (0,0)..(sr_x, sr_y)
+    let scan_yx = get_scan_order_yx(sr_x + 1, sr_y + 1);
+    let scan_area = scan_yx.len();
     let last_scan_pos = scan_area - 1;
     let last_set = last_scan_pos >> 4;
     let log2_w = avs3_log2(w);
+    let reg = SrccRegionThresholds::new(sr_x, sr_y, is_chroma, is_intra);
 
     let mut is_last_x = false;
     let mut is_last_y = false;
     let mut first_nz_coded = false;
 
-    // Preserves M1 verified fix #18: pre5_gt0 and pre5_gtx persist across all 16-coeff subsets
+    // Preserves M1 verified fix #18: 5-bit rolling masks persist across all 16-coeff subsets
     // over the entire (0,0)..(ScanRegionX, ScanRegionY) region (Sec 8.3.3.2.24 / 8.3.3.2.25).
-    let mut pre5_gt0 = [0u8; 5];
-    let mut pre5_gtx = [0u8; 5];
+    let mut pre5_gt0_mask = 0u32;
+    let mut pre5_gt1_mask = 0u32;
+    let mut pre5_gt2_mask = 0u32;
 
     // 3. Process 16-coeff subsets in reverse scan order
     for set_idx in (0..=last_set).rev() {
@@ -371,24 +559,19 @@ pub fn srcc_encode_block(
 
         // Pass 1: significant_flag
         for n in (0..=n_start).rev() {
-            let blkpos = scan_order[set_pos + n] as usize;
-            let px = blkpos & (w - 1);
-            let py = blkpos >> log2_w;
-            let sig = if coeffs[blkpos] != 0 { 1u8 } else { 0u8 };
+            let code = scan_yx[set_pos + n] as usize;
+            let px = code & 31;
+            let py = code >> 5;
+            let blkpos = (py << log2_w) | px;
+            let sig = u32::from(coeffs[blkpos] != 0);
 
             if (px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x) {
                 // Normatively inferred to 1
                 debug_assert_eq!(sig, 1);
             } else {
-                let num_gt0 = (pre5_gt0[0]
-                    + pre5_gt0[1]
-                    + pre5_gt0[2]
-                    + pre5_gt0[3]
-                    + pre5_gt0[4]) as usize;
-                let ctx_idx = srcc_sig_ctx(
-                    scan_area, px, py, sr_x, sr_y, is_chroma, is_intra, num_gt0,
-                );
-                ae.encode_bin(sig as u32, ctx_idx);
+                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                let ctx_idx = reg.sig_ctx(px, py, num_gt0);
+                ae.encode_bin(sig, ctx_idx);
             }
 
             if sig != 0 {
@@ -401,8 +584,7 @@ pub fn srcc_encode_block(
                 set_nz += 1;
             }
 
-            pre5_gt0.copy_within(0..4, 1);
-            pre5_gt0[0] = sig;
+            pre5_gt0_mask = ((pre5_gt0_mask << 1) | sig) & 0x1F;
         }
 
         if set_nz == 0 {
@@ -412,58 +594,48 @@ pub fn srcc_encode_block(
         // Pass 2: coeff_abs_level_greater1_flag & coeff_abs_level_greater2_flag
         let mut escape_present = false;
         for n in (0..=n_start).rev() {
-            let blkpos = scan_order[set_pos + n] as usize;
+            let code = scan_yx[set_pos + n] as usize;
+            let px = code & 31;
+            let py = code >> 5;
+            let blkpos = (py << log2_w) | px;
             let c = coeffs[blkpos] as i32;
             if c == 0 {
                 continue;
             }
             let abs_val = c.unsigned_abs();
-            let px = blkpos & (w - 1);
-            let py = blkpos >> log2_w;
 
             let (ctx_gt1, ctx_gt2) = if first_nz_coded {
-                let mut num_gt1 = 0usize;
-                let mut num_gt2 = 0usize;
-                for &v in &pre5_gtx {
-                    if v > 1 {
-                        num_gt1 += 1;
-                    }
-                    if v > 2 {
-                        num_gt2 += 1;
-                    }
-                }
-                srcc_gtx_ctx(
-                    is_chroma, is_intra, true, px, py, sr_x, sr_y, num_gt1, num_gt2,
-                )
+                let num_gt1 = pre5_gt1_mask.count_ones() as usize;
+                let num_gt2 = pre5_gt2_mask.count_ones() as usize;
+                reg.gtx_ctx(true, px, py, num_gt1, num_gt2)
             } else {
-                srcc_gtx_ctx(is_chroma, is_intra, false, px, py, sr_x, sr_y, 0, 0)
+                reg.gtx_ctx(false, px, py, 0, 0)
             };
             first_nz_coded = true;
 
-            let gt1 = if abs_val > 1 { 1u32 } else { 0u32 };
+            let gt1 = u32::from(abs_val > 1);
             ae.encode_bin(gt1, ctx_gt1);
 
-            let clamped_abs = if gt1 != 0 {
-                let gt2 = if abs_val > 2 { 1u32 } else { 0u32 };
-                ae.encode_bin(gt2, ctx_gt2);
-                if gt2 != 0 {
+            let gt2 = if gt1 != 0 {
+                let g2 = u32::from(abs_val > 2);
+                ae.encode_bin(g2, ctx_gt2);
+                if g2 != 0 {
                     escape_present = true;
-                    3u8
-                } else {
-                    2u8
                 }
+                g2
             } else {
-                1u8
+                0
             };
 
-            pre5_gtx.copy_within(0..4, 1);
-            pre5_gtx[0] = clamped_abs;
+            pre5_gt1_mask = ((pre5_gt1_mask << 1) | gt1) & 0x1F;
+            pre5_gt2_mask = ((pre5_gt2_mask << 1) | gt2) & 0x1F;
         }
 
         // Pass 3: coeff_abs_level_remaining (base_level = 3, EG0 bypass)
         if escape_present {
             for n in (0..=n_start).rev() {
-                let blkpos = scan_order[set_pos + n] as usize;
+                let code = scan_yx[set_pos + n] as usize;
+                let blkpos = ((code >> 5) << log2_w) | (code & 31);
                 let c = coeffs[blkpos] as i32;
                 if c != 0 {
                     let abs_val = c.unsigned_abs();
@@ -476,7 +648,8 @@ pub fn srcc_encode_block(
 
         // Pass 4: coeff_sign (bypass: 0 = positive, 1 = negative)
         for n in (0..=n_start).rev() {
-            let blkpos = scan_order[set_pos + n] as usize;
+            let code = scan_yx[set_pos + n] as usize;
+            let blkpos = ((code >> 5) << log2_w) | (code & 31);
             let c = coeffs[blkpos];
             if c != 0 {
                 ae.encode_ep(if c < 0 { 1 } else { 0 });
@@ -845,6 +1018,420 @@ mod tests {
                             srcc_gtx_ctx(is_chroma, is_intra, true, 2, 3, 7, 7, num, num);
                         assert!((CTX_COEFF_GTX..CTX_COEFF_GTX + 22).contains(&g1));
                         assert!((CTX_COEFF_GTX..CTX_COEFF_GTX + 22).contains(&g2));
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_eg0_ep_ref(ae: &mut MaecEncoder, val: u32) {
+        let code = val + 1;
+        let mut m = 0u32;
+        while (1u32 << (m + 1)) <= code {
+            m += 1;
+        }
+        for _ in 0..m {
+            ae.encode_ep(0);
+        }
+        ae.encode_ep(1);
+        if m > 0 {
+            ae.encode_ep_bins(code - (1u32 << m), m);
+        }
+    }
+
+    fn srcc_encode_block_array_ref(
+        ae: &mut MaecEncoder,
+        coeffs: &[Coeff],
+        w: usize,
+        h: usize,
+        is_chroma: bool,
+        is_intra: bool,
+    ) {
+        let max_x = w.min(32);
+        let max_y = h.min(32);
+        let mut sr_x: isize = -1;
+        let mut sr_y: isize = -1;
+        for y in 0..max_y {
+            for x in 0..max_x {
+                if coeffs[y * w + x] != 0 {
+                    sr_x = sr_x.max(x as isize);
+                    sr_y = sr_y.max(y as isize);
+                }
+            }
+        }
+        let sr_x = sr_x as usize;
+        let sr_y = sr_y as usize;
+        encode_scan_region(ae, sr_x, w, is_chroma, CTX_SCAN_REGION_X);
+        encode_scan_region(ae, sr_y, h, is_chroma, CTX_SCAN_REGION_Y);
+
+        let mut scan_order = [0u16; 1024];
+        let scan_area = init_scan_order(&mut scan_order, sr_x + 1, sr_y + 1, w);
+        let last_scan_pos = scan_area - 1;
+        let last_set = last_scan_pos >> 4;
+        let log2_w = avs3_log2(w);
+
+        let mut is_last_x = false;
+        let mut is_last_y = false;
+        let mut first_nz_coded = false;
+        let mut pre5_gt0 = [0u8; 5];
+        let mut pre5_gtx = [0u8; 5];
+
+        for set_idx in (0..=last_set).rev() {
+            let set_pos = set_idx << 4;
+            let n_start = if set_idx == last_set {
+                last_scan_pos - set_pos
+            } else {
+                15
+            };
+            let mut set_nz = 0usize;
+            for n in (0..=n_start).rev() {
+                let blkpos = scan_order[set_pos + n] as usize;
+                let px = blkpos & (w - 1);
+                let py = blkpos >> log2_w;
+                let sig = u8::from(coeffs[blkpos] != 0);
+                if !((px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x))
+                {
+                    let num_gt0 = (pre5_gt0[0]
+                        + pre5_gt0[1]
+                        + pre5_gt0[2]
+                        + pre5_gt0[3]
+                        + pre5_gt0[4]) as usize;
+                    let ctx_idx = srcc_sig_ctx(
+                        scan_area, px, py, sr_x, sr_y, is_chroma, is_intra, num_gt0,
+                    );
+                    ae.encode_bin(sig as u32, ctx_idx);
+                }
+                if sig != 0 {
+                    if px == sr_x {
+                        is_last_x = true;
+                    }
+                    if py == sr_y {
+                        is_last_y = true;
+                    }
+                    set_nz += 1;
+                }
+                pre5_gt0.copy_within(0..4, 1);
+                pre5_gt0[0] = sig;
+            }
+            if set_nz == 0 {
+                continue;
+            }
+            let mut escape_present = false;
+            for n in (0..=n_start).rev() {
+                let blkpos = scan_order[set_pos + n] as usize;
+                let c = coeffs[blkpos] as i32;
+                if c == 0 {
+                    continue;
+                }
+                let abs_val = c.unsigned_abs();
+                let px = blkpos & (w - 1);
+                let py = blkpos >> log2_w;
+                let (ctx_gt1, ctx_gt2) = if first_nz_coded {
+                    let num_gt1 = pre5_gtx.iter().filter(|&&v| v > 1).count();
+                    let num_gt2 = pre5_gtx.iter().filter(|&&v| v > 2).count();
+                    srcc_gtx_ctx(
+                        is_chroma, is_intra, true, px, py, sr_x, sr_y, num_gt1, num_gt2,
+                    )
+                } else {
+                    srcc_gtx_ctx(is_chroma, is_intra, false, px, py, sr_x, sr_y, 0, 0)
+                };
+                first_nz_coded = true;
+                let gt1 = u32::from(abs_val > 1);
+                ae.encode_bin(gt1, ctx_gt1);
+                let clamped_abs = if gt1 != 0 {
+                    let gt2 = u32::from(abs_val > 2);
+                    ae.encode_bin(gt2, ctx_gt2);
+                    if gt2 != 0 {
+                        escape_present = true;
+                        3u8
+                    } else {
+                        2u8
+                    }
+                } else {
+                    1u8
+                };
+                pre5_gtx.copy_within(0..4, 1);
+                pre5_gtx[0] = clamped_abs;
+            }
+            if escape_present {
+                for n in (0..=n_start).rev() {
+                    let blkpos = scan_order[set_pos + n] as usize;
+                    let c = coeffs[blkpos] as i32;
+                    if c != 0 {
+                        let abs_val = c.unsigned_abs();
+                        if abs_val >= 3 {
+                            encode_eg0_ep_ref(ae, abs_val - 3);
+                        }
+                    }
+                }
+            }
+            for n in (0..=n_start).rev() {
+                let blkpos = scan_order[set_pos + n] as usize;
+                let c = coeffs[blkpos];
+                if c != 0 {
+                    ae.encode_ep(u32::from(c < 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_srcc_stage_a_bitmask_and_eg0_bit_exact() {
+        // 1. Exhaustive bit-exact EG0 check across abs = 3..=32768 (val = 0..=32765) + >15-bit fallback
+        {
+            let mut ae_new = MaecEncoder::new(PicType::B, 131072);
+            let mut ae_ref = MaecEncoder::new(PicType::B, 131072);
+            let mut bs_new = Bitstream::with_capacity(131072);
+            let mut bs_ref = Bitstream::with_capacity(131072);
+            bs_new.set_emul_prevent(true);
+            bs_ref.set_emul_prevent(true);
+
+            let extra_large = [65534u32, 65535, 65536, 131071, 131072, 1_000_000];
+            for val in (0..=32765u32).chain(extra_large) {
+                encode_eg0_ep(&mut ae_new, val);
+                encode_eg0_ep_ref(&mut ae_ref, val);
+                assert_eq!(ae_new.bits_q8(), ae_ref.bits_q8(), "eg0 bits_q8 v={val}");
+            }
+            ae_new.encode_terminate(1);
+            ae_ref.encode_terminate(1);
+            ae_new.finish(&mut bs_new);
+            ae_ref.finish(&mut bs_ref);
+            write_patch_end(&mut bs_new);
+            write_patch_end(&mut bs_ref);
+
+            assert_eq!(bs_new.as_slice(), bs_ref.as_slice(), "EG0 bitstream diff");
+
+            let mut dec = RefMaecDecoder::new(bs_new.as_slice(), PicType::B, 254);
+            for val in (0..=32765u32).chain(extra_large) {
+                assert_eq!(dec.decode_eg0_ep(), val, "EG0 decode mismatch v={val}");
+            }
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 2. Multi-subset SRCC bit-exact identity against pre-Stage-A array implementation
+        //    covering abs = 1..=32767, dense multi-subset transitions, empty middle subsets,
+        //    and all combinations of (shape, is_chroma, is_intra).
+        let cases: &[(usize, usize, bool, bool)] = &[
+            (4, 4, false, true),
+            (8, 8, false, true),
+            (8, 8, true, false),
+            (16, 8, false, false),
+            (16, 16, false, true),
+            (16, 16, true, true),
+            (32, 4, false, false),
+            (32, 32, false, true),
+            (32, 32, false, false),
+            (64, 64, false, false),
+        ];
+        let boundary_levels: [Coeff; 16] = [
+            1, -1, 2, -2, 3, -3, 4, -4, 7, -8, 15, -16, 255, -1024, 32767, -32767,
+        ];
+
+        let mut rng = 0x1357_9BDFu32;
+        let mut src = [0 as Coeff; 64 * 64];
+        let mut dst = [0 as Coeff; 64 * 64];
+
+        for &(w, h, is_chroma, is_intra) in cases {
+            let max_x = w.min(32);
+            let max_y = h.min(32);
+            let pt = if is_intra { PicType::I } else { PicType::B };
+
+            for pat in 0..4usize {
+                src[..w * h].fill(0);
+                match pat {
+                    0 => {
+                        // Dense boundary levels across entire active region (stresses 5-bit rolling masks across subsets)
+                        let mut k = 0usize;
+                        for y in 0..max_y {
+                            for x in 0..max_x {
+                                if ((x + y) % 5) != 0 {
+                                    src[y * w + x] = boundary_levels[k % boundary_levels.len()];
+                                    k += 1;
+                                }
+                            }
+                        }
+                        src[0] = 32767;
+                    }
+                    1 => {
+                        // Sparse multi-subset with empty middle subsets and edge magnitudes
+                        src[(max_y - 1) * w + (max_x - 1)] = -32767;
+                        src[max_x - 1] = 2;
+                        src[(max_y - 1) * w] = 1;
+                        src[0] = 3;
+                        if max_x >= 8 && max_y >= 8 {
+                            src[4 * w + 4] = -2;
+                            src[4 * w + 5] = 32767;
+                        }
+                    }
+                    2 => {
+                        // Exact 1..=32767 ramp sample across active scan region
+                        let mut v = 1i32;
+                        for y in 0..max_y {
+                            for x in 0..max_x {
+                                let lvl = if v > 32767 { 32767 } else { v };
+                                src[y * w + x] = if ((x ^ y) & 1) != 0 { -lvl } else { lvl } as Coeff;
+                                v = v.saturating_mul(2).saturating_add(1);
+                                if v > 32767 {
+                                    v = ((x + y) as i32 % 17) + 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Pseudo-random multi-subset pattern with mixed zeros and 1/2/3+ levels
+                        for y in 0..max_y {
+                            for x in 0..max_x {
+                                let r = xorshift32(&mut rng);
+                                if (r & 3) != 0 {
+                                    let mag = match (r >> 2) % 6 {
+                                        0 => 1,
+                                        1 => 2,
+                                        2 => 3,
+                                        3 => 4,
+                                        4 => ((r >> 8) % 512 + 1) as i32,
+                                        _ => 32767,
+                                    };
+                                    src[y * w + x] =
+                                        if (r & 0x8000) != 0 { -mag } else { mag } as Coeff;
+                                }
+                            }
+                        }
+                        src[0] = -1;
+                    }
+                }
+
+                let mut ae_new = MaecEncoder::new(pt, 8192);
+                let mut ae_ref = MaecEncoder::new(pt, 8192);
+                let mut bs_new = Bitstream::with_capacity(8192);
+                let mut bs_ref = Bitstream::with_capacity(8192);
+                bs_new.set_emul_prevent(true);
+                bs_ref.set_emul_prevent(true);
+
+                srcc_encode_block(&mut ae_new, &src[..w * h], w, h, is_chroma, is_intra);
+                srcc_encode_block_array_ref(&mut ae_ref, &src[..w * h], w, h, is_chroma, is_intra);
+
+                assert_eq!(ae_new.bits_q8(), ae_ref.bits_q8());
+                assert_eq!(ae_new.ctx, ae_ref.ctx);
+
+                ae_new.encode_terminate(1);
+                ae_ref.encode_terminate(1);
+                ae_new.finish(&mut bs_new);
+                ae_ref.finish(&mut bs_ref);
+                write_patch_end(&mut bs_new);
+                write_patch_end(&mut bs_ref);
+
+                assert_eq!(
+                    bs_new.as_slice(),
+                    bs_ref.as_slice(),
+                    "SRCC Stage A bitstream diff {}x{} chroma={} intra={} pat={}",
+                    w,
+                    h,
+                    is_chroma,
+                    is_intra,
+                    pat
+                );
+
+                let mut dec = RefMaecDecoder::new(bs_new.as_slice(), pt, 254);
+                dec_srcc_block(&mut dec, &mut dst[..w * h], w, h, is_chroma, is_intra);
+                assert_eq!(dec.decode_term(), 1);
+                assert!(dec.reader.check_patch_end());
+                assert_eq!(&src[..w * h], &dst[..w * h]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_srcc_stage_b_plus_scan_table_and_region_thresholds_exact() {
+        // 1. Exhaustive verification of get_scan_order_yx across ALL 32x32 = 1024 shapes
+        let mut scan_ref = [0u16; 1024];
+        for x_size in 1..=32usize {
+            for y_size in 1..=32usize {
+                let scan_yx = get_scan_order_yx(x_size, y_size);
+                let len = init_scan_order(&mut scan_ref, x_size, y_size, 32);
+                assert_eq!(scan_yx.len(), len);
+                assert_eq!(scan_yx, &scan_ref[..len], "scan diff {x_size}x{y_size}");
+            }
+        }
+
+        // 2. Exhaustive verification of SrccRegionThresholds against literal PDF luma_region_offset,
+        //    srcc_sig_ctx, and srcc_gtx_ctx across ALL sr_x/sr_y in 0..32 (representative & edge)
+        let literal_luma_region = |px: usize, py: usize, sr_x: usize, sr_y: usize, is_intra: bool| {
+            if px == 0 && py == 0 {
+                return 0;
+            }
+            if is_intra {
+                let ix = if px <= sr_x / 2 {
+                    if px <= sr_x / 4 { 0 } else { 1 }
+                } else if px <= (sr_x * 3) / 4 {
+                    2
+                } else {
+                    3
+                };
+                let iy = if py <= sr_y / 2 {
+                    if py <= sr_y / 4 { 0 } else { 1 }
+                } else if py <= (sr_y * 3) / 4 {
+                    2
+                } else {
+                    3
+                };
+                let s = ix + iy;
+                if s <= 1 {
+                    4
+                } else if s > 2 {
+                    8
+                } else {
+                    12
+                }
+            } else if px <= sr_x / 2 && py <= sr_y / 2 {
+                4
+            } else {
+                8
+            }
+        };
+
+        for sr_x in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31] {
+            for sr_y in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31] {
+                let scan_area = (sr_x + 1) * (sr_y + 1);
+                for is_chroma in [false, true] {
+                    for is_intra in [false, true] {
+                        let reg = SrccRegionThresholds::new(sr_x, sr_y, is_chroma, is_intra);
+                        assert!(reg.sig_ctx_base() + reg.sig_len <= CTX_SIG_FLAG + 60);
+                        assert!(reg.gtx_ctx_base() + reg.gtx_len <= CTX_COEFF_GTX + 22);
+                        for py in 0..=sr_y {
+                            for px in 0..=sr_x {
+                                if !is_chroma {
+                                    assert_eq!(
+                                        reg.luma_region_offset(px, py),
+                                        literal_luma_region(px, py, sr_x, sr_y, is_intra),
+                                        "luma_region mismatch ({px},{py}) in ({sr_x},{sr_y}) intra={is_intra}"
+                                    );
+                                }
+                                for num in 0..=5usize {
+                                    let rel = reg.sig_ctx_rel(px, py, num);
+                                    assert!(rel < reg.sig_len);
+                                    assert_eq!(
+                                        reg.sig_ctx_base() + rel,
+                                        srcc_sig_ctx(
+                                            scan_area, px, py, sr_x, sr_y, is_chroma, is_intra, num
+                                        )
+                                    );
+                                    assert_eq!(reg.sig_ctx(px, py, num), reg.sig_ctx_base() + rel);
+                                    for first_nz in [false, true] {
+                                        let (r1, r2) =
+                                            reg.gtx_ctx_rel(first_nz, px, py, num, 5 - num);
+                                        assert!(r1 < reg.gtx_len && r2 < reg.gtx_len);
+                                        assert_eq!(
+                                            (reg.gtx_ctx_base() + r1, reg.gtx_ctx_base() + r2),
+                                            srcc_gtx_ctx(
+                                                is_chroma, is_intra, first_nz, px, py, sr_x, sr_y,
+                                                num, 5 - num
+                                            )
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

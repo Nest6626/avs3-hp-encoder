@@ -908,8 +908,6 @@ fn pred_bilinear(ref_s: &IntraRef, pred: &mut [Pel], stride: usize) {
     let h = ref_s.h;
     let log2_w = avs3_log2(w);
     let log2_h = avs3_log2(h);
-    let log2_wh = log2_w + log2_h;
-    let bd = ref_s.bit_depth;
 
     let ia = ref_s.r_buf[neg + w] as i32;
     let ib = ref_s.c_buf[neg + h] as i32;
@@ -924,6 +922,28 @@ fn pred_bilinear(ref_s: &IntraRef, pred: &mut [Pel], stride: usize) {
         let ishift = avs3_log2(min_dim);
         (((ia << log2_w) + (ib << log2_h)) * weight + (1 << (ishift + 5))) >> (ishift + 6)
     };
+
+    if crate::simd::intra_bilinear_try_avx2(ref_s, ia, ib, ic, pred, stride) {
+        return;
+    }
+    pred_bilinear_scalar(ref_s, ia, ib, ic, pred, stride);
+}
+
+pub(crate) fn pred_bilinear_scalar(
+    ref_s: &IntraRef,
+    ia: i32,
+    ib: i32,
+    ic: i32,
+    pred: &mut [Pel],
+    stride: usize,
+) {
+    let neg = INTRA_REF_NEG;
+    let w = ref_s.w;
+    let h = ref_s.h;
+    let log2_w = avs3_log2(w);
+    let log2_h = avs3_log2(h);
+    let log2_wh = log2_w + log2_h;
+    let bd = ref_s.bit_depth;
 
     let c_xy = (ic << 1) - ia - ib;
     let rnd = 1i32 << log2_wh;

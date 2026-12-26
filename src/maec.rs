@@ -161,33 +161,84 @@ const LPS_BITS_Q8: [u16; 257] = [
 ];
 
 /* =========================================================================
- * Dual-Window MAEC Context & Encoder State
+ * Compact Bit-Packed Dual-Window MAEC Context & Encoder State (4 bytes/ctx)
  * ========================================================================= */
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MaecCtx {
-    pub lg_pmps0: u16, // 10-bit short-window -log2(P_MPS)*1024 (0..1023)
-    pub lg_pmps1: u16, // 10-bit long-window  -log2(P_MPS)*1024 (0..1023)
-    pub mps: u8,       // 1-bit shared MPS symbol (0 or 1)
-    pub cycno: u8,     // 5-bit LPS cycle counter (0..counter_thr2)
+/// Compact 4-byte bit-packed dual-window MAEC context model:
+/// - bits `0..10`  (`0x0000_03FF`): `lg_pmps0` (10-bit short-window `-log2(P_MPS)*1024`, `0..=1023`)
+/// - bits `10..20` (`0x000F_FC00`): `lg_pmps1` (10-bit long-window  `-log2(P_MPS)*1024`, `0..=1023`)
+/// - bit  `20`     (`0x0010_0000`): `mps` (1-bit shared MPS symbol, `0 | 1`)
+/// - bits `21..32` (`0xFFE0_0000`): `cycno` (LPS cycle counter, `0..=counter_thr2 <= 16`)
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MaecCtx(u32);
+
+impl std::fmt::Debug for MaecCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaecCtx")
+            .field("lg_pmps0", &self.lg_pmps0())
+            .field("lg_pmps1", &self.lg_pmps1())
+            .field("mps", &self.mps())
+            .field("cycno", &self.cycno())
+            .finish()
+    }
 }
 
 impl Default for MaecCtx {
+    #[inline(always)]
     fn default() -> Self {
         Self::INIT
     }
 }
 
 impl MaecCtx {
-    pub const INIT: Self = Self {
-        lg_pmps0: 1023,
-        lg_pmps1: 1023,
-        mps: 0,
-        cycno: 0,
-    };
+    pub const INIT: Self = Self::new(1023, 1023, 0, 0);
+
+    #[inline(always)]
+    pub const fn new(lg_pmps0: u16, lg_pmps1: u16, mps: u8, cycno: u8) -> Self {
+        Self(
+            ((lg_pmps0 as u32) & 0x3FF)
+                | (((lg_pmps1 as u32) & 0x3FF) << 10)
+                | (((mps as u32) & 1) << 20)
+                | ((cycno as u32) << 21),
+        )
+    }
+
+    #[inline(always)]
+    pub const fn lg_pmps0(self) -> u16 {
+        (self.0 & 0x3FF) as u16
+    }
+
+    #[inline(always)]
+    pub const fn lg_pmps1(self) -> u16 {
+        ((self.0 >> 10) & 0x3FF) as u16
+    }
+
+    #[inline(always)]
+    pub const fn mps(self) -> u8 {
+        ((self.0 >> 20) & 1) as u8
+    }
+
+    #[inline(always)]
+    pub const fn cycno(self) -> u8 {
+        (self.0 >> 21) as u8
+    }
+
+    /// Dual-window combined Q8 MPS bit-cost (`1..=256`).
+    #[inline(always)]
+    pub const fn lg_pmps_q8(self) -> usize {
+        let s = (((self.0 & 0x3FF) + ((self.0 >> 10) & 0x3FF) + 1) >> 3) as usize;
+        if s == 0 {
+            1
+        } else if s > 256 {
+            256
+        } else {
+            s
+        }
+    }
 }
 
-/// Compact RDO snapshot (~2.7 KB) for fast save/restore during mode/split search.
+/// Compact RDO snapshot (~1.77 KB, 33% smaller via 4-byte `MaecCtx`) for full save/restore.
 #[derive(Debug, Clone, Copy)]
 pub struct MaecRdoState {
     pub ctx: [MaecCtx; NUM_CTX],
@@ -207,6 +258,24 @@ impl Default for MaecRdoState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MaecUndoEntry {
+    ctx_idx: u16,
+    old: MaecCtx,
+}
+
+/// Linear checkpoint handle for zero-allocation incremental RDO rollback/commit.
+///
+/// Use [`MaecEncoder::rdo_restore`] (`&MaecUndoMark`) inside multi-candidate screening loops,
+/// then close the checkpoint with [`MaecEncoder::rdo_rollback`] or [`MaecEncoder::rdo_commit`].
+#[must_use = "pass MaecUndoMark to rdo_rollback or rdo_commit to close the checkpoint"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct MaecUndoMark {
+    undo_len: usize,
+    frac_bits_q8: u32,
+    prev_depth: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MaecEncoder {
     pub ctx: [MaecCtx; NUM_CTX],
@@ -220,6 +289,10 @@ pub struct MaecEncoder {
     /* Bit-cost estimator mode (is_rdo == true skips raw bit buffer writes) */
     pub is_rdo: bool,
     pub frac_bits_q8: u32, // Exact Q8 bit estimate (1.0 bit = 256)
+
+    /* Incremental RDO undo trail (zero overhead when undo_depth == 0) */
+    undo_log: Vec<MaecUndoEntry>,
+    undo_depth: u32,
 
     /* Raw bit buffer (carry-propagated before Appendix A anti-emulation) */
     raw_buf: Vec<u8>,
@@ -240,13 +313,15 @@ impl MaecEncoder {
             r_t1: 0xFF,
             is_rdo: false,
             frac_bits_q8: 0,
+            undo_log: Vec::new(),
+            undo_depth: 0,
             raw_buf: Vec::with_capacity(cap),
             cur_byte: 0,
             bit_cnt: 0,
         }
     }
 
-    /// Create an RDO-only bit estimator (no bitstream buffer allocation).
+    /// Create an RDO-only bit estimator (pre-allocates undo trail; no bitstream buffer).
     pub fn new_rdo(pic_type: PicType) -> Self {
         let (thr1, thr2) = thresholds_for(pic_type);
         Self {
@@ -257,6 +332,8 @@ impl MaecEncoder {
             r_t1: 0xFF,
             is_rdo: true,
             frac_bits_q8: 0,
+            undo_log: Vec::with_capacity(2048),
+            undo_depth: 0,
             raw_buf: Vec::new(),
             cur_byte: 0,
             bit_cnt: 0,
@@ -273,6 +350,8 @@ impl MaecEncoder {
         self.r_t1 = 0xFF;
         self.is_rdo = false;
         self.frac_bits_q8 = 0;
+        self.undo_log.clear();
+        self.undo_depth = 0;
         self.raw_buf.clear();
         self.cur_byte = 0;
         self.bit_cnt = 0;
@@ -288,6 +367,8 @@ impl MaecEncoder {
         self.r_t1 = 0xFF;
         self.is_rdo = true;
         self.frac_bits_q8 = 0;
+        self.undo_log.clear();
+        self.undo_depth = 0;
     }
 
     /// Save context models and Q8 bit count (works from real or RDO encoder).
@@ -300,12 +381,89 @@ impl MaecEncoder {
     }
 
     /// Restore context models and Q8 bit count into this encoder.
+    /// Safe even if called inside an active `rdo_checkpoint` (records diffs onto undo trail).
     #[inline]
     pub fn load_rdo(&mut self, st: &MaecRdoState) {
-        self.ctx = st.ctx;
+        if self.undo_depth > 0 {
+            for (i, (cur, &new_c)) in self.ctx.iter_mut().zip(st.ctx.iter()).enumerate() {
+                if *cur != new_c {
+                    self.undo_log.push(MaecUndoEntry {
+                        ctx_idx: i as u16,
+                        old: *cur,
+                    });
+                    *cur = new_c;
+                }
+            }
+        } else {
+            self.ctx = st.ctx;
+        }
         self.frac_bits_q8 = st.frac_bits_q8;
         self.counter_thr1 = st.counter_thr1;
         self.counter_thr2 = st.counter_thr2;
+    }
+
+    /// Open a (possibly nested) incremental RDO checkpoint.
+    /// Records only contexts actually modified by `encode_bin` until closed by
+    /// [`Self::rdo_rollback`] or [`Self::rdo_commit`].
+    #[inline]
+    pub fn rdo_checkpoint(&mut self) -> MaecUndoMark {
+        debug_assert!(self.is_rdo, "rdo_checkpoint is only valid on RDO MaecEncoder");
+        let mark = MaecUndoMark {
+            undo_len: self.undo_log.len(),
+            frac_bits_q8: self.frac_bits_q8,
+            prev_depth: self.undo_depth,
+        };
+        self.undo_depth += 1;
+        mark
+    }
+
+    /// Roll back all context mutations since `mark` and restore `frac_bits_q8`,
+    /// keeping `mark` active for subsequent candidate trials in a loop.
+    #[inline]
+    pub fn rdo_restore(&mut self, mark: &MaecUndoMark) {
+        let target_len = mark.undo_len;
+        let cur_len = self.undo_log.len();
+        debug_assert!(cur_len >= target_len);
+        for entry in self.undo_log[target_len..cur_len].iter().rev() {
+            self.ctx[entry.ctx_idx as usize] = entry.old;
+        }
+        self.undo_log.truncate(target_len);
+        self.frac_bits_q8 = mark.frac_bits_q8;
+        self.undo_depth = mark.prev_depth + 1;
+    }
+
+    /// Roll back all context mutations since `mark`, restore `frac_bits_q8`, and close `mark`.
+    #[inline]
+    pub fn rdo_rollback(&mut self, mark: MaecUndoMark) {
+        self.rdo_restore(&mark);
+        self.undo_depth = mark.prev_depth;
+        if self.undo_depth == 0 {
+            debug_assert!(self.undo_log.is_empty());
+        }
+    }
+
+    /// Keep current mutated context state and close `mark`.
+    /// When `mark` is nested inside an outer checkpoint, its trail entries are retained so the
+    /// outer checkpoint can still roll them back cleanly; when outermost, the trail is cleared.
+    #[inline]
+    pub fn rdo_commit(&mut self, mark: MaecUndoMark) {
+        debug_assert!(self.undo_depth > mark.prev_depth);
+        self.undo_depth = mark.prev_depth;
+        if self.undo_depth == 0 {
+            self.undo_log.clear();
+        }
+    }
+
+    /// Current active nested checkpoint depth (`0` when not recording undo entries).
+    #[inline]
+    pub fn rdo_undo_depth(&self) -> u32 {
+        self.undo_depth
+    }
+
+    /// Current number of recorded undo entries (for diagnostics/tests).
+    #[inline]
+    pub fn rdo_undo_len(&self) -> usize {
+        self.undo_log.len()
     }
 
     /// Query accumulated fractional bits in Q8 fixed-point (1.0 bit = 256).
@@ -322,37 +480,51 @@ impl MaecEncoder {
 
     /// Read-only exact Q8 bit cost (`1.0 bit = 256`) of coding `bin_val` (`0` or `1`)
     /// under context `ctx_idx` without mutating MAEC state (for SRCC-coupled RDOQ).
-    #[inline]
+    #[inline(always)]
     pub fn est_bin_cost_q8(&self, bin_val: u32, ctx_idx: usize) -> u32 {
         debug_assert!(ctx_idx < NUM_CTX);
-        let b = if bin_val != 0 { 1u8 } else { 0u8 };
+        let b = u8::from(bin_val != 0);
         let ctx = self.ctx[ctx_idx];
-        let mut lg_pmps = ((ctx.lg_pmps0 as u32) + (ctx.lg_pmps1 as u32) + 1) >> 3;
-        if lg_pmps == 0 {
-            lg_pmps = 1;
-        }
-        if b == ctx.mps {
-            lg_pmps
+        let lg_pmps = ctx.lg_pmps_q8();
+        let mps_cost = lg_pmps as u32;
+        let lps_cost = LPS_BITS_Q8[lg_pmps] as u32;
+        if b == ctx.mps() {
+            mps_cost
         } else {
-            LPS_BITS_Q8[lg_pmps as usize] as u32
+            lps_cost
         }
     }
 
     /// Read-only exact Q8 bit cost pair `(cost0_q8, cost1_q8)` for context `ctx_idx`
     /// without mutating MAEC state (for SRCC-coupled RDOQ).
-    #[inline]
+    #[inline(always)]
     pub fn est_bin_pair_cost_q8(&self, ctx_idx: usize) -> (u32, u32) {
         debug_assert!(ctx_idx < NUM_CTX);
         let ctx = self.ctx[ctx_idx];
-        let mut lg_pmps = ((ctx.lg_pmps0 as u32) + (ctx.lg_pmps1 as u32) + 1) >> 3;
-        if lg_pmps == 0 {
-            lg_pmps = 1;
-        }
-        let lps = LPS_BITS_Q8[lg_pmps as usize] as u32;
-        if ctx.mps == 0 {
-            (lg_pmps, lps)
+        let lg_pmps = ctx.lg_pmps_q8();
+        let mps_cost = lg_pmps as u32;
+        let lps_cost = LPS_BITS_Q8[lg_pmps] as u32;
+        if ctx.mps() == 0 {
+            (mps_cost, lps_cost)
         } else {
-            (lps, lg_pmps)
+            (lps_cost, mps_cost)
+        }
+    }
+
+    /// Batch-compute read-only `(cost0_q8, cost1_q8)` pairs for contiguous contexts
+    /// `base_ctx..base_ctx + out.len()` without mutating MAEC state (TU-level RDOQ cache).
+    #[inline]
+    pub fn fill_ctx_pair_costs_q8(&self, base_ctx: usize, out: &mut [(u32, u32)]) {
+        let src = &self.ctx[base_ctx..base_ctx + out.len()];
+        for (dst, &ctx) in out.iter_mut().zip(src.iter()) {
+            let lg_pmps = ctx.lg_pmps_q8();
+            let mps_cost = lg_pmps as u32;
+            let lps_cost = LPS_BITS_Q8[lg_pmps] as u32;
+            *dst = if ctx.mps() == 0 {
+                (mps_cost, lps_cost)
+            } else {
+                (lps_cost, mps_cost)
+            };
         }
     }
 
@@ -364,13 +536,16 @@ impl MaecEncoder {
     #[inline]
     pub fn encode_bin(&mut self, bin_val: u32, ctx_idx: usize) {
         debug_assert!(ctx_idx < NUM_CTX);
-        let b = if bin_val != 0 { 1u8 } else { 0u8 };
+        let b = u8::from(bin_val != 0);
         let ctx = self.ctx[ctx_idx];
-        let pred_mps = ctx.mps;
-        let mut lg_pmps = ((ctx.lg_pmps0 as u32) + (ctx.lg_pmps1 as u32) + 1) >> 3;
-        if lg_pmps == 0 {
-            lg_pmps = 1;
+        if self.undo_depth > 0 {
+            self.undo_log.push(MaecUndoEntry {
+                ctx_idx: ctx_idx as u16,
+                old: ctx,
+            });
         }
+        let pred_mps = ctx.mps();
+        let lg_pmps = ctx.lg_pmps_q8() as u32;
         self.encode_prob(b, pred_mps, lg_pmps);
         update_ctx(
             &mut self.ctx[ctx_idx],
@@ -381,15 +556,31 @@ impl MaecEncoder {
     }
 
     /// Equal-probability bypass bin (Section 8.3.3.3.4: lgPmps = 1024 >> 2 = 256, mps = 0).
+    /// Specialized algebraic simplification of `encode_prob(b, 0, 256)`: since `r_t1 <= 255 < 256`,
+    /// `s_flag` is always `true`, `r_t2 == r_t1`, `r_t1` is invariant, and no LPS renorm loop runs.
     #[inline]
     pub fn encode_ep(&mut self, bin_val: u32) {
-        let b = if bin_val != 0 { 1u8 } else { 0u8 };
-        self.encode_prob(b, 0, 256);
+        self.frac_bits_q8 += 256;
+        if self.is_rdo {
+            return;
+        }
+        self.shift_out_1();
+        if bin_val != 0 {
+            self.low += 256 + (self.r_t1 as u32);
+            if self.low >= 512 {
+                self.carry_propagate();
+                self.low -= 512;
+            }
+        }
     }
 
     /// Write `nbits` MSB-first bypass bins.
     #[inline]
     pub fn encode_ep_bins(&mut self, val: u32, nbits: u32) {
+        if self.is_rdo {
+            self.frac_bits_q8 += nbits << 8;
+            return;
+        }
         for i in (0..nbits).rev() {
             self.encode_ep((val >> i) & 1);
         }
@@ -475,12 +666,10 @@ impl MaecEncoder {
         debug_assert!((1..=256).contains(&lg_pmps));
         debug_assert!(bin_val <= 1);
 
-        // Always accumulate exact Q8 bit cost (used for RDO and statistics)
-        if bin_val == pred_mps {
-            self.frac_bits_q8 += lg_pmps;
-        } else {
-            self.frac_bits_q8 += LPS_BITS_Q8[lg_pmps as usize] as u32;
-        }
+        // Always accumulate exact Q8 bit cost (branchless CMOV, bounds-proofed LUT)
+        let is_mps = bin_val == pred_mps;
+        let lps_cost = LPS_BITS_Q8[(lg_pmps as usize).min(256)] as u32;
+        self.frac_bits_q8 += if is_mps { lg_pmps } else { lps_cost };
 
         if self.is_rdo {
             return;
@@ -524,46 +713,49 @@ const fn thresholds_for(pic_type: PicType) -> (u8, u8) {
 }
 
 /// Normative MAEC dual-window probability update (Section 8.3.3.3.5).
-/// Preserves M1 verified fix: when `long_update == true`, flip shared `ctx.mps`
+/// Preserves M1 verified fix: when `long_update == true`, flip shared `mps`
 /// whenever either window crosses 1023 (`p0 > 1023 || p1 > 1023`).
 #[inline]
 fn update_ctx(ctx: &mut MaecCtx, bin_val: u8, thr1: u8, thr2: u8) {
     const A: usize = MAEC_BASE_WIN - MAEC_DIFF_WIN0; // 4
     const B: usize = MAEC_BASE_WIN + MAEC_DIFF_WIN1; // 6
 
-    let cwr = if ctx.cycno < thr1 { A - 1 } else { A };
-    let long_update = ctx.cycno >= thr2;
+    let raw = ctx.0;
+    let p0_old = raw & 0x3FF;
+    let p1_old = (raw >> 10) & 0x3FF;
+    let mut mps = ((raw >> 20) & 1) as u8;
+    let mut cycno = (raw >> 21) as u8;
 
-    if bin_val != ctx.mps {
-        if ctx.cycno < thr2 {
-            ctx.cycno += 1;
+    let cwr = if cycno < thr1 { A - 1 } else { A };
+    let long_update = cycno >= thr2;
+
+    if bin_val != mps {
+        if cycno < thr2 {
+            cycno += 1;
         } else {
-            ctx.cycno = thr2;
+            cycno = thr2;
         }
-    } else if ctx.cycno == 0 {
-        ctx.cycno = 1;
+    } else if cycno == 0 {
+        cycno = 1;
     }
 
-    if bin_val == ctx.mps {
-        let p0 = ctx.lg_pmps0 as u32;
-        let p0_new = p0 - (p0 >> cwr) - (p0 >> (cwr + 2));
-        let p1_new = if long_update {
-            let p1 = ctx.lg_pmps1 as u32;
-            p1 - (p1 >> B) - (p1 >> (B + 2))
+    let (p0_new, p1_new) = if bin_val == mps {
+        let p0_n = p0_old - (p0_old >> cwr) - (p0_old >> (cwr + 2));
+        let p1_n = if long_update {
+            p1_old - (p1_old >> B) - (p1_old >> (B + 2))
         } else {
-            p0_new
+            p0_n
         };
-        ctx.lg_pmps0 = p0_new as u16;
-        ctx.lg_pmps1 = p1_new as u16;
+        (p0_n, p1_n)
     } else {
-        let mut p0 = (ctx.lg_pmps0 as u32) + (CWR2LGS[cwr] as u32);
+        let mut p0 = p0_old + (CWR2LGS[cwr] as u32);
         let mut p1 = if long_update {
-            (ctx.lg_pmps1 as u32) + (CWR2LGS[B] as u32)
+            p1_old + (CWR2LGS[B] as u32)
         } else {
             p0
         };
         if p0 > 1023 || p1 > 1023 {
-            ctx.mps ^= 1;
+            mps ^= 1;
         }
         if p0 > 1023 {
             p0 = 2047 - p0;
@@ -571,9 +763,10 @@ fn update_ctx(ctx: &mut MaecCtx, bin_val: u8, thr1: u8, thr2: u8) {
         if p1 > 1023 {
             p1 = 2047 - p1;
         }
-        ctx.lg_pmps0 = p0 as u16;
-        ctx.lg_pmps1 = p1 as u16;
-    }
+        (p0, p1)
+    };
+
+    ctx.0 = p0_new | (p1_new << 10) | ((mps as u32) << 20) | ((cycno as u32) << 21);
 }
 
 /* =========================================================================
@@ -754,8 +947,8 @@ pub(crate) mod test_util {
 
         pub(crate) fn decode_bin(&mut self, ctx_idx: usize) -> u8 {
             let c = self.ctx[ctx_idx];
-            let lg_pmps = (((c.lg_pmps0 as i32) + (c.lg_pmps1 as i32) + 1) >> 3).max(1);
-            let b = self.decode_raw(c.mps, lg_pmps);
+            let lg_pmps = c.lg_pmps_q8() as i32;
+            let b = self.decode_raw(c.mps(), lg_pmps);
             update_ctx(&mut self.ctx[ctx_idx], b, self.thr1, self.thr2);
             b
         }
@@ -880,17 +1073,13 @@ mod tests {
     #[test]
     fn test_maec_dual_window_mps_flip_and_rdo_save_load() {
         // Regression test for M1 fix #23: cycno == counterThr2 with p0 <= 1023 && p1 > 1023
-        let mut ctx = MaecCtx {
-            lg_pmps0: 880,
-            lg_pmps1: 1004,
-            mps: 1,
-            cycno: 8,
-        };
+        let mut ctx = MaecCtx::new(880, 1004, 1, 8);
         // LPS (bin_val = 0 != mps = 1): p0 = 880 + 95 = 975 (<=1023), p1 = 1004 + 23 = 1027 (>1023)
         update_ctx(&mut ctx, 0, 0, 8);
-        assert_eq!(ctx.mps, 0, "mps must flip when p1 > 1023 even if p0 <= 1023");
-        assert_eq!(ctx.lg_pmps0, 975);
-        assert_eq!(ctx.lg_pmps1, 2047 - 1027);
+        assert_eq!(ctx.mps(), 0, "mps must flip when p1 > 1023 even if p0 <= 1023");
+        assert_eq!(ctx.lg_pmps0(), 975);
+        assert_eq!(ctx.lg_pmps1(), 2047 - 1027);
+        assert_eq!(ctx.cycno(), 8);
 
         // Verify RDO save/load restores exact state & zero bit count
         let mut rdo = MaecEncoder::new_rdo(PicType::I);
@@ -921,5 +1110,233 @@ mod tests {
             probe.encode_bin(bit, ctx_idx);
             assert_eq!(probe.bits_q8() - before_bits, expected);
         }
+
+        // Verify fill_ctx_pair_costs_q8 matches est_bin_pair_cost_q8 across all 440 contexts
+        let mut all_pairs = [(0u32, 0u32); NUM_CTX];
+        probe.fill_ctx_pair_costs_q8(0, &mut all_pairs);
+        for (idx, &pair) in all_pairs.iter().enumerate() {
+            assert_eq!(pair, probe.est_bin_pair_cost_q8(idx), "ctx={idx}");
+        }
+        // Verify SRCC luma (17) and chroma (9 / 5) sub-slices
+        let mut sig_luma = [(0u32, 0u32); 17];
+        let mut sig_chroma = [(0u32, 0u32); 9];
+        let mut gtx_luma = [(0u32, 0u32); 17];
+        let mut gtx_chroma = [(0u32, 0u32); 5];
+        probe.fill_ctx_pair_costs_q8(CTX_SIG_FLAG + 34, &mut sig_luma);
+        probe.fill_ctx_pair_costs_q8(CTX_SIG_FLAG + 51, &mut sig_chroma);
+        probe.fill_ctx_pair_costs_q8(CTX_COEFF_GTX, &mut gtx_luma);
+        probe.fill_ctx_pair_costs_q8(CTX_COEFF_GTX + 17, &mut gtx_chroma);
+        for i in 0..17 {
+            assert_eq!(sig_luma[i], probe.est_bin_pair_cost_q8(CTX_SIG_FLAG + 34 + i));
+            assert_eq!(gtx_luma[i], probe.est_bin_pair_cost_q8(CTX_COEFF_GTX + i));
+        }
+        for i in 0..9 {
+            assert_eq!(sig_chroma[i], probe.est_bin_pair_cost_q8(CTX_SIG_FLAG + 51 + i));
+        }
+        for i in 0..5 {
+            assert_eq!(gtx_chroma[i], probe.est_bin_pair_cost_q8(CTX_COEFF_GTX + 17 + i));
+        }
+
+        // Verify specialized encode_ep / encode_ep_bins match encode_prob(b, 0, 256) byte-for-byte
+        let mut ae_fast = MaecEncoder::new(PicType::B, 1024);
+        let mut ae_ref = MaecEncoder::new(PicType::B, 1024);
+        let mut rdo_fast = MaecEncoder::new_rdo(PicType::B);
+        let mut rdo_ref = MaecEncoder::new_rdo(PicType::B);
+        for step in 0..200u32 {
+            let b = (step * 7 + 3) & 1;
+            let ctx_i = CTX_SIG_FLAG + (step as usize % 60);
+            ae_fast.encode_bin(b, ctx_i);
+            ae_ref.encode_bin(b, ctx_i);
+            rdo_fast.encode_bin(b, ctx_i);
+            rdo_ref.encode_bin(b, ctx_i);
+
+            let nbits = (step % 11) + 1;
+            let val = (step.wrapping_mul(0x9E37_79B9)) & ((1u32 << nbits) - 1);
+            ae_fast.encode_ep_bins(val, nbits);
+            rdo_fast.encode_ep_bins(val, nbits);
+            for i in (0..nbits).rev() {
+                let eb = ((val >> i) & 1) as u8;
+                ae_ref.encode_prob(eb, 0, 256);
+                rdo_ref.encode_prob(eb, 0, 256);
+            }
+            assert_eq!(ae_fast.bits_q8(), ae_ref.bits_q8());
+            assert_eq!(rdo_fast.bits_q8(), rdo_ref.bits_q8());
+        }
+        ae_fast.encode_terminate(1);
+        ae_ref.encode_terminate(1);
+        let mut bs_fast = Bitstream::with_capacity(1024);
+        let mut bs_ref = Bitstream::with_capacity(1024);
+        bs_fast.set_emul_prevent(true);
+        bs_ref.set_emul_prevent(true);
+        ae_fast.finish(&mut bs_fast);
+        ae_ref.finish(&mut bs_ref);
+        assert_eq!(bs_fast.as_slice(), bs_ref.as_slice());
+    }
+
+    #[test]
+    fn test_p2_compact_ctx_and_nested_rdo_undo_trail_exact() {
+        // 1. Compact layout check: 4 bytes per MaecCtx (1,760 B context table vs 2,640 B before)
+        assert_eq!(std::mem::size_of::<MaecCtx>(), 4);
+        assert_eq!(std::mem::size_of::<MaecRdoState>(), 4 * NUM_CTX + 8);
+
+        // 2. Verify bit-packed update_ctx matches literal unpacked dual-window arithmetic
+        let mut state_rng = 0xDEAD_BEEFu32;
+        let next_rng = |s: &mut u32| -> u32 {
+            let mut x = *s;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *s = x;
+            x
+        };
+        for &(thr1, thr2) in &[(0u8, 8u8), (3u8, 16u8)] {
+            let mut packed = MaecCtx::INIT;
+            let (mut p0, mut p1, mut mps, mut cycno) = (1023u32, 1023u32, 0u8, 0u8);
+            for _ in 0..5000 {
+                let b = (next_rng(&mut state_rng) & 1) as u8;
+                update_ctx(&mut packed, b, thr1, thr2);
+
+                let cwr = if cycno < thr1 { 3usize } else { 4usize };
+                let long_upd = cycno >= thr2;
+                if b != mps {
+                    cycno = if cycno < thr2 { cycno + 1 } else { thr2 };
+                } else if cycno == 0 {
+                    cycno = 1;
+                }
+                if b == mps {
+                    p0 = p0 - (p0 >> cwr) - (p0 >> (cwr + 2));
+                    p1 = if long_upd {
+                        p1 - (p1 >> 6) - (p1 >> 8)
+                    } else {
+                        p0
+                    };
+                } else {
+                    p0 += CWR2LGS[cwr] as u32;
+                    p1 = if long_upd {
+                        p1 + (CWR2LGS[6] as u32)
+                    } else {
+                        p0
+                    };
+                    if p0 > 1023 || p1 > 1023 {
+                        mps ^= 1;
+                    }
+                    if p0 > 1023 {
+                        p0 = 2047 - p0;
+                    }
+                    if p1 > 1023 {
+                        p1 = 2047 - p1;
+                    }
+                }
+                assert_eq!(packed.lg_pmps0() as u32, p0);
+                assert_eq!(packed.lg_pmps1() as u32, p1);
+                assert_eq!(packed.mps(), mps);
+                assert_eq!(packed.cycno(), cycno);
+            }
+        }
+
+        // 3. Exhaustive nested checkpoint / restore / rollback / commit equivalence vs save_rdo / load_rdo
+        let mut ae_undo = MaecEncoder::new_rdo(PicType::B);
+        let mut ae_snap = MaecEncoder::new_rdo(PicType::B);
+
+        // Pre-warm contexts so they aren't at INIT
+        for i in 0..80u32 {
+            let ci = (i as usize * 7) % NUM_CTX;
+            let b = (i ^ (i >> 3)) & 1;
+            ae_undo.encode_bin(b, ci);
+            ae_snap.encode_bin(b, ci);
+        }
+        assert_eq!(ae_undo.rdo_undo_depth(), 0);
+        assert_eq!(ae_undo.rdo_undo_len(), 0);
+
+        let mut snap0 = MaecRdoState::default();
+        ae_snap.save_rdo(&mut snap0);
+        let mark0 = ae_undo.rdo_checkpoint();
+        assert_eq!(ae_undo.rdo_undo_depth(), 1);
+
+        // Outer loop: simulate 4 split candidates with nested child CU candidate loops + child commits
+        for split_i in 0..4u32 {
+            ae_undo.rdo_restore(&mark0);
+            ae_snap.load_rdo(&snap0);
+            assert_eq!(ae_undo.ctx, ae_snap.ctx);
+            assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+
+            // Split flags
+            ae_undo.encode_bin(split_i & 1, CTX_QT_SPLIT + (split_i as usize % 4));
+            ae_snap.encode_bin(split_i & 1, CTX_QT_SPLIT + (split_i as usize % 4));
+
+            // Child 0: nested checkpoint, try 3 candidates via rdo_restore, then commit winner
+            let mut snap1 = MaecRdoState::default();
+            ae_snap.save_rdo(&mut snap1);
+            let mark1 = ae_undo.rdo_checkpoint();
+            assert_eq!(ae_undo.rdo_undo_depth(), 2);
+
+            for cand in 0..3u32 {
+                ae_undo.rdo_restore(&mark1);
+                ae_snap.load_rdo(&snap1);
+                for k in 0..18u32 {
+                    let ci = CTX_SIG_FLAG + ((split_i * 13 + cand * 5 + k) as usize % 60);
+                    let b = (k + cand + split_i) & 1;
+                    ae_undo.encode_bin(b, ci);
+                    ae_snap.encode_bin(b, ci);
+                }
+                ae_undo.encode_ep_bins(cand * 3 + 1, 5);
+                ae_snap.encode_ep_bins(cand * 3 + 1, 5);
+                assert_eq!(ae_undo.ctx, ae_snap.ctx);
+                assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+            }
+
+            // Commit winning candidate (cand=2) inside mark1 — outer mark0 MUST keep trail!
+            ae_undo.rdo_commit(mark1);
+            assert_eq!(ae_undo.rdo_undo_depth(), 1);
+            assert!(ae_undo.rdo_undo_len() > 0);
+            assert_eq!(ae_undo.ctx, ae_snap.ctx);
+            assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+
+            // Child 1: 3-level deep nesting with rollback + mixed load_rdo inside active checkpoint
+            let mut snap2 = MaecRdoState::default();
+            ae_snap.save_rdo(&mut snap2);
+            let mark2 = ae_undo.rdo_checkpoint();
+            let mark3 = ae_undo.rdo_checkpoint();
+            assert_eq!(ae_undo.rdo_undo_depth(), 3);
+            for k in 0..12u32 {
+                let ci = CTX_COEFF_GTX + (k as usize % 22);
+                ae_undo.encode_bin(k & 1, ci);
+                ae_snap.encode_bin(k & 1, ci);
+            }
+            // Mixed load_rdo inside active checkpoint must remain rollback-safe
+            ae_undo.load_rdo(&snap0);
+            ae_snap.load_rdo(&snap0);
+            assert_eq!(ae_undo.ctx, ae_snap.ctx);
+            assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+
+            // Roll back mark3 (reverses the load_rdo & mutations), then roll back mark2
+            ae_undo.rdo_rollback(mark3);
+            ae_undo.rdo_rollback(mark2);
+            ae_snap.load_rdo(&snap2);
+            assert_eq!(ae_undo.rdo_undo_depth(), 1);
+            assert_eq!(ae_undo.ctx, ae_snap.ctx);
+            assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+        }
+
+        // Finally roll back outermost mark0 — MUST reverse every committed child mutation back to snap0!
+        ae_undo.rdo_rollback(mark0);
+        ae_snap.load_rdo(&snap0);
+        assert_eq!(ae_undo.rdo_undo_depth(), 0);
+        assert_eq!(ae_undo.rdo_undo_len(), 0);
+        assert_eq!(ae_undo.ctx, ae_snap.ctx);
+        assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+
+        // Verify outermost rdo_commit keeps mutations and empties undo_log cleanly
+        let mark_final = ae_undo.rdo_checkpoint();
+        for k in 0..25u32 {
+            let ci = CTX_SKIP_FLAG + (k as usize % 4);
+            ae_undo.encode_bin(k & 1, ci);
+            ae_snap.encode_bin(k & 1, ci);
+        }
+        ae_undo.rdo_commit(mark_final);
+        assert_eq!(ae_undo.rdo_undo_depth(), 0);
+        assert_eq!(ae_undo.rdo_undo_len(), 0);
+        assert_eq!(ae_undo.ctx, ae_snap.ctx);
+        assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
     }
 }

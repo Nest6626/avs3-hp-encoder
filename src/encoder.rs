@@ -5,6 +5,8 @@
 //! - Multi-patch support, CUDQP support, In-Loop Deblocking Filter, and DPB/RPL management.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::bitstream::Bitstream;
 use crate::cabac_syntax::{
@@ -14,8 +16,14 @@ use crate::cabac_syntax::{
     get_allowed_splits, need_cons_pred_mode, sbt_dir, sbt_info_pack, sbt_is_enabled, sbt_pos,
     sbt_quad, smvd_apply_flag, CudqpState,
 };
-use crate::deblock::deblock_pic;
-use crate::loop_filter::{alf_encode_picture, ccsao_encode_picture, esao_encode_picture};
+use crate::deblock::{
+    dbf_hor_edge_ranges, dbf_ver_band_ranges, deblock_chroma_hor_band, deblock_chroma_ver_band,
+    deblock_luma_hor_band, deblock_luma_ver_band, deblock_pic,
+};
+use crate::loop_filter::{
+    alf_encode_picture, alf_encode_picture_par, ccsao_encode_picture, ccsao_encode_picture_par,
+    esao_encode_picture, esao_encode_picture_par,
+};
 use crate::dpb::{
     dpb_build_rpl_ldp, dpb_build_rpl_rab, dpb_init, dpb_insert_pic, dpb_pop_output,
     dpb_take_free_slot, dpb_update_before_pic,
@@ -34,16 +42,16 @@ use crate::isc::{
 };
 use crate::inter_mc::{
     apply_bgc_block, apply_bio_block, apply_obmc_block, awp_blend_chroma, awp_blend_luma,
-    awp_derive_weights_into, inter_pred_cu_scratch, mc_affine_block, mc_affine_block_bgc,
-    mc_chroma_uni_with_tmp, mc_dmvr_block, mc_luma_bio_grad, mc_luma_uni_with_tmp,
-    me_refine_bi_fast, me_search_smvd_fast, me_search_uni_fast, mv_respects_max_ref_x,
-    refs_dmvr_symmetric, refs_opposite_sides, MeScratch,
+    awp_weights_lut, bi_pred_avg_bgc, inter_pred_cu_scratch, mc_affine_block,
+    mc_affine_block_bgc, mc_chroma_uni_with_tmp, mc_dmvr_block, mc_luma_bio_grad,
+    mc_luma_uni_with_tmp, me_refine_bi_fast, me_search_smvd_fast, me_search_uni_fast,
+    mv_respects_max_ref_x, refs_dmvr_symmetric, refs_opposite_sides, MeScratch,
 };
 use crate::intra_pred::{
     chroma_mode_to_syntax, derive_mpm, get_chroma_ref, get_luma_ref, pred_chroma_with_ref,
     pred_luma_with_ref, IntraRef,
 };
-use crate::maec::{MaecEncoder, MaecRdoState};
+use crate::maec::{MaecEncoder, MaecRdoState, MaecUndoMark};
 use crate::md5::md5_pic_coded_u16;
 use crate::mvp::{
     affine_amvr_shift, apply_umve_offset, awp_effective_index, check_affine_cand_memory_access,
@@ -53,21 +61,22 @@ use crate::mvp::{
     derive_umve_bases, derive_umve_cand, resolve_awp_pair, store_cu_motion,
     store_cu_motion_affine, store_cu_motion_awp, AwpMotion, HmvpTable, MotionCand, ObmcUniMotion,
 };
-use crate::preset::{resolve_threads, Preset, PresetParams};
+use crate::preset::{resolve_threads, Preset, PresetParams, RdoqMode};
 use crate::quant::{
     dequant_block, quant_block, quant_block_rdoq, recon_block, satd, sse, sub_block, tq_block,
 };
 use crate::rc::RateControl;
-use crate::simd::{sad_u16, sad_u8};
+use crate::simd::{awp_blended_sad, sad_u16, sad_u8};
 use crate::tables::derive_chroma_qp;
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{
     clip3, clip_pel, is_inter_mode, is_intra_like, rounding_shift, AlfPicParam, Avs3Cfg,
     Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, CcsaoPicParam, Coeff, ConsPred, CuInfo, Dpb,
-    EncStat, EsaoPicParam, InterDir, IscPart, Mv, Pel, PicType, PredMode, Res, SplitMode, TreeComp,
-    AVS3_MAX_LCU_SIZE, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_L,
-    CHROMA_TSCPM_LT, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, INTRA_BI, INTRA_DC, INTRA_HOR,
-    INTRA_PCM, INTRA_PLANE, INTRA_VER, NUM_INTRA_MODES,
+    EncStat, EsaoPicParam, InterDir, IscPart, Mv, Pel, PicType, PredMode, Res, Rpl, SplitMode,
+    TreeComp, AVS3_MAX_DPB_SIZE, AVS3_MAX_LCU_SIZE, AVS3_MAX_REFS, CHROMA_BI, CHROMA_DC,
+    CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_L, CHROMA_TSCPM_LT, CHROMA_TSCPM_T,
+    CHROMA_VER, COMP_U, COMP_V, INTRA_BI, INTRA_DC, INTRA_HOR, INTRA_PCM, INTRA_PLANE, INTRA_VER,
+    NUM_INTRA_MODES,
 };
 use crate::yuv_io::{pic_pad_border, pic_pad_coded_area};
 
@@ -88,25 +97,29 @@ struct PlanRec {
 }
 
 struct GopSlot {
-    pic: Avs3Pic,
+    pic: Arc<Avs3Pic>,
     poi: i32,
     temporal_id: u8,
     pic_type: PicType,
     qp_offset: i32,
+    wave_id: u32,
+    leaf_tid: u8,
     lookahead_cplx: Option<f64>,
-    cutree_qp_off: Vec<i8>,
+    cutree_qp_off: Arc<Vec<i8>>,
 }
 
 impl GopSlot {
     fn new(width: usize, height: usize, lcu_size: usize, bit_depth: i32) -> Self {
         Self {
-            pic: Avs3Pic::new(width, height, lcu_size, bit_depth, false),
+            pic: Arc::new(Avs3Pic::new(width, height, lcu_size, bit_depth, false)),
             poi: 0,
             temporal_id: 0,
             pic_type: PicType::I,
             qp_offset: 0,
+            wave_id: 0,
+            leaf_tid: 255,
             lookahead_cplx: None,
-            cutree_qp_off: Vec::new(),
+            cutree_qp_off: Arc::new(Vec::new()),
         }
     }
 }
@@ -114,7 +127,7 @@ impl GopSlot {
 /// Half-resolution frame entry buffered in `LookaheadQueue` for CRF complexity
 /// estimation and backward Cutree temporal propagation.
 struct LookaheadFrame {
-    pic: Avs3Pic,
+    pic: Arc<Avs3Pic>,
     poi: i32,
     half_y: Vec<u8>,
     intra_cost: Vec<u32>,
@@ -122,7 +135,7 @@ struct LookaheadFrame {
     mv_x: Vec<i16>,
     mv_y: Vec<i16>,
     frame_cplx: f64,
-    cutree_qp_off: Vec<i8>,
+    cutree_qp_off: Arc<Vec<i8>>,
 }
 
 struct LookaheadQueue {
@@ -346,7 +359,7 @@ impl LookaheadQueue {
         self.has_prev_half = true;
 
         self.queue.push_back(LookaheadFrame {
-            pic,
+            pic: Arc::new(pic),
             poi: src.poi,
             half_y,
             intra_cost,
@@ -354,7 +367,7 @@ impl LookaheadQueue {
             mv_x,
             mv_y,
             frame_cplx,
-            cutree_qp_off: Vec::new(),
+            cutree_qp_off: Arc::new(Vec::new()),
         });
     }
 
@@ -436,7 +449,7 @@ impl LookaheadQueue {
                 q_offs[idx] = v;
             }
             if let Some(front) = self.queue.front_mut() {
-                front.cutree_qp_off = q_offs;
+                front.cutree_qp_off = Arc::new(q_offs);
             }
         }
 
@@ -486,6 +499,300 @@ impl PlanArena {
     }
 }
 
+const LCU_CACHE_BITS: usize = 11; // 2048 direct-mapped entries per LCU
+const LCU_CACHE_SIZE: usize = 1 << LCU_CACHE_BITS;
+
+/// Per-LCU `(x, y, w, h)` search cache (cleared in O(1) at every LCU start -> 0B MT==ST exact).
+/// Caches ONLY expensive motion/mode search results (ME, Bi-refine, Affine CPMVs, hash-matched AWP,
+/// hash-matched Intra RMD top-K) — NEVER stale reconstructed pixels or CABAC state.
+#[derive(Clone, Copy, Default)]
+struct LcuCacheEntry {
+    gen: u32,
+    key: u32,
+    has_me_l0: bool,
+    best_r0: u8,
+    best_mv0: Mv,
+    has_me_l1: bool,
+    best_r1: u8,
+    best_mv1: Mv,
+    has_bi_mv: bool,
+    bi_r0: u8,
+    bi_r1: u8,
+    bi_mv0: Mv,
+    bi_mv1: Mv,
+    has_aff_l0: bool,
+    aff_r0: u8,
+    aff_amvr0: u8,
+    aff_cp0: [[i32; 2]; 2],
+    has_aff_l1: bool,
+    aff_r1: u8,
+    aff_amvr1: u8,
+    aff_cp1: [[i32; 2]; 2],
+    awp_sig: u64,
+    awp_cnt: u8,
+    awp_top: [(u8, u8, u8); 2],
+    intra_rmd_sig: u64,
+    intra_rmd_cnt: u8,
+    intra_rmd_top: [u8; 8],
+}
+
+struct LcuSubCuCache {
+    gen: u32,
+    entries: Vec<LcuCacheEntry>,
+}
+
+impl LcuSubCuCache {
+    fn new() -> Self {
+        Self {
+            gen: 1,
+            entries: vec![LcuCacheEntry::default(); LCU_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        if self.gen == u32::MAX {
+            for e in &mut self.entries {
+                e.gen = 0;
+            }
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+    }
+
+    #[inline]
+    fn make_key(lcu_x0: usize, lcu_y0: usize, x: usize, y: usize, w: usize, h: usize) -> Option<(usize, u32)> {
+        if x < lcu_x0 || y < lcu_y0 {
+            return None;
+        }
+        let lx = (x - lcu_x0) >> 2;
+        let ly = (y - lcu_y0) >> 2;
+        if lx >= 32 || ly >= 32 {
+            return None;
+        }
+        let lw = (w.trailing_zeros() as usize).saturating_sub(2).min(5);
+        let lh = (h.trailing_zeros() as usize).saturating_sub(2).min(5);
+        let key = (lx as u32) | ((ly as u32) << 5) | ((lw as u32) << 10) | ((lh as u32) << 13);
+        let slot = ((key.wrapping_mul(2654435761)) >> (32 - LCU_CACHE_BITS)) as usize;
+        Some((slot, key))
+    }
+
+    #[inline]
+    fn get(&self, lcu_x0: usize, lcu_y0: usize, x: usize, y: usize, w: usize, h: usize) -> Option<&LcuCacheEntry> {
+        let (slot, key) = Self::make_key(lcu_x0, lcu_y0, x, y, w, h)?;
+        let e = &self.entries[slot];
+        if e.gen == self.gen && e.key == key {
+            Some(e)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, lcu_x0: usize, lcu_y0: usize, x: usize, y: usize, w: usize, h: usize) -> Option<&mut LcuCacheEntry> {
+        let (slot, key) = Self::make_key(lcu_x0, lcu_y0, x, y, w, h)?;
+        let e = &mut self.entries[slot];
+        if e.gen != self.gen || e.key != key {
+            *e = LcuCacheEntry {
+                gen: self.gen,
+                key,
+                ..LcuCacheEntry::default()
+            };
+        }
+        Some(e)
+    }
+}
+
+/// Fast deterministic fingerprint for AWP 5-candidate motion list (guards LCU cache reuse).
+#[inline]
+fn hash_awp_cands(cands: &[AwpMotion; 5]) -> u64 {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64;
+    for c in cands {
+        let v = (c.dir as u64)
+            | ((c.ref_idx[0] as u8 as u64) << 8)
+            | ((c.ref_idx[1] as u8 as u64) << 16)
+            | ((c.mv[0].x as u16 as u64) << 24)
+            | ((c.mv[0].y as u16 as u64) << 40);
+        let v2 = (c.mv[1].x as u16 as u64) | ((c.mv[1].y as u16 as u64) << 16);
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ v ^ (v2.rotate_left(17));
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Fast deterministic fingerprint for Intra luma reference neighbors + MPM (guards RMD cache reuse).
+#[inline]
+fn hash_intra_ref_mpm(lref: &IntraRef, mpm: [u8; 2], w: usize, h: usize) -> u64 {
+    let mut sig = 0x517C_C1B7_2722_0A95u64
+        ^ ((u64::from(lref.avail_top) << 1)
+            | (u64::from(lref.avail_left) << 2)
+            | (u64::from(lref.avail_top_left) << 3)
+            | (u64::from(mpm[0]) << 8)
+            | (u64::from(mpm[1]) << 16)
+            | ((lref.r_buf[2] as u64) << 24)
+            | ((lref.c_buf[2] as u64) << 40));
+    let step_x = (w >> 2).max(1);
+    let mut i = 1usize;
+    while i <= w {
+        sig = sig.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (lref.r_buf[2 + i] as u64);
+        i += step_x;
+    }
+    let tr_end = (2 + 2 * w).min(lref.r_buf.len() - 1);
+    sig = sig.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (lref.r_buf[tr_end] as u64);
+    let step_y = (h >> 2).max(1);
+    let mut j = 1usize;
+    while j <= h {
+        sig = sig.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (lref.c_buf[2 + j] as u64);
+        j += step_y;
+    }
+    let bl_end = (2 + 2 * h).min(lref.c_buf.len() - 1);
+    sig = sig.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (lref.c_buf[bl_end] as u64);
+    if sig == 0 { 1 } else { sig }
+}
+
+/// Compare two leaf `CuInfo` mode candidates for deduplication inside `Top2ResCands`.
+#[inline]
+fn cu_rdo_key_eq(a: &CuInfo, b: &CuInfo) -> bool {
+    a.pred_mode == b.pred_mode
+        && a.inter_dir == b.inter_dir
+        && a.ref_idx == b.ref_idx
+        && a.mv == b.mv
+        && a.skip_idx == b.skip_idx
+        && a.umve_flag == b.umve_flag
+        && a.umve_mv_idx == b.umve_mv_idx
+        && a.umve_step_idx == b.umve_step_idx
+        && a.umve_dir_idx == b.umve_dir_idx
+        && a.awp_flag == b.awp_flag
+        && a.awp_index == b.awp_index
+        && a.awp_cand_idx == b.awp_cand_idx
+        && a.affine_flag == b.affine_flag
+        && a.affine_cand_idx == b.affine_cand_idx
+        && a.affine_amvr_idx == b.affine_amvr_idx
+        && a.affine_cpmv == b.affine_cpmv
+        && a.amvr_idx == b.amvr_idx
+        && a.smvd_flag == b.smvd_flag
+        && a.bgc_flag == b.bgc_flag
+        && a.bgc_idx == b.bgc_idx
+        && a.ist_tu_flag == b.ist_tu_flag
+        && a.sbt_info == b.sbt_info
+        && a.luma_mode == b.luma_mode
+        && a.chroma_mode == b.chroma_mode
+        && a.bv == b.bv
+        && a.cbvp_idx == b.cbvp_idx
+        && a.abvr_idx == b.abvr_idx
+}
+
+/// Small sorted top-2 container of distinct residual-capable CU candidates for `RdoqMode::Top2`.
+#[derive(Default)]
+struct Top2ResCands {
+    cands: [(CuInfo, f64); 2],
+    cnt: usize,
+}
+
+impl Top2ResCands {
+    #[inline]
+    fn push(&mut self, cu: CuInfo, cost: f64) {
+        if matches!(cu.pred_mode, PredMode::Skip | PredMode::Isc)
+            || cu.w > 64
+            || cu.h > 64
+            || cu.ctp_zero_flag != 0
+        {
+            return;
+        }
+        for i in 0..self.cnt {
+            if cu_rdo_key_eq(&self.cands[i].0, &cu) {
+                if cost < self.cands[i].1 {
+                    self.cands[i] = (cu, cost);
+                    if self.cnt == 2 && self.cands[1].1 < self.cands[0].1 {
+                        self.cands.swap(0, 1);
+                    }
+                }
+                return;
+            }
+        }
+        if self.cnt < 2 {
+            self.cands[self.cnt] = (cu, cost);
+            self.cnt += 1;
+            if self.cnt == 2 && self.cands[1].1 < self.cands[0].1 {
+                self.cands.swap(0, 1);
+            }
+        } else if cost < self.cands[1].1 {
+            self.cands[1] = (cu, cost);
+            if self.cands[1].1 < self.cands[0].1 {
+                self.cands.swap(0, 1);
+            }
+        }
+    }
+}
+
+/// Fast deterministic horizontal (`|dx|`) vs vertical (`|dy|`) luma gradient sums for BT/EQT pruning.
+/// `grad_h` measures vertical edges (favors `BtVer`/`EqtVer`); `grad_v` measures horizontal edges (`BtHor`/`EqtHor`).
+#[inline]
+fn block_hv_gradient(orig_pic: &Avs3Pic, x0: usize, y0: usize, w: usize, h: usize) -> (u64, u64) {
+    let bw = w.min(orig_pic.coded_w.saturating_sub(x0));
+    let bh = h.min(orig_pic.coded_h.saturating_sub(y0));
+    if bw < 2 || bh < 2 {
+        return (0, 0);
+    }
+    let step = if bw >= 16 && bh >= 16 { 2usize } else { 1usize };
+    let stride = orig_pic.stride_y;
+    let base = orig_pic.y_origin + y0 * stride + x0;
+    let buf = &orig_pic.y_buf;
+    let mut grad_h = 0u64;
+    let mut grad_v = 0u64;
+    let mut y = 0usize;
+    while y + 1 < bh {
+        let r0 = base + y * stride;
+        let r1 = r0 + stride;
+        let mut x = 0usize;
+        while x + 1 < bw {
+            let p = i32::from(buf[r0 + x]);
+            let pr = i32::from(buf[r0 + x + 1]);
+            let pd = i32::from(buf[r1 + x]);
+            grad_h += (p - pr).unsigned_abs() as u64;
+            grad_v += (p - pd).unsigned_abs() as u64;
+            x += step;
+        }
+        y += step;
+    }
+    (grad_h, grad_v)
+}
+
+/// Reusable snapshot of the best residual-capable Inter CU (`best_res_inter`)
+/// so Inter-IST and SBT trials only re-run luma TQ + SSE + CABAC without repeating
+/// Inter MC (DMVR/BIO/OBMC/AWP/Affine) or Chroma MC/TQ+RDOQ.
+struct SbtBaseCache {
+    cu: CuInfo,
+    awp_commit: Option<(u8, AwpMotion, AwpMotion)>,
+    affine_commit: Option<(u8, usize)>,
+    sse_uv: u64,
+    pred_y: Vec<Pel>,
+    rec_u: Vec<Pel>,
+    rec_v: Vec<Pel>,
+    coeff_u: Vec<Coeff>,
+    coeff_v: Vec<Coeff>,
+    affine_mv_l0: Vec<[i32; 2]>,
+    affine_mv_l1: Vec<[i32; 2]>,
+}
+
+impl SbtBaseCache {
+    fn new() -> Self {
+        Self {
+            cu: CuInfo::default(),
+            awp_commit: None,
+            affine_commit: None,
+            sse_uv: 0,
+            pred_y: vec![0; 64 * 64],
+            rec_u: vec![0; 32 * 32],
+            rec_v: vec![0; 32 * 32],
+            coeff_u: vec![0; 32 * 32],
+            coeff_v: vec![0; 32 * 32],
+            affine_mv_l0: vec![[0; 2]; 16 * 16],
+            affine_mv_l1: vec![[0; 2]; 16 * 16],
+        }
+    }
+}
+
 struct EncScratch {
     pred_y: Vec<Pel>,
     pred_u: Vec<Pel>,
@@ -501,8 +808,6 @@ struct EncScratch {
     fwd_coeff: Vec<i32>,
     dq_coeff: Vec<Coeff>,
     me: MeScratch,
-    awp_w_y: Vec<u8>,
-    awp_w_uv: Vec<u8>,
     awp_p0_y: Vec<Pel>,
     awp_p1_y: Vec<Pel>,
     awp_p0_u: Vec<Pel>,
@@ -519,6 +824,12 @@ struct EncScratch {
     bi_p0_v: Vec<Pel>,
     bi_p1_v: Vec<Pel>,
     isc_search: IscSearchScratch,
+    last_cu: CuInfo,
+    last_awp_commit: Option<(u8, AwpMotion, AwpMotion)>,
+    last_affine_commit: Option<(u8, usize)>,
+    last_sse_uv: u64,
+    sbt_base: SbtBaseCache,
+    lcu_cache: LcuSubCuCache,
 }
 
 impl EncScratch {
@@ -540,8 +851,6 @@ impl EncScratch {
             fwd_coeff: vec![0; 64 * 64],
             dq_coeff: vec![0; 64 * 64],
             me: MeScratch::new(),
-            awp_w_y: vec![0; 64 * 64],
-            awp_w_uv: vec![0; 32 * 32],
             awp_p0_y: vec![0; 64 * 64],
             awp_p1_y: vec![0; 64 * 64],
             awp_p0_u: vec![0; 32 * 32],
@@ -558,52 +867,320 @@ impl EncScratch {
             bi_p0_v: vec![0; max_c],
             bi_p1_v: vec![0; max_c],
             isc_search: IscSearchScratch::new(),
+            last_cu: CuInfo::default(),
+            last_awp_commit: None,
+            last_affine_commit: None,
+            last_sse_uv: 0,
+            sbt_base: SbtBaseCache::new(),
+            lcu_cache: LcuSubCuCache::new(),
         }
     }
 }
 
-/// Saved per-LCU finalized coding-tree plan for two-stage ESAO/ALF/EALF picture packaging.
+/// Finalized CU record logged during Phase-2 commit so two-stage LF Stage-3
+/// can emit exact CABAC bitstreams without re-running MC/Intra/TQ/RDOQ.
+#[derive(Clone, Copy, Default)]
+struct CommittedCuLog {
+    cu: CuInfo,
+    hbvp_not_empty: bool,
+    coeff_y_off: u32,
+    coeff_y_len: u16,
+    coeff_u_off: u32,
+    coeff_u_len: u16,
+    coeff_v_off: u32,
+    coeff_v_len: u16,
+}
+
+/// Saved per-LCU finalized coding-tree plan + compact quantized coeff log
+/// for zero-recompute Stage-3 two-stage ESAO/CCSAO/ALF/EALF picture packaging.
 #[derive(Default)]
 struct PatchPlanBuf {
     recs: Vec<PlanRec>,
     lcu_ranges: Vec<(usize, usize)>,
     isc_parts: Vec<IscPart>,
+    cu_logs: Vec<CommittedCuLog>,
+    coeffs: Vec<Coeff>,
 }
 
-/// Per-worker reusable resources for deterministic multi-patch `std::thread::scope` execution.
-struct PatchWorker {
+/// Per-worker persistent reusable scratch state for zero-`unsafe` `Avs3ThreadPool` execution.
+struct WorkerScratch {
     ae_real: MaecEncoder,
     ae_rdo: MaecEncoder,
     state: TreeState,
     arena: PlanArena,
     scratch: EncScratch,
-    rec_pic: Avs3Pic,
-    patch_bs: Vec<(usize, Bitstream)>,
-    patch_plans: Vec<(usize, PatchPlanBuf)>,
+    rec_pic: Option<Avs3Pic>,
+    bs: Bitstream,
+    plan_buf: PatchPlanBuf,
 }
 
-impl PatchWorker {
-    fn new(sqh: &Avs3Sqh) -> Self {
+impl WorkerScratch {
+    fn new(sqh: Option<&Avs3Sqh>) -> Self {
+        let rec_pic = sqh.map(|s| {
+            let mut p = Avs3Pic::new(
+                s.horizontal_size as usize,
+                s.vertical_size as usize,
+                s.lcu_size,
+                s.bit_depth,
+                true,
+            );
+            p.coded_flag.fill(0);
+            p.patch_id.fill(u16::MAX);
+            p
+        });
         Self {
             ae_real: MaecEncoder::new(PicType::I, 32768),
             ae_rdo: MaecEncoder::new_rdo(PicType::I),
             state: TreeState::default(),
             arena: PlanArena::new(),
             scratch: EncScratch::new(),
-            rec_pic: Avs3Pic::new(
+            rec_pic,
+            bs: Bitstream::with_capacity(16384),
+            plan_buf: PatchPlanBuf::default(),
+        }
+    }
+
+    #[inline]
+    fn init_rec_pic(&mut self, sqh: &Avs3Sqh) {
+        if self.rec_pic.is_none() {
+            let mut p = Avs3Pic::new(
                 sqh.horizontal_size as usize,
                 sqh.vertical_size as usize,
                 sqh.lcu_size,
                 sqh.bit_depth,
                 true,
-            ),
-            patch_bs: Vec::new(),
-            patch_plans: Vec::new(),
+            );
+            p.coded_flag.fill(0);
+            p.patch_id.fill(u16::MAX);
+            self.rec_pic = Some(p);
         }
     }
 }
 
+/// Compact per-patch output buffer (only `[px0..px1, py0..py1]` Y/U/V + SCU slices +
+/// bitstream bytes + optional Stage-3 plan) reused across frames to eliminate full-frame
+/// copies during persistent-pool patch parallelization.
+#[derive(Default)]
+struct CompactPatchResult {
+    pht: Avs3PatchHdr,
+    pw: usize,
+    ph: usize,
+    y_buf: Vec<Pel>,
+    u_buf: Vec<Pel>,
+    v_buf: Vec<Pel>,
+    coded_flag: Vec<u8>,
+    cu_id: Vec<u32>,
+    patch_id: Vec<u16>,
+    qp_map: Vec<u8>,
+    cbf_y: Vec<u8>,
+    intra_mode: Vec<u8>,
+    pred_mode: Vec<u8>,
+    mv0: Vec<Mv>,
+    mv1: Vec<Mv>,
+    ref_idx0: Vec<i8>,
+    ref_idx1: Vec<i8>,
+    bv: Vec<Mv>,
+    affine_flag: Vec<u8>,
+    bgc_flag: Vec<u8>,
+    bgc_idx: Vec<u8>,
+    isc_cbvp_ok: Vec<u8>,
+    cu_pos_size: Vec<(u16, u16, u8, u8)>,
+    bs_bytes: Vec<u8>,
+    plan_buf: PatchPlanBuf,
+}
+
+enum PoolTask {
+    Stateless(Arc<dyn Fn(usize) + Send + Sync + 'static>),
+    WithScratch(Arc<dyn Fn(&mut WorkerScratch, usize) + Send + Sync + 'static>),
+}
+
+struct PoolJob {
+    count: usize,
+    next_idx: AtomicUsize,
+    task: PoolTask,
+}
+
+struct PoolEpoch {
+    generation: u64,
+    shutdown: bool,
+    active_workers: usize,
+    job: Option<Arc<PoolJob>>,
+}
+
+/// Zero-`unsafe` persistent work-stealing OS thread pool created once per
+/// `Avs3Encoder` instance and cleanly joined in `Drop`.
+struct Avs3ThreadPool {
+    num_bg: usize,
+    shared: Arc<(Mutex<PoolEpoch>, Condvar, Condvar)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Avs3ThreadPool {
+    fn new(eff_threads: usize) -> Option<Self> {
+        if eff_threads <= 1 {
+            return None;
+        }
+        let num_bg = eff_threads - 1;
+        let shared = Arc::new((
+            Mutex::new(PoolEpoch {
+                generation: 0,
+                shutdown: false,
+                active_workers: 0,
+                job: None,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut handles = Vec::with_capacity(num_bg);
+        for _ in 0..num_bg {
+            let shared_c = Arc::clone(&shared);
+            let h = std::thread::spawn(move || {
+                let (ref lock, ref wake_workers, ref wake_main) = *shared_c;
+                let mut my_gen = 0u64;
+                let mut ws = WorkerScratch::new(None);
+                loop {
+                    let job_arc = {
+                        let mut st = lock.lock().unwrap();
+                        while !st.shutdown && st.generation == my_gen {
+                            st = wake_workers.wait(st).unwrap();
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        my_gen = st.generation;
+                        st.job.as_ref().map(Arc::clone)
+                    };
+                    if let Some(job) = job_arc {
+                        loop {
+                            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= job.count {
+                                break;
+                            }
+                            match &job.task {
+                                PoolTask::Stateless(f) => f(idx),
+                                PoolTask::WithScratch(f) => f(&mut ws, idx),
+                            }
+                        }
+                        /* Drop local Arc<PoolJob> BEFORE signaling main so all captured Arcs
+                         * return to strong_count == 1 before parallel_for* returns. */
+                        drop(job);
+                    }
+                    let mut st = lock.lock().unwrap();
+                    st.active_workers -= 1;
+                    if st.active_workers == 0 {
+                        wake_main.notify_one();
+                    }
+                }
+            });
+            handles.push(h);
+        }
+        Some(Self {
+            num_bg,
+            shared,
+            handles,
+        })
+    }
+
+    fn run_job(&self, job: Arc<PoolJob>, mut main_ws: Option<&mut WorkerScratch>) {
+        if job.count == 0 {
+            return;
+        }
+        if job.count == 1 || self.num_bg == 0 {
+            match &job.task {
+                PoolTask::Stateless(f) => f(0),
+                PoolTask::WithScratch(f) => {
+                    f(main_ws.expect("main_ws required"), 0);
+                }
+            }
+            return;
+        }
+        let (ref lock, ref wake_workers, ref wake_main) = *self.shared;
+        {
+            let mut st = lock.lock().unwrap();
+            st.job = Some(Arc::clone(&job));
+            st.active_workers = self.num_bg;
+            st.generation = st.generation.wrapping_add(1);
+            wake_workers.notify_all();
+        }
+        loop {
+            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= job.count {
+                break;
+            }
+            match &job.task {
+                PoolTask::Stateless(f) => f(idx),
+                PoolTask::WithScratch(f) => {
+                    f(main_ws.as_deref_mut().expect("main_ws required"), idx);
+                }
+            }
+        }
+        drop(job);
+        let mut st = lock.lock().unwrap();
+        while st.active_workers > 0 {
+            st = wake_main.wait(st).unwrap();
+        }
+        st.job = None;
+    }
+
+    fn parallel_for(&self, count: usize, f: Arc<dyn Fn(usize) + Send + Sync + 'static>) {
+        let job = Arc::new(PoolJob {
+            count,
+            next_idx: AtomicUsize::new(0),
+            task: PoolTask::Stateless(f),
+        });
+        self.run_job(job, None);
+    }
+
+    fn parallel_for_with_scratch<F>(&self, main_ws: &mut WorkerScratch, count: usize, f: F)
+    where
+        F: Fn(&mut WorkerScratch, usize) + Send + Sync + 'static,
+    {
+        let job = Arc::new(PoolJob {
+            count,
+            next_idx: AtomicUsize::new(0),
+            task: PoolTask::WithScratch(Arc::new(f)),
+        });
+        self.run_job(job, Some(main_ws));
+    }
+}
+
+impl Drop for Avs3ThreadPool {
+    fn drop(&mut self) {
+        let (ref lock, ref wake_workers, _) = *self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            st.job = None;
+            wake_workers.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Input descriptor for one frame inside a lossless RA-B FPP parallel wave.
+struct FppFrameInput {
+    orig_pic: Arc<Avs3Pic>,
+    doi: i32,
+    poi: i32,
+    temporal_id: u8,
+    leaf_tid: u8,
+    qp: i32,
+    lookahead_cplx: Option<f64>,
+    cutree_qp_off: Option<Arc<Vec<i8>>>,
+}
+
+/// Completed RA-B FPP frame queued for strict DOI-order DPB/RC/bitstream commit.
+struct FppReadyFrame {
+    rec_pic: Avs3Pic,
+    ph: Avs3PicHdr,
+    pkt_bytes: Vec<u8>,
+    patch_ranges: Vec<(usize, usize)>,
+    stat: EncStat,
+}
+
 /// Immutable per-patch context shared across tree search, replay, and CU coding.
+#[derive(Clone, Copy)]
 struct FrameWork<'a> {
     sqh: &'a Avs3Sqh,
     dpb: &'a Dpb,
@@ -615,12 +1192,15 @@ struct FrameWork<'a> {
     lambda_sad: f64,
     params: PresetParams,
     rdoq_enable: bool,
+    rdoq_mode: RdoqMode,
     is_placebo: bool,
     pir_force_intra: bool,
     pir_max_ref_x: Option<i32>,
     rc_lcu_qp_off: i32,
     cutree_qp_map: Option<&'a [i8]>,
     cutree_bw: usize,
+    lcu_x0: usize,
+    lcu_y0: usize,
 }
 
 /// Core frame encoder state kept separate from GOP reordering queues so that
@@ -628,35 +1208,36 @@ struct FrameWork<'a> {
 /// be borrowed simultaneously with zero extra frame copies.
 struct EncCore {
     cfg: Avs3Cfg,
-    sqh: Avs3Sqh,
+    sqh: Arc<Avs3Sqh>,
     params: PresetParams,
     is_placebo: bool,
     eff_threads: usize,
-    rc: RateControl,
-    dpb: Dpb,
+    rc: Arc<RateControl>,
+    dpb: Arc<Dpb>,
     bs: Bitstream,
-    ae_real: MaecEncoder,
-    ae_rdo: MaecEncoder,
-    state: TreeState,
+    main_ws: WorkerScratch,
+    pool: Option<Avs3ThreadPool>,
+    patch_out: Arc<Vec<Mutex<CompactPatchResult>>>,
+    dbf_bands: Arc<Vec<Mutex<Vec<Pel>>>>,
+    fpp_rec_pool: Vec<Avs3Pic>,
     last_coded_doi: i32,
     has_coded_pic: bool,
     seq_hdr_emitted: bool,
-    arena: PlanArena,
-    scratch: EncScratch,
     replay_pic: Option<Avs3Pic>,
     ccsao_dbf_pic: Option<Avs3Pic>,
     st_patch_plans: Vec<PatchPlanBuf>,
-    workers: Vec<PatchWorker>,
 }
 
 pub struct Avs3Encoder {
     core: EncCore,
     next_doi: i32,
+    next_wave_id: u32,
     gop_buf: Vec<GopSlot>,
     gop_cnt: usize,
     ready_q: Vec<GopSlot>,
     ready_head: usize,
     ready_cnt: usize,
+    fpp_cache: VecDeque<FppReadyFrame>,
     la_queue: LookaheadQueue,
 }
 
@@ -1878,7 +2459,13 @@ fn calc_cudqp_delta(
  * Used identically for both RDO replay and final bitstream commit!
  * ========================================================================= */
 
+struct PrecomputedIntraLuma<'a> {
+    nnz_y: usize,
+    luma_ref: &'a IntraRef,
+}
+
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn encode_and_commit_cu(
     fw: &FrameWork<'_>,
     ae: &mut MaecEncoder,
@@ -1887,6 +2474,21 @@ fn encode_and_commit_cu(
     rec_pic: &mut Avs3Pic,
     cu_in: &CuInfo,
     isc_pool: &[IscPart],
+) -> u64 {
+    encode_and_commit_cu_ext(fw, ae, state, scratch, rec_pic, cu_in, isc_pool, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_commit_cu_ext(
+    fw: &FrameWork<'_>,
+    ae: &mut MaecEncoder,
+    state: &mut TreeState,
+    scratch: &mut EncScratch,
+    rec_pic: &mut Avs3Pic,
+    cu_in: &CuInfo,
+    isc_pool: &[IscPart],
+    precomp_intra_luma: Option<PrecomputedIntraLuma<'_>>,
+    commit_log: Option<&mut PatchPlanBuf>,
 ) -> u64 {
     let sqh = fw.sqh;
     let bd = sqh.bit_depth;
@@ -2108,6 +2710,32 @@ fn encode_and_commit_cu(
             false,
             None,
         );
+        if let Some(pb) = commit_log {
+            let (u_off, u_len) = if cu.cbf[1] != 0 {
+                let off = pb.coeffs.len() as u32;
+                pb.coeffs.extend_from_slice(&scratch.coeff_u[..area_c]);
+                (off, area_c as u16)
+            } else {
+                (0, 0)
+            };
+            let (v_off, v_len) = if cu.cbf[2] != 0 {
+                let off = pb.coeffs.len() as u32;
+                pb.coeffs.extend_from_slice(&scratch.coeff_v[..area_c]);
+                (off, area_c as u16)
+            } else {
+                (0, 0)
+            };
+            pb.cu_logs.push(CommittedCuLog {
+                cu,
+                hbvp_not_empty: false,
+                coeff_y_off: 0,
+                coeff_y_len: 0,
+                coeff_u_off: u_off,
+                coeff_u_len: u_len,
+                coeff_v_off: v_off,
+                coeff_v_len: v_len,
+            });
+        }
         return sse_total;
     }
 
@@ -2120,6 +2748,7 @@ fn encode_and_commit_cu(
     let hbvp_not_empty_before = state.intra_hmvp.hbvp_not_empty;
     let mut awp_commit: Option<(u8, AwpMotion, AwpMotion)> = None;
     let mut affine_commit: Option<(u8, usize)> = None;
+    let mut sse_uv_cur: u64 = 0;
 
     if cu.pred_mode == PredMode::Intra {
         cu.ctp_zero_flag = 0;
@@ -2127,96 +2756,104 @@ fn encode_and_commit_cu(
         cu.affine_flag = false;
         cu.sbtmvp_flag = 0;
         cu.smvd_flag = false;
-        cu.awp_flag = false;
-        cu.affine_flag = false;
         cu.sbt_info = 0;
         cu.umve_flag = 0;
         cu.amvr_idx = 0;
-        cu.smvd_flag = false;
         cu.bgc_flag = 0;
         cu.bgc_idx = 0;
-        cu.mpm = derive_mpm(rec_pic, x, y, fw.patch_id);
 
-        let luma_ref = get_luma_ref(rec_pic, x, y, w, h, fw.patch_id);
-        pred_luma_with_ref(&luma_ref, cu.luma_mode, mipf, &mut scratch.pred_y[..area_y], w);
+        let local_luma_ref;
+        let luma_ref: &IntraRef = if let Some(pre) = precomp_intra_luma {
+            /* P0-2: Reuse exact luma pred/TQ/RDOQ/rec already computed for TSCPM chroma search */
+            cu.cbf[0] = u8::from(pre.nnz_y > 0);
+            if pre.nnz_y == 0 {
+                cu.ist_tu_flag = 0;
+            }
+            sse_total += sse(orig_y, fw.orig_pic.stride_y, &scratch.rec_y[..area_y], w, w, h);
+            pre.luma_ref
+        } else {
+            cu.mpm = derive_mpm(rec_pic, x, y, fw.patch_id);
+            local_luma_ref = get_luma_ref(rec_pic, x, y, w, h, fw.patch_id);
+            pred_luma_with_ref(&local_luma_ref, cu.luma_mode, mipf, &mut scratch.pred_y[..area_y], w);
 
-        sub_block(
-            orig_y,
-            fw.orig_pic.stride_y,
-            &scratch.pred_y[..area_y],
-            w,
-            &mut scratch.res_in[..area_y],
-            w,
-            w,
-            h,
-        );
-        let ist_elig = sqh.ist_enable_flag != 0 && w < 64 && h < 64;
-        let want_dst7 = ist_elig && cu.ist_tu_flag != 0;
-        let tr_type = if want_dst7 {
-            TrType::Dst7
-        } else {
-            TrType::Dct2
-        };
-        let parity = if want_dst7 {
-            ParityReq::IstDst7
-        } else if ist_elig {
-            ParityReq::IstDct2
-        } else {
-            ParityReq::Any
-        };
-        let nnz_y = tq_block_parity(
-            &scratch.res_in[..area_y],
-            w,
-            &mut scratch.coeff_y[..area_y],
-            &mut scratch.res_rec[..area_y],
-            w,
-            &mut scratch.fwd_coeff,
-            &mut scratch.dq_coeff,
-            w,
-            h,
-            cu.qp_y,
-            bd,
-            true,
-            tr_type,
-            tr_type,
-            parity,
-            if fw.rdoq_enable {
-                Some((ae, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), true))
-            } else {
-                None
-            },
-        );
-        cu.smvd_flag = false;
-        cu.cbf[0] = u8::from(nnz_y > 0);
-        if nnz_y == 0 {
-            cu.ist_tu_flag = 0;
-        }
-        if nnz_y > 0 {
-            recon_block(
+            sub_block(
+                orig_y,
+                fw.orig_pic.stride_y,
                 &scratch.pred_y[..area_y],
                 w,
-                &scratch.res_rec[..area_y],
-                w,
-                &mut scratch.rec_y[..area_y],
+                &mut scratch.res_in[..area_y],
                 w,
                 w,
                 h,
-                bd,
             );
-        } else {
-            scratch.rec_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
-        }
+            let ist_elig = sqh.ist_enable_flag != 0 && w < 64 && h < 64;
+            let want_dst7 = ist_elig && cu.ist_tu_flag != 0;
+            let tr_type = if want_dst7 {
+                TrType::Dst7
+            } else {
+                TrType::Dct2
+            };
+            let parity = if want_dst7 {
+                ParityReq::IstDst7
+            } else if ist_elig {
+                ParityReq::IstDct2
+            } else {
+                ParityReq::Any
+            };
+            let nnz_y = tq_block_parity(
+                &scratch.res_in[..area_y],
+                w,
+                &mut scratch.coeff_y[..area_y],
+                &mut scratch.res_rec[..area_y],
+                w,
+                &mut scratch.fwd_coeff,
+                &mut scratch.dq_coeff,
+                w,
+                h,
+                cu.qp_y,
+                bd,
+                true,
+                tr_type,
+                tr_type,
+                parity,
+                if fw.rdoq_enable {
+                    Some((ae, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), true))
+                } else {
+                    None
+                },
+            );
+            cu.cbf[0] = u8::from(nnz_y > 0);
+            if nnz_y == 0 {
+                cu.ist_tu_flag = 0;
+            }
+            if nnz_y > 0 {
+                recon_block(
+                    &scratch.pred_y[..area_y],
+                    w,
+                    &scratch.res_rec[..area_y],
+                    w,
+                    &mut scratch.rec_y[..area_y],
+                    w,
+                    w,
+                    h,
+                    bd,
+                );
+            } else {
+                scratch.rec_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
+            }
 
-        /* Write reconstructed Y before chroma pred (required for TSCPM!) */
-        write_y_block(rec_pic, x, y, w, h, &scratch.rec_y[..area_y], w);
-        sse_total += sse(orig_y, fw.orig_pic.stride_y, &scratch.rec_y[..area_y], w, w, h);
+            /* Write reconstructed Y before chroma pred (required for TSCPM!) */
+            write_y_block(rec_pic, x, y, w, h, &scratch.rec_y[..area_y], w);
+            sse_total += sse(orig_y, fw.orig_pic.stride_y, &scratch.rec_y[..area_y], w, w, h);
+            &local_luma_ref
+        };
 
         if has_chroma {
             let ref_u = get_chroma_ref(rec_pic, COMP_U, cx, cy, cw, ch, fw.patch_id);
             let ref_v = get_chroma_ref(rec_pic, COMP_V, cx, cy, cw, ch, fw.patch_id);
             pred_chroma_with_ref(
                 &ref_u,
-                Some(&luma_ref),
+                Some(luma_ref),
                 Some(rec_pic),
                 cx,
                 cy,
@@ -2228,7 +2865,7 @@ fn encode_and_commit_cu(
             );
             pred_chroma_with_ref(
                 &ref_v,
-                Some(&luma_ref),
+                Some(luma_ref),
                 Some(rec_pic),
                 cx,
                 cy,
@@ -2697,14 +3334,12 @@ fn encode_and_commit_cu(
                     &mut scratch.me,
                 );
 
-                awp_derive_weights_into(
+                let (awp_w_y, awp_w_uv) = awp_weights_lut(
                     awp_eff,
                     w,
                     h,
                     fw.ph.pic_type,
                     fw.ph.picture_awp_refine_index,
-                    &mut scratch.awp_w_y[..area_y],
-                    &mut scratch.awp_w_uv[..area_c],
                 );
                 awp_blend_luma(
                     &scratch.awp_p0_y[..area_y],
@@ -2713,7 +3348,7 @@ fn encode_and_commit_cu(
                     w,
                     &mut scratch.pred_y[..area_y],
                     w,
-                    &scratch.awp_w_y[..area_y],
+                    awp_w_y,
                     w,
                     h,
                 );
@@ -2725,7 +3360,7 @@ fn encode_and_commit_cu(
                         cw,
                         &mut scratch.pred_u[..area_c],
                         cw,
-                        &scratch.awp_w_uv[..area_c],
+                        awp_w_uv,
                         cw,
                         ch,
                     );
@@ -2736,7 +3371,7 @@ fn encode_and_commit_cu(
                         cw,
                         &mut scratch.pred_v[..area_c],
                         cw,
-                        &scratch.awp_w_uv[..area_c],
+                        awp_w_uv,
                         cw,
                         ch,
                     );
@@ -3415,8 +4050,9 @@ fn encode_and_commit_cu(
 
                 write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
                 write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
-                sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
-                sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+                sse_uv_cur = sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch)
+                    + sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+                sse_total += sse_uv_cur;
             }
 
             /* Normative Table 35 lines 730-754:
@@ -3479,6 +4115,52 @@ fn encode_and_commit_cu(
         hbvp_not_empty_before,
         isc_parts_opt,
     );
+
+    if let Some(pb) = commit_log {
+        let mut logged_cu = cu;
+        if let Some(parts) = isc_parts_opt {
+            let d0 = pb.isc_parts.len();
+            pb.isc_parts.extend_from_slice(parts);
+            logged_cu.isc_parts_start = d0 as u32;
+            logged_cu.isc_parts_len = parts.len() as u16;
+        }
+        let (y_off, y_len) = if logged_cu.cbf[0] != 0 {
+            let off = pb.coeffs.len() as u32;
+            pb.coeffs.extend_from_slice(&scratch.coeff_y[..coeff_y_len]);
+            (off, coeff_y_len as u16)
+        } else {
+            (0, 0)
+        };
+        let (u_off, u_len) = if has_chroma && logged_cu.cbf[1] != 0 {
+            let off = pb.coeffs.len() as u32;
+            pb.coeffs.extend_from_slice(&scratch.coeff_u[..area_c]);
+            (off, area_c as u16)
+        } else {
+            (0, 0)
+        };
+        let (v_off, v_len) = if has_chroma && logged_cu.cbf[2] != 0 {
+            let off = pb.coeffs.len() as u32;
+            pb.coeffs.extend_from_slice(&scratch.coeff_v[..area_c]);
+            (off, area_c as u16)
+        } else {
+            (0, 0)
+        };
+        pb.cu_logs.push(CommittedCuLog {
+            cu: logged_cu,
+            hbvp_not_empty: hbvp_not_empty_before,
+            coeff_y_off: y_off,
+            coeff_y_len: y_len,
+            coeff_u_off: u_off,
+            coeff_u_len: u_len,
+            coeff_v_off: v_off,
+            coeff_v_len: v_len,
+        });
+    }
+
+    scratch.last_cu = cu;
+    scratch.last_awp_commit = awp_commit;
+    scratch.last_affine_commit = affine_commit;
+    scratch.last_sse_uv = sse_uv_cur;
 
     /* Commit SCU metadata maps across all 4x4 SCUs of this CU */
     state.next_cu_id += 1;
@@ -3568,6 +4250,7 @@ fn replay_tree_node(
     plan: &[PlanRec],
     isc_pool: &[IscPart],
     cursor: &mut usize,
+    mut commit_log: Option<&mut PatchPlanBuf>,
 ) {
     let rec = plan[*cursor];
     *cursor += 1;
@@ -3595,7 +4278,17 @@ fn replay_tree_node(
         let cu_rec = plan[*cursor];
         *cursor += 1;
         debug_assert!(!cu_rec.is_split);
-        encode_and_commit_cu(fw, ae, state, scratch, rec_pic, &cu_rec.cu, isc_pool);
+        encode_and_commit_cu_ext(
+            fw,
+            ae,
+            state,
+            scratch,
+            rec_pic,
+            &cu_rec.cu,
+            isc_pool,
+            None,
+            commit_log,
+        );
         return;
     }
 
@@ -3617,24 +4310,24 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, hw, hh, depth + 1, true, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             if x0 + hw < pic_w {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0 + hw, y0, hw, hh, depth + 1, true,
-                    child_comp, child_cons, plan, isc_pool, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
                 );
             }
             if y0 + hh < pic_h {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0, y0 + hh, hw, hh, depth + 1, true,
-                    child_comp, child_cons, plan, isc_pool, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
                 );
             }
             if x0 + hw < pic_w && y0 + hh < pic_h {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0 + hw, y0 + hh, hw, hh, depth + 1, true,
-                    child_comp, child_cons, plan, isc_pool, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
                 );
             }
         }
@@ -3642,12 +4335,12 @@ fn replay_tree_node(
             let hw = w >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, hw, h, depth + 1, false, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             if x0 + hw < pic_w {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0 + hw, y0, hw, h, depth + 1, false,
-                    child_comp, child_cons, plan, isc_pool, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
                 );
             }
         }
@@ -3655,12 +4348,12 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, w, hh, depth + 1, false, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             if y0 + hh < pic_h {
                 replay_tree_node(
                     fw, ae, state, scratch, rec_pic, x0, y0 + hh, w, hh, depth + 1, false,
-                    child_comp, child_cons, plan, isc_pool, cursor,
+                    child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
                 );
             }
         }
@@ -3670,19 +4363,19 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, qw, h, depth + 1, false, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + qw, y0, hw, hh, depth + 1, false, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + qw, y0 + hh, hw, hh, depth + 1, false,
-                child_comp, child_cons, plan, isc_pool, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + 3 * qw, y0, qw, h, depth + 1, false,
-                child_comp, child_cons, plan, isc_pool, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
         }
         SplitMode::EqtHor => {
@@ -3691,19 +4384,19 @@ fn replay_tree_node(
             let hh = h >> 1;
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0, w, qh, depth + 1, false, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0 + qh, hw, hh, depth + 1, false, child_comp,
-                child_cons, plan, isc_pool, cursor,
+                child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0 + hw, y0 + qh, hw, hh, depth + 1, false,
-                child_comp, child_cons, plan, isc_pool, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
             replay_tree_node(
                 fw, ae, state, scratch, rec_pic, x0, y0 + 3 * qh, w, qh, depth + 1, false,
-                child_comp, child_cons, plan, isc_pool, cursor,
+                child_comp, child_cons, plan, isc_pool, cursor, commit_log.as_deref_mut(),
             );
         }
         SplitMode::None => unreachable!(),
@@ -3713,7 +4406,276 @@ fn replay_tree_node(
         let ch_rec = plan[*cursor];
         *cursor += 1;
         debug_assert!(!ch_rec.is_split);
-        encode_and_commit_cu(fw, ae, state, scratch, rec_pic, &ch_rec.cu, isc_pool);
+        encode_and_commit_cu_ext(
+            fw,
+            ae,
+            state,
+            scratch,
+            rec_pic,
+            &ch_rec.cu,
+            isc_pool,
+            None,
+            commit_log,
+        );
+    }
+}
+
+/// P0-4: Zero-recompute Stage-3 CABAC-only CU commit using the finalized `CommittedCuLog`
+/// recorded during Stage-1 Phase-2. Emits exact CABAC syntax + SRCC + ISC bins and updates
+/// only the minimal SCU metadata (`coded_flag`, `cu_id`, `patch_id`, `pred_mode`, `intra_mode`)
+/// consulted by neighbor context derivation (`cabac_encode_split` & `cabac_encode_cu_with_isc`).
+#[allow(clippy::too_many_arguments)]
+fn commit_logged_cu_cabac_only(
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    patch_id: u16,
+    ae: &mut MaecEncoder,
+    state: &mut TreeState,
+    replay_pic: &mut Avs3Pic,
+    plan_buf: &PatchPlanBuf,
+    log: &CommittedCuLog,
+) {
+    let cu = &log.cu;
+    let coeff_y = if log.coeff_y_len > 0 {
+        let s = log.coeff_y_off as usize;
+        Some(&plan_buf.coeffs[s..s + log.coeff_y_len as usize])
+    } else {
+        None
+    };
+    let coeff_u = if log.coeff_u_len > 0 {
+        let s = log.coeff_u_off as usize;
+        Some(&plan_buf.coeffs[s..s + log.coeff_u_len as usize])
+    } else {
+        None
+    };
+    let coeff_v = if log.coeff_v_len > 0 {
+        let s = log.coeff_v_off as usize;
+        Some(&plan_buf.coeffs[s..s + log.coeff_v_len as usize])
+    } else {
+        None
+    };
+    let isc_parts = if cu.pred_mode == PredMode::Isc {
+        let p0 = cu.isc_parts_start as usize;
+        let plen = cu.isc_parts_len as usize;
+        Some(&plan_buf.isc_parts[p0..p0 + plen])
+    } else {
+        None
+    };
+
+    cabac_encode_cu_with_isc(
+        ae,
+        sqh,
+        ph,
+        Some(pht),
+        Some(replay_pic),
+        patch_id,
+        cu,
+        coeff_y,
+        coeff_u,
+        coeff_v,
+        Some(&mut state.cudqp),
+        log.hbvp_not_empty,
+        isc_parts,
+    );
+
+    if cu.tree_comp == TreeComp::Chroma {
+        return;
+    }
+
+    state.next_cu_id += 1;
+    let cid = state.next_cu_id;
+    let sx0 = cu.x >> 2;
+    let sy0 = cu.y >> 2;
+    let sw = cu.w >> 2;
+    let sh = cu.h >> 2;
+    let pm = cu.pred_mode as u8;
+    for dy in 0..sh {
+        let row = (sy0 + dy) * replay_pic.scu_w + sx0;
+        for dx in 0..sw {
+            let idx = row + dx;
+            replay_pic.coded_flag[idx] = 1;
+            replay_pic.cu_id[idx] = cid;
+            replay_pic.patch_id[idx] = patch_id;
+            replay_pic.pred_mode[idx] = pm;
+            if cu.pred_mode == PredMode::Intra {
+                replay_pic.intra_mode[idx] = cu.luma_mode;
+            } else if matches!(cu.pred_mode, PredMode::Ibc | PredMode::Isc) {
+                replay_pic.intra_mode[idx] = INTRA_DC;
+            }
+        }
+    }
+}
+
+/// P0-4: Zero-recompute Stage-3 CABAC-only coding-tree replay for two-stage LF packaging.
+#[allow(clippy::too_many_arguments)]
+fn replay_tree_node_cabac_only(
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    patch_id: u16,
+    ae: &mut MaecEncoder,
+    state: &mut TreeState,
+    replay_pic: &mut Avs3Pic,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    depth: i32,
+    qt_allowed: bool,
+    tree_comp: TreeComp,
+    cons_pred: ConsPred,
+    plan_buf: &PatchPlanBuf,
+    rec_cursor: &mut usize,
+    cu_cursor: &mut usize,
+) {
+    let rec = plan_buf.recs[*rec_cursor];
+    *rec_cursor += 1;
+    debug_assert!(rec.is_split);
+
+    cudqp_on_node(&mut state.cudqp, ph, Some(pht), x0, y0, w, h);
+    cabac_encode_split(
+        ae,
+        sqh,
+        Some(replay_pic),
+        ph.pic_type,
+        patch_id,
+        x0,
+        y0,
+        w,
+        h,
+        depth,
+        qt_allowed,
+        rec.split,
+        cons_pred,
+        rec.child_cons,
+    );
+
+    if rec.split == SplitMode::None {
+        debug_assert!(!plan_buf.recs[*rec_cursor].is_split);
+        *rec_cursor += 1;
+        let log = &plan_buf.cu_logs[*cu_cursor];
+        *cu_cursor += 1;
+        commit_logged_cu_cabac_only(sqh, ph, pht, patch_id, ae, state, replay_pic, plan_buf, log);
+        return;
+    }
+
+    let occur4 = child_size_occur4(w, h, rec.split);
+    let emit_chroma = occur4 && tree_comp == TreeComp::LumaChroma;
+    let child_comp = if emit_chroma {
+        TreeComp::Luma
+    } else {
+        tree_comp
+    };
+    let child_cons = rec.child_cons;
+
+    let pic_w = sqh.pic_width_in_luma;
+    let pic_h = sqh.pic_height_in_luma;
+
+    match rec.split {
+        SplitMode::Qt => {
+            let hw = w >> 1;
+            let hh = h >> 1;
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0, hw, hh, depth + 1, true,
+                child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            if x0 + hw < pic_w {
+                replay_tree_node_cabac_only(
+                    sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + hw, y0, hw, hh, depth + 1,
+                    true, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+                );
+            }
+            if y0 + hh < pic_h {
+                replay_tree_node_cabac_only(
+                    sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0 + hh, hw, hh, depth + 1,
+                    true, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+                );
+            }
+            if x0 + hw < pic_w && y0 + hh < pic_h {
+                replay_tree_node_cabac_only(
+                    sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + hw, y0 + hh, hw, hh,
+                    depth + 1, true, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+                );
+            }
+        }
+        SplitMode::BtVer => {
+            let hw = w >> 1;
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0, hw, h, depth + 1, false,
+                child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            if x0 + hw < pic_w {
+                replay_tree_node_cabac_only(
+                    sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + hw, y0, hw, h, depth + 1,
+                    false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+                );
+            }
+        }
+        SplitMode::BtHor => {
+            let hh = h >> 1;
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0, w, hh, depth + 1, false,
+                child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            if y0 + hh < pic_h {
+                replay_tree_node_cabac_only(
+                    sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0 + hh, w, hh, depth + 1,
+                    false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+                );
+            }
+        }
+        SplitMode::EqtVer => {
+            let qw = w >> 2;
+            let hw = w >> 1;
+            let hh = h >> 1;
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0, qw, h, depth + 1, false,
+                child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + qw, y0, hw, hh, depth + 1,
+                false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + qw, y0 + hh, hw, hh, depth + 1,
+                false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + 3 * qw, y0, qw, h, depth + 1,
+                false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+        }
+        SplitMode::EqtHor => {
+            let qh = h >> 2;
+            let hw = w >> 1;
+            let hh = h >> 1;
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0, w, qh, depth + 1, false,
+                child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0 + qh, hw, hh, depth + 1,
+                false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0 + hw, y0 + qh, hw, hh, depth + 1,
+                false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+            replay_tree_node_cabac_only(
+                sqh, ph, pht, patch_id, ae, state, replay_pic, x0, y0 + 3 * qh, w, qh, depth + 1,
+                false, child_comp, child_cons, plan_buf, rec_cursor, cu_cursor,
+            );
+        }
+        SplitMode::None => unreachable!(),
+    }
+
+    if emit_chroma {
+        debug_assert!(!plan_buf.recs[*rec_cursor].is_split);
+        *rec_cursor += 1;
+        let log = &plan_buf.cu_logs[*cu_cursor];
+        *cu_cursor += 1;
+        commit_logged_cu_cabac_only(sqh, ph, pht, patch_id, ae, state, replay_pic, plan_buf, log);
     }
 }
 
@@ -3783,10 +4745,11 @@ fn select_chroma_intra_mode(
     let orig_v = &fw.orig_pic.v_buf[fw.orig_pic.c_offset(cx as isize, cy as isize)..];
 
     let fast_bits = fw.params.fast_rmd_bits;
-    let mut st_saved = MaecRdoState::default();
-    if !fast_bits {
-        ae_rdo.save_rdo(&mut st_saved);
-    }
+    let chroma_mark = if !fast_bits {
+        Some(ae_rdo.rdo_checkpoint())
+    } else {
+        None
+    };
 
     let mut best_mode = CHROMA_DM;
     let mut best_cost = 1e30_f64;
@@ -3830,7 +4793,7 @@ fn select_chroma_intra_mode(
                 3.0
             }
         } else {
-            ae_rdo.load_rdo(&st_saved);
+            ae_rdo.rdo_restore(chroma_mark.as_ref().unwrap());
             let b0 = ae_rdo.bits_q8();
             cabac_encode_intra_chroma_mode(ae_rdo, sqh, m, dm_luma_mode);
             (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0)
@@ -3843,8 +4806,8 @@ fn select_chroma_intra_mode(
         }
     }
 
-    if !fast_bits {
-        ae_rdo.load_rdo(&st_saved);
+    if let Some(m) = chroma_mark {
+        ae_rdo.rdo_rollback(m);
     }
     best_mode
 }
@@ -3937,6 +4900,8 @@ fn search_intra_cu(
     depth: i32,
     tree_comp: TreeComp,
     cons_pred: ConsPred,
+    allow_rdoq_refine: bool,
+    mut ext_top2: Option<&mut Top2ResCands>,
 ) -> (CuInfo, f64, u64, u32, bool) {
     let sqh = fw.sqh;
     let area_y = w * h;
@@ -3946,71 +4911,121 @@ fn search_intra_cu(
     let luma_ref = get_luma_ref(rec_pic, x, y, w, h, fw.patch_id);
     let mpm = derive_mpm(rec_pic, x, y, fw.patch_id);
 
-    /* Stage 1: Rough Mode Decision (RMD) via SATD + mode bits across preset EIPM modes */
+    /* Stage 1: Rough Mode Decision (RMD) via SATD + mode bits across preset EIPM modes
+     * P1: Per-LCU hash-verified RMD cache avoids repeating 13..65 SATDs on identical sub-CUs */
     const MAX_RMD_CAP: usize = 8;
     let max_rmd = fw.params.intra_rdo_top_k.clamp(1, MAX_RMD_CAP);
     let mut top_modes = [0u8; MAX_RMD_CAP];
     let mut top_costs = [1e30_f64; MAX_RMD_CAP];
     let mut top_cnt = 0usize;
 
-    let mut st_base = MaecRdoState::default();
-    ae_rdo.save_rdo(&mut st_base);
+    let rdo_mark = ae_rdo.rdo_checkpoint();
 
-    let mut rmd_modes = [0u8; NUM_INTRA_MODES];
-    let n_rmd = build_rmd_mode_list(fw.params.intra_rmd_modes, area_y, mpm, &mut rmd_modes);
-    let fast_bits = fw.params.fast_rmd_bits;
-
-    for &mode in &rmd_modes[..n_rmd] {
-        pred_luma_with_ref(&luma_ref, mode, mipf, &mut scratch.pred_y[..area_y], w);
-        let d = satd(orig_y, fw.orig_pic.stride_y, &scratch.pred_y[..area_y], w, w, h);
-
-        let bits = if fast_bits {
-            if mode == mpm[0] {
-                1.5
-            } else if mode == mpm[1] {
-                2.5
-            } else {
-                6.0
-            }
-        } else {
-            ae_rdo.load_rdo(&st_base);
-            let b0 = ae_rdo.bits_q8();
-            cabac_encode_intra_luma_mode(ae_rdo, sqh, mode, mpm);
-            (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0)
-        };
-        let cost = d as f64 + fw.lambda_sad * bits;
-
-        if top_cnt < max_rmd || cost < top_costs[top_cnt - 1] {
-            let mut pos = if top_cnt < max_rmd {
-                let p = top_cnt;
-                top_cnt += 1;
-                p
-            } else {
-                max_rmd - 1
-            };
-            top_modes[pos] = mode;
-            top_costs[pos] = cost;
-            while pos > 0 && top_costs[pos] < top_costs[pos - 1] {
-                top_costs.swap(pos, pos - 1);
-                top_modes.swap(pos, pos - 1);
-                pos -= 1;
+    let rmd_sig = if fw.params.cu_cache_enable {
+        hash_intra_ref_mpm(&luma_ref, mpm, w, h)
+    } else {
+        0
+    };
+    let mut rmd_cache_hit = false;
+    if rmd_sig != 0 {
+        if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+            if ce.intra_rmd_sig == rmd_sig && ce.intra_rmd_cnt > 0 {
+                top_cnt = (ce.intra_rmd_cnt as usize).min(max_rmd);
+                top_modes[..top_cnt].copy_from_slice(&ce.intra_rmd_top[..top_cnt]);
+                rmd_cache_hit = true;
             }
         }
     }
 
-    if !fast_bits {
-        ae_rdo.load_rdo(&st_base);
+    if !rmd_cache_hit {
+        let mut rmd_modes = [0u8; NUM_INTRA_MODES];
+        let n_rmd = build_rmd_mode_list(fw.params.intra_rmd_modes, area_y, mpm, &mut rmd_modes);
+        let fast_bits = fw.params.fast_rmd_bits;
+
+        for &mode in &rmd_modes[..n_rmd] {
+            pred_luma_with_ref(&luma_ref, mode, mipf, &mut scratch.pred_y[..area_y], w);
+            let d = satd(orig_y, fw.orig_pic.stride_y, &scratch.pred_y[..area_y], w, w, h);
+
+            let bits = if fast_bits {
+                if mode == mpm[0] {
+                    1.5
+                } else if mode == mpm[1] {
+                    2.5
+                } else {
+                    6.0
+                }
+            } else {
+                ae_rdo.rdo_restore(&rdo_mark);
+                let b0 = ae_rdo.bits_q8();
+                cabac_encode_intra_luma_mode(ae_rdo, sqh, mode, mpm);
+                (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0)
+            };
+            let cost = d as f64 + fw.lambda_sad * bits;
+
+            if top_cnt < max_rmd || cost < top_costs[top_cnt - 1] {
+                let mut pos = if top_cnt < max_rmd {
+                    let p = top_cnt;
+                    top_cnt += 1;
+                    p
+                } else {
+                    max_rmd - 1
+                };
+                top_modes[pos] = mode;
+                top_costs[pos] = cost;
+                while pos > 0 && top_costs[pos] < top_costs[pos - 1] {
+                    top_costs.swap(pos, pos - 1);
+                    top_modes.swap(pos, pos - 1);
+                    pos -= 1;
+                }
+            }
+        }
+
+        if !fast_bits {
+            ae_rdo.rdo_restore(&rdo_mark);
+        }
+
+        /* Ensure MPM[0] is always checked in Stage 2 when K >= 2 */
+        if max_rmd >= 2 && top_cnt == max_rmd && !top_modes[..top_cnt].contains(&mpm[0]) {
+            top_modes[max_rmd - 1] = mpm[0];
+        }
+
+        if rmd_sig != 0 {
+            if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                ce.intra_rmd_sig = rmd_sig;
+                ce.intra_rmd_cnt = top_cnt as u8;
+                ce.intra_rmd_top[..top_cnt].copy_from_slice(&top_modes[..top_cnt]);
+            }
+        }
     }
 
-    /* Ensure MPM[0] is always checked in Stage 2 when K >= 2 */
-    if max_rmd >= 2 && top_cnt == max_rmd && !top_modes[..top_cnt].contains(&mpm[0]) {
-        top_modes[max_rmd - 1] = mpm[0];
-    }
+    /* Stage 2: Full RDO (TQ + exact SRCC + chroma mode + IST + CUDQP) on top K candidates
+     * P1 Two-stage RDOQ: screen candidates with deadzone quant under WinnerOnly / Top2 */
+    let two_stage_rdoq = allow_rdoq_refine
+        && fw.rdoq_enable
+        && matches!(fw.rdoq_mode, RdoqMode::WinnerOnly | RdoqMode::Top2);
+    let screen_no_rdoq = two_stage_rdoq
+        || (!allow_rdoq_refine && matches!(fw.rdoq_mode, RdoqMode::WinnerOnly | RdoqMode::Top2));
+    let fw_s = if screen_no_rdoq {
+        FrameWork {
+            rdoq_enable: false,
+            ..*fw
+        }
+    } else {
+        *fw
+    };
+    let track_local_top2 = two_stage_rdoq && fw.rdoq_mode == RdoqMode::Top2;
+    let mut local_top2 = Top2ResCands::default();
 
-    /* Stage 2: Full RDO (TQ + exact SRCC + chroma mode + IST + CUDQP) on top K candidates */
     let state_saved = state.clone();
-    let cu_qp_delta = calc_cudqp_delta(fw, &state_saved, rec_pic, x, y, w, h);
+    let cu_qp_delta = calc_cudqp_delta(&fw_s, &state_saved, rec_pic, x, y, w, h);
     let ist_elig = sqh.ist_enable_flag != 0 && w < 64 && h < 64;
+    let eff_top_cnt = if fw.ph.pic_type != PicType::I && fw.params.tree_prune_level >= 2 {
+        top_cnt.min(2)
+    } else {
+        top_cnt
+    };
+    let defer_chroma =
+        tree_comp == TreeComp::LumaChroma && fw.params.tree_prune_level >= 2 && eff_top_cnt > 1;
 
     let mut best_cost = 1e30_f64;
     let mut best_cu = CuInfo::default();
@@ -4018,8 +5033,8 @@ fn search_intra_cu(
     let mut best_dist = 0u64;
     let mut best_bits_q8 = 0u32;
 
-    for (ci, &luma_mode) in top_modes[..top_cnt].iter().enumerate() {
-        let try_ist_cnt = if ist_elig && ci < fw.params.try_ist_top_k {
+    for (ci, &luma_mode) in top_modes[..eff_top_cnt].iter().enumerate() {
+        let try_ist_cnt = if ist_elig && ci < fw_s.params.try_ist_top_k {
             2
         } else {
             1
@@ -4042,15 +5057,17 @@ fn search_intra_cu(
 
             /* Restore state before testing candidate */
             if ci > 0 || ist_flag > 0 {
-                ae_rdo.load_rdo(&st_base);
+                ae_rdo.rdo_restore(&rdo_mark);
                 *state = state_saved.clone();
                 clear_scu_region(rec_pic, x, y, w, h);
             }
 
-            if tree_comp == TreeComp::LumaChroma {
-                /* If TSCPM enabled, reconstruct Y once first so TSCPM sees exact Y */
+            let mut precomp_nnz_y: Option<usize> = None;
+            if tree_comp == TreeComp::LumaChroma && !defer_chroma {
+                /* If TSCPM enabled, reconstruct Y once first so TSCPM sees exact Y,
+                 * then pass precomputed luma directly to encode_and_commit_cu_ext (P0-2: zero duplicate TQ/RDOQ). */
                 if sqh.tscpm_enable_flag != 0 {
-                    derive_cu_qps(fw, state, rec_pic, &mut cand);
+                    derive_cu_qps(&fw_s, state, rec_pic, &mut cand);
                     pred_luma_with_ref(
                         &luma_ref,
                         cand.luma_mode,
@@ -4060,7 +5077,7 @@ fn search_intra_cu(
                     );
                     sub_block(
                         orig_y,
-                        fw.orig_pic.stride_y,
+                        fw_s.orig_pic.stride_y,
                         &scratch.pred_y[..area_y],
                         w,
                         &mut scratch.res_in[..area_y],
@@ -4097,8 +5114,8 @@ fn search_intra_cu(
                         tr_type,
                         tr_type,
                         parity,
-                        if fw.rdoq_enable {
-                            Some((ae_rdo, calc_lambda_sse(cand.qp_y, fw.ph.pic_type), true))
+                        if fw_s.rdoq_enable {
+                            Some((ae_rdo, calc_lambda_sse(cand.qp_y, fw_s.ph.pic_type), true))
                         } else {
                             None
                         },
@@ -4119,9 +5136,10 @@ fn search_intra_cu(
                         scratch.rec_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
                     }
                     write_y_block(rec_pic, x, y, w, h, &scratch.rec_y[..area_y], w);
+                    precomp_nnz_y = Some(nnz_tmp);
                 }
                 cand.chroma_mode = select_chroma_intra_mode(
-                    fw,
+                    &fw_s,
                     ae_rdo,
                     scratch,
                     rec_pic,
@@ -4135,11 +5153,30 @@ fn search_intra_cu(
             }
 
             let b0 = ae_rdo.bits_q8();
-            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
+            let dist = encode_and_commit_cu_ext(
+                &fw_s,
+                ae_rdo,
+                state,
+                scratch,
+                rec_pic,
+                &cand,
+                isc_pool,
+                precomp_nnz_y.map(|nnz_y| PrecomputedIntraLuma {
+                    nnz_y,
+                    luma_ref: &luma_ref,
+                }),
+                None,
+            );
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw.lambda_sse * bits;
+            let cost = dist as f64 + fw_s.lambda_sse * bits;
 
+            if track_local_top2 {
+                local_top2.push(cand, cost);
+            }
+            if let Some(et) = ext_top2.as_deref_mut() {
+                et.push(cand, cost);
+            }
             if cost < best_cost {
                 best_cost = cost;
                 best_cu = cand;
@@ -4152,38 +5189,188 @@ fn search_intra_cu(
         }
     }
 
+    /* P1 Deferred Chroma Mode (incl. TSCPM) refinement ONCE on the winning luma mode */
+    if defer_chroma && best_cost < 1e29 {
+        let mut precomp_nnz_y: Option<usize> = None;
+        let best_cm = if best_is_last {
+            select_chroma_intra_mode(
+                &fw_s,
+                ae_rdo,
+                scratch,
+                rec_pic,
+                x,
+                y,
+                w,
+                h,
+                best_cu.luma_mode,
+                Some(&luma_ref),
+            )
+        } else {
+            ae_rdo.rdo_restore(&rdo_mark);
+            *state = state_saved.clone();
+            clear_scu_region(rec_pic, x, y, w, h);
+            if sqh.tscpm_enable_flag != 0 {
+                let mut tmp_c = best_cu;
+                derive_cu_qps(&fw_s, state, rec_pic, &mut tmp_c);
+                pred_luma_with_ref(
+                    &luma_ref,
+                    tmp_c.luma_mode,
+                    mipf,
+                    &mut scratch.pred_y[..area_y],
+                    w,
+                );
+                sub_block(
+                    orig_y,
+                    fw_s.orig_pic.stride_y,
+                    &scratch.pred_y[..area_y],
+                    w,
+                    &mut scratch.res_in[..area_y],
+                    w,
+                    w,
+                    h,
+                );
+                let want_dst7 = ist_elig && tmp_c.ist_tu_flag != 0;
+                let tr_type = if want_dst7 {
+                    TrType::Dst7
+                } else {
+                    TrType::Dct2
+                };
+                let parity = if want_dst7 {
+                    ParityReq::IstDst7
+                } else if ist_elig {
+                    ParityReq::IstDct2
+                } else {
+                    ParityReq::Any
+                };
+                let nnz_tmp = tq_block_parity(
+                    &scratch.res_in[..area_y],
+                    w,
+                    &mut scratch.coeff_y[..area_y],
+                    &mut scratch.res_rec[..area_y],
+                    w,
+                    &mut scratch.fwd_coeff,
+                    &mut scratch.dq_coeff,
+                    w,
+                    h,
+                    tmp_c.qp_y,
+                    sqh.bit_depth,
+                    true,
+                    tr_type,
+                    tr_type,
+                    parity,
+                    if fw_s.rdoq_enable {
+                        Some((ae_rdo, calc_lambda_sse(tmp_c.qp_y, fw_s.ph.pic_type), true))
+                    } else {
+                        None
+                    },
+                );
+                if nnz_tmp > 0 {
+                    recon_block(
+                        &scratch.pred_y[..area_y],
+                        w,
+                        &scratch.res_rec[..area_y],
+                        w,
+                        &mut scratch.rec_y[..area_y],
+                        w,
+                        w,
+                        h,
+                        sqh.bit_depth,
+                    );
+                } else {
+                    scratch.rec_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
+                }
+                write_y_block(rec_pic, x, y, w, h, &scratch.rec_y[..area_y], w);
+                precomp_nnz_y = Some(nnz_tmp);
+            }
+            select_chroma_intra_mode(
+                &fw_s,
+                ae_rdo,
+                scratch,
+                rec_pic,
+                x,
+                y,
+                w,
+                h,
+                best_cu.luma_mode,
+                Some(&luma_ref),
+            )
+        };
+
+        if best_cm != CHROMA_DM {
+            if best_is_last {
+                ae_rdo.rdo_restore(&rdo_mark);
+                *state = state_saved.clone();
+                clear_scu_region(rec_pic, x, y, w, h);
+            }
+            let mut cand = best_cu;
+            cand.chroma_mode = best_cm;
+            let b0 = ae_rdo.bits_q8();
+            let dist = encode_and_commit_cu_ext(
+                &fw_s,
+                ae_rdo,
+                state,
+                scratch,
+                rec_pic,
+                &cand,
+                isc_pool,
+                precomp_nnz_y.map(|nnz_y| PrecomputedIntraLuma {
+                    nnz_y,
+                    luma_ref: &luma_ref,
+                }),
+                None,
+            );
+            let dbits = ae_rdo.bits_q8() - b0;
+            let cost = dist as f64 + fw_s.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+            if track_local_top2 {
+                local_top2.push(cand, cost);
+            }
+            if let Some(et) = ext_top2.as_deref_mut() {
+                et.push(cand, cost);
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best_cu = cand;
+                best_dist = dist;
+                best_bits_q8 = dbits;
+                best_is_last = true;
+            } else {
+                best_is_last = false;
+            }
+        }
+    }
+
     /* Stage 2b: Intra Block Copy (IBC) RDO when enabled & CU <= 64x64 */
-    if fw.ph.picture_ibc_enable_flag != 0
+    if fw_s.ph.picture_ibc_enable_flag != 0
         && w <= 64
         && h <= 64
         && matches!(cons_pred, ConsPred::None | ConsPred::Intra)
     {
         /* Restore pre-CU baseline so current CU SCUs are uncoded during IBC search */
-        ae_rdo.load_rdo(&st_base);
+        ae_rdo.rdo_restore(&rdo_mark);
         *state = state_saved.clone();
         clear_scu_region(rec_pic, x, y, w, h);
         best_is_last = false;
 
         let (n_ibc, ibc_cands) = ibc_search_cu(
             sqh,
-            fw.pht,
-            fw.orig_pic,
+            fw_s.pht,
+            fw_s.orig_pic,
             rec_pic,
             &state_saved.intra_hmvp,
-            fw.ph.pic_type,
+            fw_s.ph.pic_type,
             x,
             y,
             w,
             h,
-            fw.patch_id,
-            fw.lambda_sad,
-            fw.params.ibc_search_range,
-            fw.params.ibc_rdo_top_k,
+            fw_s.patch_id,
+            fw_s.lambda_sad,
+            fw_s.params.ibc_search_range,
+            fw_s.params.ibc_rdo_top_k,
         );
 
         for (ii, ic) in ibc_cands[..n_ibc].iter().enumerate() {
             if ii > 0 {
-                ae_rdo.load_rdo(&st_base);
+                ae_rdo.rdo_restore(&rdo_mark);
                 *state = state_saved.clone();
                 clear_scu_region(rec_pic, x, y, w, h);
             }
@@ -4203,11 +5390,17 @@ fn search_intra_cu(
             cand.qp_delta = cu_qp_delta;
 
             let b0 = ae_rdo.bits_q8();
-            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
+            let dist = encode_and_commit_cu(&fw_s, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw.lambda_sse * bits;
+            let cost = dist as f64 + fw_s.lambda_sse * bits;
 
+            if track_local_top2 {
+                local_top2.push(cand, cost);
+            }
+            if let Some(et) = ext_top2.as_deref_mut() {
+                et.push(cand, cost);
+            }
             if cost < best_cost {
                 best_cost = cost;
                 best_cu = cand;
@@ -4221,13 +5414,19 @@ fn search_intra_cu(
     }
 
     /* Stage 2c: Intra String Copy (ISC) Ordinary String RDO when enabled & CU <= 32x32 */
-    if fw.ph.picture_isc_os_enable_flag != 0
+    let isc_entry_len = isc_pool.len();
+    let mut best_isc: Option<(CuInfo, f64, u64, u32)> = None;
+    let bd_shift_2 = 2 * (sqh.bit_depth - 8).max(0);
+    let isc_skip_near_lossless =
+        fw_s.params.isc_rdo_level <= 1 && best_dist <= (((area_y as u64) >> 2) << bd_shift_2);
+    if fw_s.ph.picture_isc_os_enable_flag != 0
         && w <= 32
         && h <= 32
         && matches!(cons_pred, ConsPred::None | ConsPred::Intra)
+        && !isc_skip_near_lossless
     {
         /* Restore pre-CU baseline so current CU SCUs are uncoded during ISC search */
-        ae_rdo.load_rdo(&st_base);
+        ae_rdo.rdo_restore(&rdo_mark);
         *state = state_saved.clone();
         clear_scu_region(rec_pic, x, y, w, h);
         best_is_last = false;
@@ -4236,11 +5435,16 @@ fn search_intra_cu(
         let cw = w >> 1;
         let ch = h >> 1;
         let area_c = cw * ch;
+        let isc_budget = if fw_s.params.isc_rdo_level <= 1 {
+            best_cost * 1.02
+        } else {
+            best_cost * 1.15
+        };
         let isc_opt = isc_os_search_cu_into(
-            fw.orig_pic,
+            fw_s.orig_pic,
             rec_pic,
             sqh,
-            fw.pht,
+            fw_s.pht,
             &state_saved.intra_hmvp,
             &mut scratch.isc_search,
             x,
@@ -4248,9 +5452,9 @@ fn search_intra_cu(
             w,
             h,
             has_chroma,
-            fw.patch_id,
-            fw.lambda_sse,
-            best_cost * 1.15,
+            fw_s.patch_id,
+            fw_s.lambda_sse,
+            isc_budget,
             isc_pool,
             &mut scratch.pred_y[..area_y],
             w,
@@ -4280,10 +5484,10 @@ fn search_intra_cu(
             cand.qp_delta = cu_qp_delta;
 
             let b0 = ae_rdo.bits_q8();
-            let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
+            let dist = encode_and_commit_cu(&fw_s, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw.lambda_sse * bits;
+            let cost = dist as f64 + fw_s.lambda_sse * bits;
 
             if cost < best_cost {
                 best_cost = cost;
@@ -4291,6 +5495,11 @@ fn search_intra_cu(
                 best_is_last = true;
                 best_dist = dist;
                 best_bits_q8 = dbits;
+                best_isc = Some((cand, cost, dist, dbits));
+            } else if track_local_top2 {
+                // Keep ISC in case Top2 RDOQ refinement is worse? No: RDOQ only improves Intra/IBC cost!
+                isc_pool.truncate(stats.parts_start as usize);
+                best_is_last = false;
             } else {
                 isc_pool.truncate(stats.parts_start as usize);
                 best_is_last = false;
@@ -4298,11 +5507,65 @@ fn search_intra_cu(
         }
     }
 
+    /* P1 Two-Stage RDOQ Refinement Pass for direct Intra/IBC calls */
+    if two_stage_rdoq {
+        if fw.rdoq_mode == RdoqMode::WinnerOnly {
+            if best_cu.pred_mode != PredMode::Isc {
+                ae_rdo.rdo_restore(&rdo_mark);
+                *state = state_saved.clone();
+                clear_scu_region(rec_pic, x, y, w, h);
+                let b0 = ae_rdo.bits_q8();
+                let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &best_cu, isc_pool);
+                let dbits = ae_rdo.bits_q8() - b0;
+                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                best_cost = cost;
+                best_dist = dist;
+                best_bits_q8 = dbits;
+                best_is_last = true;
+            }
+        } else if fw.rdoq_mode == RdoqMode::Top2 && local_top2.cnt > 0 {
+            if let Some((ic, ico, idi, ib)) = best_isc {
+                best_cu = ic;
+                best_cost = ico;
+                best_dist = idi;
+                best_bits_q8 = ib;
+                best_is_last = false;
+            } else {
+                best_cost = 1e30_f64;
+                best_is_last = false;
+            }
+            for i in 0..local_top2.cnt {
+                let cand = local_top2.cands[i].0;
+                ae_rdo.rdo_restore(&rdo_mark);
+                *state = state_saved.clone();
+                clear_scu_region(rec_pic, x, y, w, h);
+                let b0 = ae_rdo.bits_q8();
+                let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
+                let dbits = ae_rdo.bits_q8() - b0;
+                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_cu = cand;
+                    best_dist = dist;
+                    best_bits_q8 = dbits;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+            if best_cu.pred_mode != PredMode::Isc {
+                isc_pool.truncate(isc_entry_len);
+            }
+        }
+    }
+
     if !best_is_last {
         /* Restore state to pre-CU baseline; caller will commit winning CU */
-        ae_rdo.load_rdo(&st_base);
+        ae_rdo.rdo_rollback(rdo_mark);
         *state = state_saved;
         clear_scu_region(rec_pic, x, y, w, h);
+    } else {
+        ae_rdo.rdo_commit(rdo_mark);
     }
 
     (best_cu, best_cost, best_dist, best_bits_q8, best_is_last)
@@ -4383,32 +5646,6 @@ fn est_mvd_bits_i32(v: i32) -> f64 {
         let bits = 32 - (a + 1).leading_zeros();
         (2 * bits) as f64
     }
-}
-
-#[inline]
-fn awp_blended_sad(
-    orig: &[Pel],
-    orig_stride: usize,
-    p0: &[Pel],
-    p1: &[Pel],
-    w_y: &[u8],
-    w: usize,
-    h: usize,
-) -> u64 {
-    let mut sum = 0u64;
-    for j in 0..h {
-        let orow = j * orig_stride;
-        let prow = j * w;
-        for i in 0..w {
-            let wt = i32::from(w_y[prow + i]);
-            let pred = ((i32::from(p0[prow + i]) * wt
-                + i32::from(p1[prow + i]) * (8 - wt)
-                + 4)
-                >> 3) as i32;
-            sum += (i32::from(orig[orow + i]) - pred).unsigned_abs() as u64;
-        }
-    }
-    sum
 }
 
 /// Fast 4-parameter Affine Inter AMVP uni-directional CPMV search (L0 or L1).
@@ -4534,16 +5771,16 @@ fn search_affine_inter_uni(
     }
 
     /* Fast multi-scale coordinate descent on cp1 (discovers rotation/zoom/shear) and cp0 */
-    let scales: &[i32] = if mvr >= 4 {
+    let fast_descent = fw.params.affine_search_level <= 1;
+    let scales: &[i32] = if fast_descent || mvr >= 4 {
         &[2 * step, step]
-    } else if mvr == 2 {
-        &[4 * step, 2 * step, step]
     } else {
         &[4 * step, 2 * step, step]
     };
     const OFFSETS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
     for &d in scales {
+        let mut improved = false;
         /* Refine CP1 first (gradient/rotation/scale relative to CP0) */
         let base_cp = best_cp;
         for &(ox, oy) in &OFFSETS {
@@ -4554,6 +5791,7 @@ fn search_affine_inter_uni(
                 if c < best_cost {
                     best_cost = c;
                     best_cp = cp;
+                    improved = true;
                 }
             }
         }
@@ -4567,8 +5805,12 @@ fn search_affine_inter_uni(
                 if c < best_cost {
                     best_cost = c;
                     best_cp = cp;
+                    improved = true;
                 }
             }
+        }
+        if fast_descent && !improved {
+            break;
         }
     }
 
@@ -4764,6 +6006,9 @@ fn screen_amvr_cands(
     if top_cnt == 0 {
         (1, [(0, base_mv), (0, base_mv)])
     } else {
+        if top_cnt == 2 && fw.params.tree_prune_level >= 2 && top_cost[1] >= top_cost[0] * 1.035 {
+            top_cnt = 1;
+        }
         (top_cnt, top)
     }
 }
@@ -4772,20 +6017,483 @@ fn screen_amvr_cands(
 fn eval_inter_cand(
     fw: &FrameWork<'_>,
     ae_rdo: &mut MaecEncoder,
-    st_base: &MaecRdoState,
+    rdo_mark: &MaecUndoMark,
     state: &mut TreeState,
     state_saved: &TreeState,
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
     cand: &CuInfo,
 ) -> (f64, u64) {
-    ae_rdo.load_rdo(st_base);
+    ae_rdo.rdo_restore(rdo_mark);
     *state = state_saved.clone();
     clear_scu_region(rec_pic, cand.x, cand.y, cand.w, cand.h);
     let b0 = ae_rdo.bits_q8();
     let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, cand, &[]);
     let bits = (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0);
     (dist as f64 + fw.lambda_sse * bits, dist)
+}
+
+/// P0-3: Capture the winning residual-capable Inter CU (`best_res_inter`) right after
+/// `eval_inter_cand` committed it so Inter-IST and SBT trials can reuse its exact luma
+/// prediction, chroma recon/coeffs/SSE, and motion commit metadata with zero re-MC or chroma re-TQ.
+#[inline]
+fn snapshot_sbt_base(scratch: &mut EncScratch, w: usize, h: usize, has_chroma: bool) {
+    let area_y = w * h;
+    let cu = scratch.last_cu;
+    scratch.sbt_base.cu = cu;
+    scratch.sbt_base.awp_commit = scratch.last_awp_commit;
+    scratch.sbt_base.affine_commit = scratch.last_affine_commit;
+    scratch.sbt_base.sse_uv = scratch.last_sse_uv;
+    scratch.sbt_base.pred_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
+    if has_chroma {
+        let area_c = (w >> 1) * (h >> 1);
+        scratch.sbt_base.rec_u[..area_c].copy_from_slice(&scratch.rec_u[..area_c]);
+        scratch.sbt_base.rec_v[..area_c].copy_from_slice(&scratch.rec_v[..area_c]);
+        if cu.cbf[1] != 0 {
+            scratch.sbt_base.coeff_u[..area_c].copy_from_slice(&scratch.coeff_u[..area_c]);
+        }
+        if cu.cbf[2] != 0 {
+            scratch.sbt_base.coeff_v[..area_c].copy_from_slice(&scratch.coeff_v[..area_c]);
+        }
+    }
+    if let Some((_, sub_size)) = scratch.last_affine_commit {
+        let n_sb = (w / sub_size) * (h / sub_size);
+        if cu.inter_dir != InterDir::L1 {
+            scratch.sbt_base.affine_mv_l0[..n_sb].copy_from_slice(&scratch.affine_mv_l0[..n_sb]);
+        }
+        if cu.inter_dir != InterDir::L0 {
+            scratch.sbt_base.affine_mv_l1[..n_sb].copy_from_slice(&scratch.affine_mv_l1[..n_sb]);
+        }
+    }
+}
+
+/// P0-3: Bit-exact luma-TQ-only evaluator for Inter-IST and SBT trials over `scratch.sbt_base`.
+/// Assumes `scratch.res_in[..w*h]` was computed once from `orig_y - scratch.sbt_base.pred_y`.
+#[allow(clippy::too_many_arguments)]
+fn eval_inter_luma_tq_only(
+    fw: &FrameWork<'_>,
+    ae_rdo: &mut MaecEncoder,
+    rdo_mark: &MaecUndoMark,
+    state: &mut TreeState,
+    state_saved: &TreeState,
+    scratch: &mut EncScratch,
+    rec_pic: &mut Avs3Pic,
+    ist_tu_flag: u8,
+    sbt_info: u8,
+) -> (f64, u64) {
+    let sqh = fw.sqh;
+    let bd = sqh.bit_depth;
+    let mut cu = scratch.sbt_base.cu;
+    cu.ist_tu_flag = ist_tu_flag;
+    cu.sbt_info = sbt_info;
+    cu.cbf[0] = 0;
+
+    let x = cu.x;
+    let y = cu.y;
+    let w = cu.w;
+    let h = cu.h;
+    let cx = x >> 1;
+    let cy = y >> 1;
+    let cw = w >> 1;
+    let ch = h >> 1;
+    let area_y = w * h;
+    let area_c = cw * ch;
+    let has_chroma = cu.tree_comp == TreeComp::LumaChroma;
+    let orig_y = &fw.orig_pic.y_buf[fw.orig_pic.y_offset(x as isize, y as isize)..];
+
+    ae_rdo.rdo_restore(rdo_mark);
+    *state = state_saved.clone();
+    clear_scu_region(rec_pic, x, y, w, h);
+    let hbvp_not_empty_before = state.intra_hmvp.hbvp_not_empty;
+    let b0 = ae_rdo.bits_q8();
+
+    let mut coeff_y_len = area_y;
+    let sbt_req = sqh.sbt_enable_flag != 0
+        && sbt_is_enabled(cu.sbt_info)
+        && w <= 64
+        && h <= 64
+        && (w > 4 || h > 4);
+    if sbt_req {
+        cu.ist_tu_flag = 0;
+        let (off_x, off_y, tb_w, tb_h, tr_h, tr_v) = sbt_geometry(w, h, cu.sbt_info);
+        let tb_area = tb_w * tb_h;
+        let parity = if sbt_pos(cu.sbt_info) != 0 {
+            ParityReq::SbtPos1
+        } else {
+            ParityReq::SbtPos0
+        };
+        let nnz_y = tq_block_parity(
+            &scratch.res_in[off_y * w + off_x..area_y],
+            w,
+            &mut scratch.coeff_y[..tb_area],
+            &mut scratch.res_rec[..tb_area],
+            tb_w,
+            &mut scratch.fwd_coeff,
+            &mut scratch.dq_coeff,
+            tb_w,
+            tb_h,
+            cu.qp_y,
+            bd,
+            false,
+            tr_h,
+            tr_v,
+            parity,
+            if fw.rdoq_enable {
+                Some((ae_rdo, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), false))
+            } else {
+                None
+            },
+        );
+        cu.cbf[0] = u8::from(nnz_y > 0);
+        scratch.rec_y[..area_y].copy_from_slice(&scratch.sbt_base.pred_y[..area_y]);
+        if nnz_y > 0 {
+            coeff_y_len = tb_area;
+            for j in 0..tb_h {
+                let dst_row = (off_y + j) * w + off_x;
+                let res_row = j * tb_w;
+                for i in 0..tb_w {
+                    let idx = dst_row + i;
+                    scratch.rec_y[idx] = clip_pel(
+                        scratch.sbt_base.pred_y[idx] as i32 + scratch.res_rec[res_row + i] as i32,
+                        bd,
+                    );
+                }
+            }
+        } else {
+            cu.sbt_info = 0;
+        }
+    } else {
+        cu.sbt_info = 0;
+        let ist_elig = sqh.ist_enable_flag != 0 && w < 32 && h < 32;
+        let want_dst7 = ist_elig && cu.ist_tu_flag != 0;
+        let tr_type = if want_dst7 {
+            TrType::Dst7
+        } else {
+            TrType::Dct2
+        };
+        let parity = if want_dst7 {
+            ParityReq::IstDst7
+        } else if ist_elig {
+            ParityReq::IstDct2
+        } else {
+            ParityReq::Any
+        };
+        let nnz_y = tq_block_parity(
+            &scratch.res_in[..area_y],
+            w,
+            &mut scratch.coeff_y[..area_y],
+            &mut scratch.res_rec[..area_y],
+            w,
+            &mut scratch.fwd_coeff,
+            &mut scratch.dq_coeff,
+            w,
+            h,
+            cu.qp_y,
+            bd,
+            false,
+            tr_type,
+            tr_type,
+            parity,
+            if fw.rdoq_enable {
+                Some((ae_rdo, calc_lambda_sse(cu.qp_y, fw.ph.pic_type), false))
+            } else {
+                None
+            },
+        );
+        cu.cbf[0] = u8::from(nnz_y > 0);
+        if nnz_y == 0 {
+            cu.ist_tu_flag = 0;
+        }
+        if nnz_y > 0 {
+            recon_block(
+                &scratch.sbt_base.pred_y[..area_y],
+                w,
+                &scratch.res_rec[..area_y],
+                w,
+                &mut scratch.rec_y[..area_y],
+                w,
+                w,
+                h,
+                bd,
+            );
+        } else {
+            scratch.rec_y[..area_y].copy_from_slice(&scratch.sbt_base.pred_y[..area_y]);
+        }
+    }
+
+    write_y_block(rec_pic, x, y, w, h, &scratch.rec_y[..area_y], w);
+    let mut sse_total = sse(orig_y, fw.orig_pic.stride_y, &scratch.rec_y[..area_y], w, w, h);
+
+    if has_chroma {
+        write_u_block(rec_pic, cx, cy, cw, ch, &scratch.sbt_base.rec_u[..area_c], cw);
+        write_v_block(rec_pic, cx, cy, cw, ch, &scratch.sbt_base.rec_v[..area_c], cw);
+        sse_total += scratch.sbt_base.sse_uv;
+    }
+
+    if cu.cbf == [0, 0, 0] {
+        if cu.pred_mode == PredMode::Inter && has_chroma {
+            cu.ctp_zero_flag = 1;
+        } else if cu.pred_mode == PredMode::Direct {
+            cu.pred_mode = PredMode::Skip;
+        }
+    }
+    if fw.ph.cu_delta_qp_flag != 0
+        && fw.ph.fixed_picture_qp_flag == 0
+        && fw.pht.fixed_patch_qp_flag == 0
+        && cu.cbf == [0, 0, 0]
+    {
+        cu.qp_y = get_prev_cu_qp(state, rec_pic, fw.pht, x, y, fw.patch_id);
+        cu.qp_delta = 0;
+    }
+
+    cabac_encode_cu_with_isc(
+        ae_rdo,
+        sqh,
+        fw.ph,
+        Some(fw.pht),
+        Some(rec_pic),
+        fw.patch_id,
+        &cu,
+        if cu.cbf[0] != 0 {
+            Some(&scratch.coeff_y[..coeff_y_len])
+        } else {
+            None
+        },
+        if has_chroma && cu.cbf[1] != 0 {
+            Some(&scratch.sbt_base.coeff_u[..area_c])
+        } else {
+            None
+        },
+        if has_chroma && cu.cbf[2] != 0 {
+            Some(&scratch.sbt_base.coeff_v[..area_c])
+        } else {
+            None
+        },
+        Some(&mut state.cudqp),
+        hbvp_not_empty_before,
+        None,
+    );
+
+    state.next_cu_id += 1;
+    let cid = state.next_cu_id;
+    let cbf_any = u8::from(cu.cbf[0] != 0 || cu.cbf[1] != 0 || cu.cbf[2] != 0);
+    let sx0 = x >> 2;
+    let sy0 = y >> 2;
+    let sw = w >> 2;
+    let sh = h >> 2;
+    for dy in 0..sh {
+        let row = (sy0 + dy) * rec_pic.scu_w + sx0;
+        for dx in 0..sw {
+            let idx = row + dx;
+            rec_pic.coded_flag[idx] = 1;
+            rec_pic.cu_id[idx] = cid;
+            rec_pic.patch_id[idx] = fw.patch_id;
+            rec_pic.qp_map[idx] = cu.qp_y as u8;
+            rec_pic.cbf_y[idx] = cbf_any;
+            rec_pic.isc_cbvp_ok[idx] = 0;
+        }
+    }
+    if let Some((awp_eff, m0, m1)) = scratch.sbt_base.awp_commit {
+        store_cu_motion_awp(rec_pic, &cu, awp_eff, m0, m1);
+    } else if let Some((num_cp, sub_size)) = scratch.sbt_base.affine_commit {
+        store_cu_motion_affine(
+            rec_pic,
+            &cu,
+            num_cp,
+            sub_size,
+            &scratch.sbt_base.affine_mv_l0,
+            &scratch.sbt_base.affine_mv_l1,
+        );
+    } else {
+        store_cu_motion(rec_pic, &cu);
+    }
+    state.last_luma_cu_qp = cu.qp_y;
+    if is_inter_mode(cu.pred_mode as u8)
+        && cu.sbtmvp_flag == 0
+        && !cu.awp_flag
+        && !cu.affine_flag
+    {
+        state.hmvp.update_with_bgc(
+            cu.inter_dir,
+            cu.mv,
+            cu.ref_idx,
+            cu.bgc_flag,
+            cu.bgc_idx,
+        );
+    }
+
+    let bits = (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0);
+    (sse_total as f64 + fw.lambda_sse * bits, sse_total)
+}
+
+/// P0-5: Fast 1-pass luma `bi_pred_avg_bgc` + `sad_u16` pre-screen for regular Bi / SMVD BGC.
+/// Returns `[try_bgc0, try_bgc1]` (true iff BGC SAD <= 102% of base Bi SAD; exhaustive on placebo).
+fn screen_bgc_regular(
+    fw: &FrameWork<'_>,
+    scratch: &mut EncScratch,
+    base_bi: &CuInfo,
+) -> [bool; 2] {
+    if !fw.params.bgc_screen_only {
+        return [true, true];
+    }
+    let (Some(ref0), Some(ref1)) = (
+        fw.dpb.ref_pic(0, base_bi.ref_idx[0] as usize),
+        fw.dpb.ref_pic(1, base_bi.ref_idx[1] as usize),
+    ) else {
+        return [false, false];
+    };
+    let x = base_bi.x;
+    let y = base_bi.y;
+    let w = base_bi.w;
+    let h = base_bi.h;
+    let area = w * h;
+    let bd = fw.sqh.bit_depth;
+    let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+    let o_stride = fw.orig_pic.stride_y;
+    let orig_y = &fw.orig_pic.y_buf[o_base..];
+
+    mc_luma_uni_with_tmp(
+        ref0,
+        x,
+        y,
+        w,
+        h,
+        base_bi.mv[0],
+        bd,
+        &mut scratch.bi_p0_y[..area],
+        w,
+        &mut scratch.me.tmp_mc,
+    );
+    mc_luma_uni_with_tmp(
+        ref1,
+        x,
+        y,
+        w,
+        h,
+        base_bi.mv[1],
+        bd,
+        &mut scratch.bi_p1_y[..area],
+        w,
+        &mut scratch.me.tmp_mc,
+    );
+    avg_bi_strided(
+        &scratch.bi_p0_y[..area],
+        w,
+        &scratch.bi_p1_y[..area],
+        w,
+        &mut scratch.pred_y[..area],
+        w,
+        w,
+        h,
+    );
+    let base_sad = sad_u16(orig_y, o_stride, &scratch.pred_y[..area], w, w, h) as u64;
+    let thresh = base_sad.saturating_mul(102);
+
+    let mut keep = [false; 2];
+    for bgc_idx in 0u8..2u8 {
+        scratch.pred_y[..area].copy_from_slice(&scratch.bi_p0_y[..area]);
+        bi_pred_avg_bgc(
+            &mut scratch.pred_y[..area],
+            w,
+            &scratch.bi_p1_y[..area],
+            w,
+            w,
+            h,
+            bgc_idx,
+            bd,
+        );
+        let bsad = sad_u16(orig_y, o_stride, &scratch.pred_y[..area], w, w, h) as u64;
+        keep[bgc_idx as usize] = bsad.saturating_mul(100) <= thresh;
+    }
+    keep
+}
+
+/// P0-5: Fast 1-pass luma `bi_pred_avg_bgc` + `sad_u16` pre-screen for Affine Bi BGC
+/// using already-derived `scratch.affine_mv_l0/l1[..n_sb]`.
+fn screen_bgc_affine(
+    fw: &FrameWork<'_>,
+    scratch: &mut EncScratch,
+    base_aff: &CuInfo,
+    sub_size: usize,
+) -> [bool; 2] {
+    if !fw.params.bgc_screen_only {
+        return [true, true];
+    }
+    let x = base_aff.x;
+    let y = base_aff.y;
+    let w = base_aff.w;
+    let h = base_aff.h;
+    let area = w * h;
+    let bd = fw.sqh.bit_depth;
+    let n_sb = (w / sub_size) * (h / sub_size);
+    let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+    let o_stride = fw.orig_pic.stride_y;
+    let orig_y = &fw.orig_pic.y_buf[o_base..];
+
+    mc_affine_block(
+        fw.dpb,
+        x,
+        y,
+        w,
+        h,
+        InterDir::L0,
+        [base_aff.ref_idx[0], -1],
+        sub_size,
+        &scratch.affine_mv_l0[..n_sb],
+        &[],
+        bd,
+        Some((&mut scratch.bi_p0_y[..area], w)),
+        None,
+        None,
+        &mut scratch.me,
+    );
+    mc_affine_block(
+        fw.dpb,
+        x,
+        y,
+        w,
+        h,
+        InterDir::L1,
+        [-1, base_aff.ref_idx[1]],
+        sub_size,
+        &[],
+        &scratch.affine_mv_l1[..n_sb],
+        bd,
+        Some((&mut scratch.bi_p1_y[..area], w)),
+        None,
+        None,
+        &mut scratch.me,
+    );
+    avg_bi_strided(
+        &scratch.bi_p0_y[..area],
+        w,
+        &scratch.bi_p1_y[..area],
+        w,
+        &mut scratch.pred_y[..area],
+        w,
+        w,
+        h,
+    );
+    let base_sad = sad_u16(orig_y, o_stride, &scratch.pred_y[..area], w, w, h) as u64;
+    let thresh = base_sad.saturating_mul(102);
+
+    let mut keep = [false; 2];
+    for bgc_idx in 0u8..2u8 {
+        scratch.pred_y[..area].copy_from_slice(&scratch.bi_p0_y[..area]);
+        bi_pred_avg_bgc(
+            &mut scratch.pred_y[..area],
+            w,
+            &scratch.bi_p1_y[..area],
+            w,
+            w,
+            h,
+            bgc_idx,
+            bd,
+        );
+        let bsad = sad_u16(orig_y, o_stride, &scratch.pred_y[..area], w, w, h) as u64;
+        keep[bgc_idx as usize] = bsad.saturating_mul(100) <= thresh;
+    }
+    keep
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4816,13 +6524,30 @@ fn search_inter_and_intra_cu(
     if fw.ph.pic_type == PicType::I || cons_pred == ConsPred::Intra || fw.pir_force_intra {
         return search_intra_cu(
             fw, ae_rdo, state, scratch, rec_pic, isc_pool, x, y, w, h, depth, tree_comp, cons_pred,
+            true, None,
         );
     }
 
-    let mut st_base = MaecRdoState::default();
-    ae_rdo.save_rdo(&mut st_base);
+    /* P1 Two-Stage RDOQ: screen all Inter/Intra candidates with deadzone quant under WinnerOnly / Top2,
+     * then run exact RDOQ only on the winning CU (WinnerOnly) or top-2 distinct residual CUs (Top2). */
+    let two_stage_rdoq =
+        fw.rdoq_enable && matches!(fw.rdoq_mode, RdoqMode::WinnerOnly | RdoqMode::Top2);
+    let fw_s = if two_stage_rdoq {
+        FrameWork {
+            rdoq_enable: false,
+            ..*fw
+        }
+    } else {
+        *fw
+    };
+    let track_top2 = two_stage_rdoq && fw.rdoq_mode == RdoqMode::Top2;
+    let mut top2 = Top2ResCands::default();
+    let mut best_nores: Option<(CuInfo, f64, u64, u32)> = None;
+
+    let rdo_mark = ae_rdo.rdo_checkpoint();
+    let base_bits_q8 = ae_rdo.bits_q8();
     let state_saved = state.clone();
-    let cu_qp_delta = calc_cudqp_delta(fw, &state_saved, rec_pic, x, y, w, h);
+    let cu_qp_delta = calc_cudqp_delta(&fw_s, &state_saved, rec_pic, x, y, w, h);
 
     let mut best_cost = 1e30_f64;
     let mut best_inter_sse = u64::MAX;
@@ -4830,7 +6555,15 @@ fn search_inter_and_intra_cu(
     let mut best_is_last = false;
     let mut has_valid_inter = false;
     let mut best_cu = CuInfo::default();
-    let mut best_res_inter: Option<(CuInfo, f64)> = None;
+    let mut best_res_inter: Option<(CuInfo, f64, u8)> = None;
+    let has_chroma = tree_comp == TreeComp::LumaChroma;
+    let need_sbt_cache = !side_gt_64
+        && ((sqh.ist_enable_flag != 0 && fw.params.try_ist_top_k > 0 && w < 32 && h < 32)
+            || (sqh.sbt_enable_flag != 0
+                && fw.params.try_sbt
+                && w <= 64
+                && h <= 64
+                && (w > 4 || h > 4)));
 
     /* 1. Skip & Direct Candidates (only when area >= 64) */
     let mut best_skip_idx = 0usize;
@@ -4854,17 +6587,103 @@ fn search_inter_and_intra_cu(
             fw.patch_id,
             &mut skip_cands,
         );
-        let mut tested_skip = 0usize;
         let skip_cap = fw.params.skip_top_k.max(1);
+        let mut valid_skip = [0usize; 16];
+        let mut n_valid_skip = 0usize;
         for s in 0..num_skip {
-            if tested_skip >= skip_cap {
+            if n_valid_skip >= skip_cap {
                 break;
             }
             if !cand_respects_pir(x, w, &skip_cands[s], fw.pir_max_ref_x) {
                 continue;
             }
-            tested_skip += 1;
+            valid_skip[n_valid_skip] = s;
+            n_valid_skip += 1;
+        }
 
+        /* P0-5 / P1: Preset-controlled ordinary-MC SAD pre-screen under DMVR/BIO/OBMC */
+        let use_skip_screen = fw.params.skip_screen_k > 0
+            && (sqh.dmvr_enable_flag != 0
+                || sqh.bio_enable_flag != 0
+                || sqh.obmc_enable_flag != 0);
+        let keep_k = fw.params.skip_screen_k.min(skip_cap);
+        let mut eval_skip = [0usize; 16];
+        let mut n_eval_skip = 0usize;
+        if use_skip_screen && n_valid_skip > keep_k {
+            let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+            let o_stride = fw.orig_pic.stride_y;
+            let orig_y = &fw.orig_pic.y_buf[o_base..];
+            let mut scored = [(0usize, 1e30_f64); 16];
+            for i in 0..n_valid_skip {
+                let s = valid_skip[i];
+                let mc = &skip_cands[s];
+                let mut tmp_cu = CuInfo::default();
+                tmp_cu.x = x;
+                tmp_cu.y = y;
+                tmp_cu.w = w;
+                tmp_cu.h = h;
+                tmp_cu.tree_comp = TreeComp::Luma;
+                tmp_cu.sbtmvp_flag = u8::from(mc.is_sbtmvp);
+                tmp_cu.inter_dir = mc.inter_dir;
+                tmp_cu.ref_idx = mc.ref_idx;
+                tmp_cu.mv = mc.mv;
+                if mc.is_sbtmvp {
+                    tmp_cu.sub_ref_idx = mc.sub_ref_idx;
+                    tmp_cu.sub_mv = mc.sub_mv;
+                }
+                tmp_cu.bgc_flag = if sqh.bgc_enable_flag != 0
+                    && !mc.is_sbtmvp
+                    && mc.inter_dir == InterDir::Bi
+                {
+                    mc.bgc_flag
+                } else {
+                    0
+                };
+                tmp_cu.bgc_idx = if tmp_cu.bgc_flag != 0 {
+                    mc.bgc_idx & 1
+                } else {
+                    0
+                };
+                inter_pred_cu_scratch(
+                    fw.dpb,
+                    &tmp_cu,
+                    sqh.bit_depth,
+                    Some((&mut scratch.pred_y[..area], w)),
+                    None,
+                    None,
+                    &mut scratch.me,
+                );
+                let sad = sad_u16(orig_y, o_stride, &scratch.pred_y[..area], w, w, h) as f64;
+                scored[i] = (s, sad + fw.lambda_sad * ((s as f64) + 1.0));
+            }
+            scored[..n_valid_skip].sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut picked = [false; 16];
+            let best_sc = scored[0].1;
+            for (rank, &(s, sc)) in scored[..keep_k].iter().enumerate() {
+                if rank < 2 || fw.params.tree_prune_level < 2 || sc <= best_sc * 1.12 {
+                    picked[s] = true;
+                }
+            }
+            // Always retain primary candidate (idx 0 / first PIR-valid) and any SbTMVP candidate
+            picked[valid_skip[0]] = true;
+            for &s in &valid_skip[..n_valid_skip] {
+                if skip_cands[s].is_sbtmvp {
+                    picked[s] = true;
+                }
+            }
+            for &s in &valid_skip[..n_valid_skip] {
+                if picked[s] {
+                    eval_skip[n_eval_skip] = s;
+                    n_eval_skip += 1;
+                }
+            }
+        } else {
+            eval_skip[..n_valid_skip].copy_from_slice(&valid_skip[..n_valid_skip]);
+            n_eval_skip = n_valid_skip;
+        }
+
+        for &s in &eval_skip[..n_eval_skip] {
             let mut cand = CuInfo::default();
             cand.x = x;
             cand.y = y;
@@ -4876,11 +6695,11 @@ fn search_inter_and_intra_cu(
             cand.pred_mode = PredMode::Skip;
             cand.skip_idx = s as u8;
 
-            let b0 = st_base.frac_bits_q8;
+            let b0 = base_bits_q8;
             let (cost, dist) = eval_inter_cand(
-                fw,
+                &fw_s,
                 ae_rdo,
-                &st_base,
+                &rdo_mark,
                 state,
                 &state_saved,
                 scratch,
@@ -4890,6 +6709,9 @@ fn search_inter_and_intra_cu(
             let dbits = ae_rdo.bits_q8() - b0;
             has_valid_skip = true;
             has_valid_inter = true;
+            if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                best_nores = Some((cand, cost, dist, dbits));
+            }
             if cost < best_skip_cost {
                 best_skip_cost = cost;
                 best_skip_sse = dist;
@@ -4914,15 +6736,20 @@ fn search_inter_and_intra_cu(
                 <= fw.params.skip_early_exit_scale * fw.lambda_sse * ((area as f64) * 0.25)
         {
             if !best_is_last {
-                ae_rdo.load_rdo(&st_base);
+                ae_rdo.rdo_rollback(rdo_mark);
                 *state = state_saved;
                 clear_scu_region(rec_pic, x, y, w, h);
+            } else {
+                ae_rdo.rdo_commit(rdo_mark);
             }
             return (best_cu, best_cost, best_inter_sse, best_bits_q8, best_is_last);
         }
 
         /* 1b. Enhanced UMVE screening & RDO (Section 9.5.7.8.5) */
-        if sqh.umve_enable_flag != 0 {
+        let skip_umve_clean = fw.params.tree_prune_level >= 2
+            && has_valid_skip
+            && (best_skip_sse as f64) <= 0.12 * (area as f64) * fw.lambda_sse;
+        if sqh.umve_enable_flag != 0 && !skip_umve_clean {
             let umve_bases = derive_umve_bases(sqh, fw.ph, rec_pic, fw.dpb, x, y, w, h, fw.patch_id);
             let max_steps_norm = if fw.ph.picture_umve_step_set_index != 0 {
                 8usize
@@ -4930,7 +6757,13 @@ fn search_inter_and_intra_cu(
                 5usize
             };
             let step_cap = max_steps_norm.min(fw.params.umve_max_steps.max(1));
-            let umve_rdo_k = if fw.params.umve_max_steps >= 5 { 2usize } else { 1usize };
+            let umve_rdo_k = if fw.params.tree_prune_level >= 2 {
+                1usize
+            } else if fw.params.umve_max_steps >= 5 {
+                2usize
+            } else {
+                1usize
+            };
 
             let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
             let o_stride = fw.orig_pic.stride_y;
@@ -4939,7 +6772,17 @@ fn search_inter_and_intra_cu(
             let mut top_umve_cost = [1e30_f64; 2];
             let mut top_umve_cnt = 0usize;
 
-            for mv_idx in 0..2 {
+            let n_umve_bases = if fw.params.tree_prune_level >= 2
+                && umve_bases[1].inter_dir == umve_bases[0].inter_dir
+                && umve_bases[1].ref_idx == umve_bases[0].ref_idx
+                && umve_bases[1].mv == umve_bases[0].mv
+            {
+                1usize
+            } else {
+                2usize
+            };
+
+            for mv_idx in 0..n_umve_bases {
                 for step_idx in 0..step_cap {
                     let step_bits = if fw.ph.picture_umve_step_set_index != 0 {
                         match step_idx {
@@ -5038,11 +6881,11 @@ fn search_inter_and_intra_cu(
                 cand.umve_step_idx = st_i;
                 cand.umve_dir_idx = dr_i;
 
-                let b0 = st_base.frac_bits_q8;
+                let b0 = base_bits_q8;
                 let (cost, dist) = eval_inter_cand(
-                    fw,
+                    &fw_s,
                     ae_rdo,
-                    &st_base,
+                    &rdo_mark,
                     state,
                     &state_saved,
                     scratch,
@@ -5051,6 +6894,9 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
+                if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                    best_nores = Some((cand, cost, dist, dbits));
+                }
                 if cost < best_umve_skip_cost {
                     best_umve_skip_cost = cost;
                     best_umve_skip = Some((mv_i, st_i, dr_i));
@@ -5083,11 +6929,11 @@ fn search_inter_and_intra_cu(
                     cand.umve_dir_idx = dr_i;
                     cand.qp_delta = cu_qp_delta;
 
-                    let b0 = st_base.frac_bits_q8;
+                    let b0 = base_bits_q8;
                     let (cost, dist) = eval_inter_cand(
-                        fw,
+                        &fw_s,
                         ae_rdo,
-                        &st_base,
+                        &rdo_mark,
                         state,
                         &state_saved,
                         scratch,
@@ -5095,8 +6941,15 @@ fn search_inter_and_intra_cu(
                         &cand,
                     );
                     let dbits = ae_rdo.bits_q8() - b0;
-                    if best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                        best_res_inter = Some((cand, cost));
+                    if track_top2 {
+                        top2.push(cand, cost);
+                    }
+                    if best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                        let cbf_y = scratch.last_cu.cbf[0];
+                        best_res_inter = Some((cand, cost, cbf_y));
+                        if need_sbt_cache && cbf_y != 0 {
+                            snapshot_sbt_base(scratch, w, h, has_chroma);
+                        }
                     }
                     if cost < best_cost {
                         best_cost = cost;
@@ -5125,11 +6978,11 @@ fn search_inter_and_intra_cu(
             cand.skip_idx = best_skip_idx as u8;
             cand.qp_delta = cu_qp_delta;
 
-            let b0 = st_base.frac_bits_q8;
+            let b0 = base_bits_q8;
             let (cost, dist) = eval_inter_cand(
-                fw,
+                &fw_s,
                 ae_rdo,
-                &st_base,
+                &rdo_mark,
                 state,
                 &state_saved,
                 scratch,
@@ -5137,8 +6990,15 @@ fn search_inter_and_intra_cu(
                 &cand,
             );
             let dbits = ae_rdo.bits_q8() - b0;
-            if best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                best_res_inter = Some((cand, cost));
+            if track_top2 {
+                top2.push(cand, cost);
+            }
+            if best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                let cbf_y = scratch.last_cu.cbf[0];
+                best_res_inter = Some((cand, cost, cbf_y));
+                if need_sbt_cache && cbf_y != 0 {
+                    snapshot_sbt_base(scratch, w, h, has_chroma);
+                }
             }
             if cost < best_cost {
                 best_cost = cost;
@@ -5165,112 +7025,131 @@ fn search_inter_and_intra_cu(
                 h,
                 fw.patch_id,
             );
-            let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
-            let o_stride = fw.orig_pic.stride_y;
-            let orig_y = &fw.orig_pic.y_buf[o_base..];
+            let awp_rdo_k = fw.params.awp_rdo_k.clamp(1, 2);
+            let mut top_awp = [(0u8, 0u8, 1u8); 2];
+            let mut top_awp_cnt = 0usize;
 
-            let mut valid_cands = [(0u8, u64::MAX); 5];
-            let mut n_valid = 0usize;
-            for (ci, m) in awp_cands.iter().enumerate() {
-                if !awp_motion_respects_pir(x, w, m, fw.pir_max_ref_x) {
-                    continue;
+            let awp_sig = if fw.params.cu_cache_enable {
+                hash_awp_cands(&awp_cands)
+            } else {
+                0
+            };
+            let mut awp_cache_hit = false;
+            if awp_sig != 0 {
+                if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                    if ce.awp_sig == awp_sig && ce.awp_cnt > 0 {
+                        top_awp_cnt = (ce.awp_cnt as usize).min(awp_rdo_k);
+                        top_awp[..top_awp_cnt].copy_from_slice(&ce.awp_top[..top_awp_cnt]);
+                        awp_cache_hit = true;
+                    }
                 }
-                let mut tmp = CuInfo::default();
-                tmp.x = x;
-                tmp.y = y;
-                tmp.w = w;
-                tmp.h = h;
-                tmp.tree_comp = TreeComp::Luma;
-                tmp.inter_dir = m.dir;
-                tmp.ref_idx = m.ref_idx;
-                tmp.mv = m.mv;
-                let dst = &mut scratch.awp_cand_y[ci * area..(ci + 1) * area];
-                inter_pred_cu_scratch(
-                    fw.dpb,
-                    &tmp,
-                    sqh.bit_depth,
-                    Some((dst, w)),
-                    None,
-                    None,
-                    &mut scratch.me,
-                );
-                let s = sad_u16(orig_y, o_stride, dst, w, w, h) as u64;
-                valid_cands[n_valid] = (ci as u8, s);
-                n_valid += 1;
             }
 
-            if n_valid >= 2 {
-                /* Stable sort by single-cand SAD (tie-break by index for determinism) */
-                valid_cands[..n_valid].sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                let pair_k = if fw.is_placebo || fw.params.umve_max_steps >= 5 {
-                    n_valid.min(4)
-                } else {
-                    n_valid.min(3)
-                };
-                let max_awp = awp_index_max_val(fw.ph.pic_type, w, h);
-                let awp_step = if fw.ph.pic_type == PicType::P || fw.is_placebo {
-                    1usize
-                } else if fw.params.umve_max_steps >= 5 {
-                    2usize
-                } else {
-                    4usize
-                };
-                let awp_rdo_k = if fw.params.umve_max_steps >= 5 {
-                    2usize
-                } else {
-                    1usize
-                };
-                let mut top_awp = [(0u8, 0u8, 1u8); 2];
-                let mut top_awp_cost = [1e30_f64; 2];
-                let mut top_awp_cnt = 0usize;
+            if !awp_cache_hit {
+                let o_base = fw.orig_pic.y_origin + y * fw.orig_pic.stride_y + x;
+                let o_stride = fw.orig_pic.stride_y;
+                let orig_y = &fw.orig_pic.y_buf[o_base..];
 
-                let mut coded_idx = 0usize;
-                while coded_idx < max_awp {
-                    let awp_eff = awp_effective_index(fw.ph.pic_type, w, h, coded_idx as u8);
-                    awp_derive_weights_into(
-                        awp_eff,
-                        w,
-                        h,
-                        fw.ph.pic_type,
-                        fw.ph.picture_awp_refine_index,
-                        &mut scratch.awp_w_y[..area],
-                        &mut scratch.awp_w_uv[..area >> 2],
+                let mut valid_cands = [(0u8, u64::MAX); 5];
+                let mut n_valid = 0usize;
+                for (ci, m) in awp_cands.iter().enumerate() {
+                    if !awp_motion_respects_pir(x, w, m, fw.pir_max_ref_x) {
+                        continue;
+                    }
+                    let mut tmp = CuInfo::default();
+                    tmp.x = x;
+                    tmp.y = y;
+                    tmp.w = w;
+                    tmp.h = h;
+                    tmp.tree_comp = TreeComp::Luma;
+                    tmp.inter_dir = m.dir;
+                    tmp.ref_idx = m.ref_idx;
+                    tmp.mv = m.mv;
+                    let dst = &mut scratch.awp_cand_y[ci * area..(ci + 1) * area];
+                    inter_pred_cu_scratch(
+                        fw.dpb,
+                        &tmp,
+                        sqh.bit_depth,
+                        Some((dst, w)),
+                        None,
+                        None,
+                        &mut scratch.me,
                     );
-                    let w_y = &scratch.awp_w_y[..area];
+                    let s = sad_u16(orig_y, o_stride, dst, w, w, h) as u64;
+                    valid_cands[n_valid] = (ci as u8, s);
+                    n_valid += 1;
+                }
 
-                    for a in 0..pair_k {
-                        let c0 = valid_cands[a].0;
-                        let p1 = &scratch.awp_cand_y[(c0 as usize) * area..((c0 as usize) + 1) * area];
-                        for b in 0..pair_k {
-                            if a == b {
-                                continue;
-                            }
-                            let c1 = valid_cands[b].0;
-                            /* Awp0 = cands[c1] gets weight wt; Awp1 = cands[c0] gets (8 - wt) */
-                            let p0 = &scratch.awp_cand_y[(c1 as usize) * area..((c1 as usize) + 1) * area];
-                            let dist = awp_blended_sad(orig_y, o_stride, p0, p1, w_y, w, h) as f64;
-                            let est_bits = 8.0 + (c0 as f64) + (c1 as f64);
-                            let scost = dist + fw.lambda_sad * est_bits;
-                            if top_awp_cnt < awp_rdo_k || scost < top_awp_cost[top_awp_cnt - 1] {
-                                let pos = if top_awp_cnt < awp_rdo_k {
-                                    let p = top_awp_cnt;
-                                    top_awp_cnt += 1;
-                                    p
-                                } else {
-                                    awp_rdo_k - 1
-                                };
-                                top_awp[pos] = (coded_idx as u8, c0, c1);
-                                top_awp_cost[pos] = scost;
-                                if pos == 1 && top_awp_cost[1] < top_awp_cost[0] {
-                                    top_awp.swap(0, 1);
-                                    top_awp_cost.swap(0, 1);
+                if n_valid >= 2 {
+                    /* Stable sort by single-cand SAD (tie-break by index for determinism) */
+                    valid_cands[..n_valid].sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    let pair_k = if awp_rdo_k >= 2 || fw.is_placebo {
+                        n_valid.min(4)
+                    } else {
+                        n_valid.min(3)
+                    };
+                    let max_awp = awp_index_max_val(fw.ph.pic_type, w, h);
+                    let awp_step = if fw.ph.pic_type == PicType::P {
+                        1usize
+                    } else {
+                        fw.params.awp_step.max(1)
+                    };
+                    let mut top_awp_cost = [1e30_f64; 2];
+
+                    let mut coded_idx = 0usize;
+                    while coded_idx < max_awp {
+                        let awp_eff = awp_effective_index(fw.ph.pic_type, w, h, coded_idx as u8);
+                        let (w_y, _) = awp_weights_lut(
+                            awp_eff,
+                            w,
+                            h,
+                            fw.ph.pic_type,
+                            fw.ph.picture_awp_refine_index,
+                        );
+
+                        for a in 0..pair_k {
+                            let c0 = valid_cands[a].0;
+                            let p1 = &scratch.awp_cand_y[(c0 as usize) * area..((c0 as usize) + 1) * area];
+                            for b in 0..pair_k {
+                                if a == b {
+                                    continue;
+                                }
+                                let c1 = valid_cands[b].0;
+                                /* Awp0 = cands[c1] gets weight wt; Awp1 = cands[c0] gets (8 - wt) */
+                                let p0 = &scratch.awp_cand_y[(c1 as usize) * area..((c1 as usize) + 1) * area];
+                                let dist = awp_blended_sad(orig_y, o_stride, p0, p1, w_y, w, h) as f64;
+                                let est_bits = 8.0 + (c0 as f64) + (c1 as f64);
+                                let scost = dist + fw.lambda_sad * est_bits;
+                                if top_awp_cnt < awp_rdo_k || scost < top_awp_cost[top_awp_cnt - 1] {
+                                    let pos = if top_awp_cnt < awp_rdo_k {
+                                        let p = top_awp_cnt;
+                                        top_awp_cnt += 1;
+                                        p
+                                    } else {
+                                        awp_rdo_k - 1
+                                    };
+                                    top_awp[pos] = (coded_idx as u8, c0, c1);
+                                    top_awp_cost[pos] = scost;
+                                    if pos == 1 && top_awp_cost[1] < top_awp_cost[0] {
+                                        top_awp.swap(0, 1);
+                                        top_awp_cost.swap(0, 1);
+                                    }
                                 }
                             }
                         }
+                        coded_idx += awp_step;
                     }
-                    coded_idx += awp_step;
+                    if awp_sig != 0 && top_awp_cnt > 0 {
+                        if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                            ce.awp_sig = awp_sig;
+                            ce.awp_cnt = top_awp_cnt as u8;
+                            ce.awp_top[..top_awp_cnt].copy_from_slice(&top_awp[..top_awp_cnt]);
+                        }
+                    }
                 }
+            }
 
+            if top_awp_cnt > 0 {
                 let mut best_awp_skip: Option<(u8, u8, u8)> = None;
                 let mut best_awp_skip_cost = 1e30_f64;
 
@@ -5288,11 +7167,11 @@ fn search_inter_and_intra_cu(
                     cand.awp_index = a_idx;
                     cand.awp_cand_idx = [c0, c1];
 
-                    let b0 = st_base.frac_bits_q8;
+                    let b0 = base_bits_q8;
                     let (cost, dist) = eval_inter_cand(
-                        fw,
+                        &fw_s,
                         ae_rdo,
-                        &st_base,
+                        &rdo_mark,
                         state,
                         &state_saved,
                         scratch,
@@ -5301,6 +7180,9 @@ fn search_inter_and_intra_cu(
                     );
                     let dbits = ae_rdo.bits_q8() - b0;
                     has_valid_inter = true;
+                    if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                        best_nores = Some((cand, cost, dist, dbits));
+                    }
                     if cost < best_awp_skip_cost {
                         best_awp_skip_cost = cost;
                         best_awp_skip = Some((a_idx, c0, c1));
@@ -5332,11 +7214,11 @@ fn search_inter_and_intra_cu(
                         cand.awp_cand_idx = [c0, c1];
                         cand.qp_delta = cu_qp_delta;
 
-                        let b0 = st_base.frac_bits_q8;
+                        let b0 = base_bits_q8;
                         let (cost, dist) = eval_inter_cand(
-                            fw,
+                            &fw_s,
                             ae_rdo,
-                            &st_base,
+                            &rdo_mark,
                             state,
                             &state_saved,
                             scratch,
@@ -5344,8 +7226,15 @@ fn search_inter_and_intra_cu(
                             &cand,
                         );
                         let dbits = ae_rdo.bits_q8() - b0;
-                        if best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                            best_res_inter = Some((cand, cost));
+                        if track_top2 {
+                            top2.push(cand, cost);
+                        }
+                        if best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                            let cbf_y = scratch.last_cu.cbf[0];
+                            best_res_inter = Some((cand, cost, cbf_y));
+                            if need_sbt_cache && cbf_y != 0 {
+                                snapshot_sbt_base(scratch, w, h, has_chroma);
+                            }
                         }
                         if cost < best_cost {
                             best_cost = cost;
@@ -5508,11 +7397,11 @@ fn search_inter_and_intra_cu(
                 cand.affine_flag = true;
                 cand.affine_cand_idx = a_idx;
 
-                let b0 = st_base.frac_bits_q8;
+                let b0 = base_bits_q8;
                 let (cost, dist) = eval_inter_cand(
-                    fw,
+                    &fw_s,
                     ae_rdo,
-                    &st_base,
+                    &rdo_mark,
                     state,
                     &state_saved,
                     scratch,
@@ -5521,6 +7410,9 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
+                if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                    best_nores = Some((cand, cost, dist, dbits));
+                }
                 if cost < best_aff_skip_cost {
                     best_aff_skip_cost = cost;
                     best_aff_skip = Some(a_idx);
@@ -5551,11 +7443,11 @@ fn search_inter_and_intra_cu(
                     cand.affine_cand_idx = a_idx;
                     cand.qp_delta = cu_qp_delta;
 
-                    let b0 = st_base.frac_bits_q8;
+                    let b0 = base_bits_q8;
                     let (cost, dist) = eval_inter_cand(
-                        fw,
+                        &fw_s,
                         ae_rdo,
-                        &st_base,
+                        &rdo_mark,
                         state,
                         &state_saved,
                         scratch,
@@ -5563,8 +7455,15 @@ fn search_inter_and_intra_cu(
                         &cand,
                     );
                     let dbits = ae_rdo.bits_q8() - b0;
-                    if best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                        best_res_inter = Some((cand, cost));
+                    if track_top2 {
+                        top2.push(cand, cost);
+                    }
+                    if best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                        let cbf_y = scratch.last_cu.cbf[0];
+                        best_res_inter = Some((cand, cost, cbf_y));
+                        if need_sbt_cache && cbf_y != 0 {
+                            snapshot_sbt_base(scratch, w, h, has_chroma);
+                        }
                     }
                     if cost < best_cost {
                         best_cost = cost;
@@ -5611,32 +7510,51 @@ fn search_inter_and_intra_cu(
         (fw.params.me_search_range * 3 / 4).max(8)
     };
 
-    for r in 0..num_act0 {
-        let Some(ref0) = fw.dpb.ref_pic(0, r) else {
-            continue;
-        };
-        let mvp0 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 0, r as i8, fw.patch_id);
-        let (mv, c) = me_search_uni_fast(
-            fw.orig_pic,
-            ref0,
-            x,
-            y,
-            w,
-            h,
-            mvp0,
-            &start_l0[..n_start_l0],
-            sqh.bit_depth,
-            fw.lambda_sad,
-            search_range,
-            fw.params.me_subpel,
-            fw.params.hierarchical_me,
-            fw.pir_max_ref_x,
-            &mut scratch.me,
-        );
-        if c < best_me0 {
-            best_me0 = c;
-            best_r0 = r;
-            best_mv0 = mv;
+    let mut me_l0_hit = false;
+    if fw.params.cu_cache_enable && num_act0 > 0 {
+        if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+            if ce.has_me_l0 && (ce.best_r0 as usize) < num_act0 {
+                best_r0 = ce.best_r0 as usize;
+                best_mv0 = ce.best_mv0;
+                me_l0_hit = true;
+            }
+        }
+    }
+    if !me_l0_hit {
+        for r in 0..num_act0 {
+            let Some(ref0) = fw.dpb.ref_pic(0, r) else {
+                continue;
+            };
+            let mvp0 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 0, r as i8, fw.patch_id);
+            let (mv, c) = me_search_uni_fast(
+                fw.orig_pic,
+                ref0,
+                x,
+                y,
+                w,
+                h,
+                mvp0,
+                &start_l0[..n_start_l0],
+                sqh.bit_depth,
+                fw.lambda_sad,
+                search_range,
+                fw.params.me_subpel,
+                fw.params.hierarchical_me,
+                fw.pir_max_ref_x,
+                &mut scratch.me,
+            );
+            if c < best_me0 {
+                best_me0 = c;
+                best_r0 = r;
+                best_mv0 = mv;
+            }
+        }
+        if fw.params.cu_cache_enable && best_me0 < u64::MAX {
+            if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                ce.has_me_l0 = true;
+                ce.best_r0 = best_r0 as u8;
+                ce.best_mv0 = best_mv0;
+            }
         }
     }
 
@@ -5645,7 +7563,7 @@ fn search_inter_and_intra_cu(
         && mv_respects_max_ref_x(x, w, best_mv0, fw.pir_max_ref_x)
     {
         let (n_amvr, amvr_cands) = screen_amvr_cands(
-            fw,
+            &fw_s,
             rec_pic,
             scratch,
             x,
@@ -5673,11 +7591,11 @@ fn search_inter_and_intra_cu(
             cand.ctp_zero_flag = u8::from(side_gt_64);
             cand.qp_delta = cu_qp_delta;
 
-            let b0 = st_base.frac_bits_q8;
+            let b0 = base_bits_q8;
             let (cost, dist) = eval_inter_cand(
-                fw,
+                &fw_s,
                 ae_rdo,
-                &st_base,
+                &rdo_mark,
                 state,
                 &state_saved,
                 scratch,
@@ -5686,8 +7604,19 @@ fn search_inter_and_intra_cu(
             );
             let dbits = ae_rdo.bits_q8() - b0;
             has_valid_inter = true;
-            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                best_res_inter = Some((cand, cost));
+            if side_gt_64 {
+                if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                    best_nores = Some((cand, cost, dist, dbits));
+                }
+            } else if track_top2 {
+                top2.push(cand, cost);
+            }
+            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                let cbf_y = scratch.last_cu.cbf[0];
+                best_res_inter = Some((cand, cost, cbf_y));
+                if need_sbt_cache && cbf_y != 0 {
+                    snapshot_sbt_base(scratch, w, h, has_chroma);
+                }
             }
             if cost < best_cost {
                 best_cost = cost;
@@ -5710,32 +7639,51 @@ fn search_inter_and_intra_cu(
         0
     };
 
-    for r in 0..num_act1 {
-        let Some(ref1) = fw.dpb.ref_pic(1, r) else {
-            continue;
-        };
-        let mvp1 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 1, r as i8, fw.patch_id);
-        let (mv, c) = me_search_uni_fast(
-            fw.orig_pic,
-            ref1,
-            x,
-            y,
-            w,
-            h,
-            mvp1,
-            &start_l1[..n_start_l1],
-            sqh.bit_depth,
-            fw.lambda_sad,
-            search_range,
-            fw.params.me_subpel,
-            fw.params.hierarchical_me,
-            fw.pir_max_ref_x,
-            &mut scratch.me,
-        );
-        if c < best_me1 {
-            best_me1 = c;
-            best_r1 = r;
-            best_mv1 = mv;
+    let mut me_l1_hit = false;
+    if fw.params.cu_cache_enable && num_act1 > 0 {
+        if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+            if ce.has_me_l1 && (ce.best_r1 as usize) < num_act1 {
+                best_r1 = ce.best_r1 as usize;
+                best_mv1 = ce.best_mv1;
+                me_l1_hit = true;
+            }
+        }
+    }
+    if !me_l1_hit {
+        for r in 0..num_act1 {
+            let Some(ref1) = fw.dpb.ref_pic(1, r) else {
+                continue;
+            };
+            let mvp1 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 1, r as i8, fw.patch_id);
+            let (mv, c) = me_search_uni_fast(
+                fw.orig_pic,
+                ref1,
+                x,
+                y,
+                w,
+                h,
+                mvp1,
+                &start_l1[..n_start_l1],
+                sqh.bit_depth,
+                fw.lambda_sad,
+                search_range,
+                fw.params.me_subpel,
+                fw.params.hierarchical_me,
+                fw.pir_max_ref_x,
+                &mut scratch.me,
+            );
+            if c < best_me1 {
+                best_me1 = c;
+                best_r1 = r;
+                best_mv1 = mv;
+            }
+        }
+        if fw.params.cu_cache_enable && best_me1 < u64::MAX {
+            if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                ce.has_me_l1 = true;
+                ce.best_r1 = best_r1 as u8;
+                ce.best_mv1 = best_mv1;
+            }
         }
     }
 
@@ -5745,7 +7693,7 @@ fn search_inter_and_intra_cu(
         && mv_respects_max_ref_x(x, w, best_mv1, fw.pir_max_ref_x)
     {
         let (n_amvr, amvr_cands) = screen_amvr_cands(
-            fw,
+            &fw_s,
             rec_pic,
             scratch,
             x,
@@ -5773,11 +7721,11 @@ fn search_inter_and_intra_cu(
             cand.ctp_zero_flag = u8::from(side_gt_64);
             cand.qp_delta = cu_qp_delta;
 
-            let b0 = st_base.frac_bits_q8;
+            let b0 = base_bits_q8;
             let (cost, dist) = eval_inter_cand(
-                fw,
+                &fw_s,
                 ae_rdo,
-                &st_base,
+                &rdo_mark,
                 state,
                 &state_saved,
                 scratch,
@@ -5786,8 +7734,19 @@ fn search_inter_and_intra_cu(
             );
             let dbits = ae_rdo.bits_q8() - b0;
             has_valid_inter = true;
-            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                best_res_inter = Some((cand, cost));
+            if side_gt_64 {
+                if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                    best_nores = Some((cand, cost, dist, dbits));
+                }
+            } else if track_top2 {
+                top2.push(cand, cost);
+            }
+            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                let cbf_y = scratch.last_cu.cbf[0];
+                best_res_inter = Some((cand, cost, cbf_y));
+                if need_sbt_cache && cbf_y != 0 {
+                    snapshot_sbt_base(scratch, w, h, has_chroma);
+                }
             }
             if cost < best_cost {
                 best_cost = cost;
@@ -5815,32 +7774,53 @@ fn search_inter_and_intra_cu(
             let mut bi0 = best_mv0;
             let mut bi1 = best_mv1;
             if fw.params.bi_refine_iters > 0 {
-                let mvp0 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 0, best_r0 as i8, fw.patch_id);
-                let mvp1 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 1, best_r1 as i8, fw.patch_id);
-                let _ = me_refine_bi_fast(
-                    fw.orig_pic,
-                    ref0,
-                    ref1,
-                    x,
-                    y,
-                    w,
-                    h,
-                    mvp0,
-                    mvp1,
-                    &mut bi0,
-                    &mut bi1,
-                    sqh.bit_depth,
-                    fw.lambda_sad,
-                    fw.params.bi_refine_iters,
-                    fw.pir_max_ref_x,
-                    &mut scratch.me,
-                );
+                let mut bi_hit = false;
+                if fw.params.cu_cache_enable {
+                    if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                        if ce.has_bi_mv && ce.bi_r0 == best_r0 as u8 && ce.bi_r1 == best_r1 as u8 {
+                            bi0 = ce.bi_mv0;
+                            bi1 = ce.bi_mv1;
+                            bi_hit = true;
+                        }
+                    }
+                }
+                if !bi_hit {
+                    let mvp0 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 0, best_r0 as i8, fw.patch_id);
+                    let mvp1 = derive_mvp(rec_pic, fw.dpb, x, y, w, h, 1, best_r1 as i8, fw.patch_id);
+                    let _ = me_refine_bi_fast(
+                        fw.orig_pic,
+                        ref0,
+                        ref1,
+                        x,
+                        y,
+                        w,
+                        h,
+                        mvp0,
+                        mvp1,
+                        &mut bi0,
+                        &mut bi1,
+                        sqh.bit_depth,
+                        fw.lambda_sad,
+                        fw.params.bi_refine_iters,
+                        fw.pir_max_ref_x,
+                        &mut scratch.me,
+                    );
+                    if fw.params.cu_cache_enable {
+                        if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                            ce.has_bi_mv = true;
+                            ce.bi_r0 = best_r0 as u8;
+                            ce.bi_r1 = best_r1 as u8;
+                            ce.bi_mv0 = bi0;
+                            ce.bi_mv1 = bi1;
+                        }
+                    }
+                }
             }
             bi_seed0 = bi0;
             bi_seed1 = bi1;
 
             let (n_amvr, amvr_cands) = screen_amvr_cands(
-                fw,
+                &fw_s,
                 rec_pic,
                 scratch,
                 x,
@@ -5869,11 +7849,11 @@ fn search_inter_and_intra_cu(
                 cand.ctp_zero_flag = u8::from(side_gt_64);
                 cand.qp_delta = cu_qp_delta;
 
-                let b0 = st_base.frac_bits_q8;
+                let b0 = base_bits_q8;
                 let (cost, dist) = eval_inter_cand(
-                    fw,
+                    &fw_s,
                     ae_rdo,
-                    &st_base,
+                    &rdo_mark,
                     state,
                     &state_saved,
                     scratch,
@@ -5882,11 +7862,22 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
+                if side_gt_64 {
+                    if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                        best_nores = Some((cand, cost, dist, dbits));
+                    }
+                } else if track_top2 {
+                    top2.push(cand, cost);
+                }
                 if best_bi_amvp.is_none_or(|(_, bc)| cost < bc) {
                     best_bi_amvp = Some((cand, cost));
                 }
-                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                    best_res_inter = Some((cand, cost));
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                    let cbf_y = scratch.last_cu.cbf[0];
+                    best_res_inter = Some((cand, cost, cbf_y));
+                    if need_sbt_cache && cbf_y != 0 {
+                        snapshot_sbt_base(scratch, w, h, has_chroma);
+                    }
                 }
                 if cost < best_cost {
                     best_cost = cost;
@@ -5901,15 +7892,19 @@ fn search_inter_and_intra_cu(
             /* BGC (Bi-directional Gradient Correction, Sec 9.8.4.2) RDO on best Bi AMVP CU */
             if sqh.bgc_enable_flag != 0 && area >= 256 {
                 if let Some((base_bi, _)) = best_bi_amvp {
+                    let try_bgc = screen_bgc_regular(&fw_s, scratch, &base_bi);
                     for bgc_idx in 0u8..2u8 {
+                        if !try_bgc[bgc_idx as usize] {
+                            continue;
+                        }
                         let mut cand = base_bi;
                         cand.bgc_flag = 1;
                         cand.bgc_idx = bgc_idx;
-                        let b0 = st_base.frac_bits_q8;
+                        let b0 = base_bits_q8;
                         let (cost, dist) = eval_inter_cand(
-                            fw,
+                            &fw_s,
                             ae_rdo,
-                            &st_base,
+                            &rdo_mark,
                             state,
                             &state_saved,
                             scratch,
@@ -5917,8 +7912,19 @@ fn search_inter_and_intra_cu(
                             &cand,
                         );
                         let dbits = ae_rdo.bits_q8() - b0;
-                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                            best_res_inter = Some((cand, cost));
+                        if side_gt_64 {
+                            if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                                best_nores = Some((cand, cost, dist, dbits));
+                            }
+                        } else if track_top2 {
+                            top2.push(cand, cost);
+                        }
+                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                            let cbf_y = scratch.last_cu.cbf[0];
+                            best_res_inter = Some((cand, cost, cbf_y));
+                            if need_sbt_cache && cbf_y != 0 {
+                                snapshot_sbt_base(scratch, w, h, has_chroma);
+                            }
                         }
                         if cost < best_cost {
                             best_cost = cost;
@@ -6056,11 +8062,11 @@ fn search_inter_and_intra_cu(
                 cand.ctp_zero_flag = u8::from(side_gt_64);
                 cand.qp_delta = cu_qp_delta;
 
-                let b0 = st_base.frac_bits_q8;
+                let b0 = base_bits_q8;
                 let (cost, dist) = eval_inter_cand(
-                    fw,
+                    &fw_s,
                     ae_rdo,
-                    &st_base,
+                    &rdo_mark,
                     state,
                     &state_saved,
                     scratch,
@@ -6069,11 +8075,22 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
+                if side_gt_64 {
+                    if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                        best_nores = Some((cand, cost, dist, dbits));
+                    }
+                } else if track_top2 {
+                    top2.push(cand, cost);
+                }
                 if best_smvd.is_none_or(|(_, bc)| cost < bc) {
                     best_smvd = Some((cand, cost));
                 }
-                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                    best_res_inter = Some((cand, cost));
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                    let cbf_y = scratch.last_cu.cbf[0];
+                    best_res_inter = Some((cand, cost, cbf_y));
+                    if need_sbt_cache && cbf_y != 0 {
+                        snapshot_sbt_base(scratch, w, h, has_chroma);
+                    }
                 }
                 if cost < best_cost {
                     best_cost = cost;
@@ -6088,15 +8105,19 @@ fn search_inter_and_intra_cu(
             /* BGC RDO on best SMVD Bi CU (Table 35: bgc_flag coexists with SMVD) */
             if sqh.bgc_enable_flag != 0 && area >= 256 {
                 if let Some((base_smvd, _)) = best_smvd {
+                    let try_bgc = screen_bgc_regular(&fw_s, scratch, &base_smvd);
                     for bgc_idx in 0u8..2u8 {
+                        if !try_bgc[bgc_idx as usize] {
+                            continue;
+                        }
                         let mut cand = base_smvd;
                         cand.bgc_flag = 1;
                         cand.bgc_idx = bgc_idx;
-                        let b0 = st_base.frac_bits_q8;
+                        let b0 = base_bits_q8;
                         let (cost, dist) = eval_inter_cand(
-                            fw,
+                            &fw_s,
                             ae_rdo,
-                            &st_base,
+                            &rdo_mark,
                             state,
                             &state_saved,
                             scratch,
@@ -6104,8 +8125,19 @@ fn search_inter_and_intra_cu(
                             &cand,
                         );
                         let dbits = ae_rdo.bits_q8() - b0;
-                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                            best_res_inter = Some((cand, cost));
+                        if side_gt_64 {
+                            if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                                best_nores = Some((cand, cost, dist, dbits));
+                            }
+                        } else if track_top2 {
+                            top2.push(cand, cost);
+                        }
+                        if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                            let cbf_y = scratch.last_cu.cbf[0];
+                            best_res_inter = Some((cand, cost, cbf_y));
+                            if need_sbt_cache && cbf_y != 0 {
+                                snapshot_sbt_base(scratch, w, h, has_chroma);
+                            }
                         }
                         if cost < best_cost {
                             best_cost = cost;
@@ -6122,43 +8154,97 @@ fn search_inter_and_intra_cu(
         }
     }
 
-    /* 2a-aff. Affine Inter AMVP (4-Parameter L0/L1/Bi, requires W >= 16 && H >= 16) */
-    if sqh.affine_enable_flag != 0 && w >= 16 && h >= 16 {
-        let aff_amvr_modes: &[u8] = if sqh.amvr_enable_flag == 0 {
+    /* 2a-aff. Affine Inter AMVP (4-Parameter L0/L1/Bi, requires W >= 16 && H >= 16)
+     * P1: Controlled by affine_search_level (0=merge-only, 1=gated+fast 1..2 AMVR, 2=full 3 AMVR)
+     *     and accelerated by per-LCU affine CPMV cache (re-snapped + MemoryAccess/PIR verified). */
+    let run_affine_inter = sqh.affine_enable_flag != 0
+        && w >= 16
+        && h >= 16
+        && fw.params.affine_search_level > 0
+        && (fw.params.affine_search_level >= 2
+            || (best_cu.pred_mode != PredMode::Skip
+                && best_res_inter.is_some_and(|(_, _, cbf_y)| cbf_y != 0)));
+    if run_affine_inter {
+        let aff_amvr_modes: &[u8] = if sqh.amvr_enable_flag == 0 || fw.params.affine_amvr_modes <= 1 {
             &[0u8]
-        } else if fw.params.amvr_max_modes >= 5 {
-            &[0u8, 1, 2]
-        } else if fw.params.amvr_max_modes >= 3 {
+        } else if fw.params.affine_amvr_modes == 2 {
             &[0u8, 2]
         } else {
-            &[0u8]
+            &[0u8, 1, 2]
         };
+        let uni_sub_size = if fw.ph.affine_subblock_size_flag != 0 {
+            8usize
+        } else {
+            4usize
+        };
+        let uni_n_sb = (w / uni_sub_size) * (h / uni_sub_size);
 
         let mut best_aff_l0: Option<(u8, [[i32; 2]; 2], f64)> = None;
         if num_act0 > 0 && fw.dpb.ref_pic(0, best_r0).is_some() {
-            for &amvr_i in aff_amvr_modes {
-                if let Some((cp, sc)) = search_affine_inter_uni(
-                    fw,
-                    rec_pic,
-                    scratch,
-                    x,
-                    y,
-                    w,
-                    h,
-                    0,
-                    best_r0 as i8,
-                    best_mv0,
-                    None,
-                    amvr_i,
-                ) {
-                    let amvr_pen = if sqh.amvr_enable_flag != 0 {
-                        ((amvr_i as f64) + 1.0) * fw.lambda_sad
-                    } else {
-                        0.0
-                    };
-                    let tot = sc + amvr_pen;
-                    if best_aff_l0.is_none_or(|(_, _, bc)| tot < bc) {
-                        best_aff_l0 = Some((amvr_i, cp, tot));
+            if fw.params.cu_cache_enable {
+                if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                    if ce.has_aff_l0 && ce.aff_r0 == best_r0 as u8 {
+                        let amvr_i = ce.aff_amvr0;
+                        let mvr = affine_amvr_shift(amvr_i);
+                        let mvp0 = derive_affine_mvp(
+                            rec_pic, fw.dpb, x, y, w, h, 0, best_r0 as i8, fw.patch_id, amvr_i,
+                        );
+                        let mut snapped = [[0i32; 2]; 2];
+                        for cp in 0..2 {
+                            for axis in 0..2 {
+                                let dq = rounding_shift(ce.aff_cp0[cp][axis] - mvp0[cp][axis], mvr);
+                                snapped[cp][axis] = clip3(-131072, 131071, mvp0[cp][axis] + (dq << mvr));
+                            }
+                        }
+                        let cp3 = [snapped[0], snapped[1], [0, 0]];
+                        if check_affine_memory_access(w, h, 2, &cp3) {
+                            derive_affine_subblock_mvs(
+                                w, h, uni_sub_size, 2, &cp3, &mut scratch.affine_mv_l0[..uni_n_sb],
+                            );
+                            if affine_subblocks_respect_pir(
+                                x, w, h, uni_sub_size, &scratch.affine_mv_l0[..uni_n_sb], fw.pir_max_ref_x,
+                            ) {
+                                best_aff_l0 = Some((amvr_i, snapped, 0.0));
+                            }
+                        }
+                    }
+                }
+            }
+            if best_aff_l0.is_none() {
+                for &amvr_i in aff_amvr_modes {
+                    if let Some((cp, sc)) = search_affine_inter_uni(
+                        &fw_s,
+                        rec_pic,
+                        scratch,
+                        x,
+                        y,
+                        w,
+                        h,
+                        0,
+                        best_r0 as i8,
+                        best_mv0,
+                        None,
+                        amvr_i,
+                    ) {
+                        let amvr_pen = if sqh.amvr_enable_flag != 0 {
+                            ((amvr_i as f64) + 1.0) * fw.lambda_sad
+                        } else {
+                            0.0
+                        };
+                        let tot = sc + amvr_pen;
+                        if best_aff_l0.is_none_or(|(_, _, bc)| tot < bc) {
+                            best_aff_l0 = Some((amvr_i, cp, tot));
+                        }
+                    }
+                }
+                if fw.params.cu_cache_enable {
+                    if let Some((amvr_i, cp0, _)) = best_aff_l0 {
+                        if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                            ce.has_aff_l0 = true;
+                            ce.aff_r0 = best_r0 as u8;
+                            ce.aff_amvr0 = amvr_i;
+                            ce.aff_cp0 = cp0;
+                        }
                     }
                 }
             }
@@ -6181,11 +8267,11 @@ fn search_inter_and_intra_cu(
                 cand.ctp_zero_flag = u8::from(side_gt_64);
                 cand.qp_delta = cu_qp_delta;
 
-                let b0 = st_base.frac_bits_q8;
+                let b0 = base_bits_q8;
                 let (cost, dist) = eval_inter_cand(
-                    fw,
+                    &fw_s,
                     ae_rdo,
-                    &st_base,
+                    &rdo_mark,
                     state,
                     &state_saved,
                     scratch,
@@ -6194,8 +8280,19 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
-                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                    best_res_inter = Some((cand, cost));
+                if side_gt_64 {
+                    if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                        best_nores = Some((cand, cost, dist, dbits));
+                    }
+                } else if track_top2 {
+                    top2.push(cand, cost);
+                }
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                    let cbf_y = scratch.last_cu.cbf[0];
+                    best_res_inter = Some((cand, cost, cbf_y));
+                    if need_sbt_cache && cbf_y != 0 {
+                        snapshot_sbt_base(scratch, w, h, has_chroma);
+                    }
                 }
                 if cost < best_cost {
                     best_cost = cost;
@@ -6211,29 +8308,70 @@ fn search_inter_and_intra_cu(
 
         let mut best_aff_l1: Option<(u8, [[i32; 2]; 2], f64)> = None;
         if is_b && num_act1 > 0 && fw.dpb.ref_pic(1, best_r1).is_some() {
-            for &amvr_i in aff_amvr_modes {
-                if let Some((cp, sc)) = search_affine_inter_uni(
-                    fw,
-                    rec_pic,
-                    scratch,
-                    x,
-                    y,
-                    w,
-                    h,
-                    1,
-                    best_r1 as i8,
-                    best_mv1,
-                    None,
-                    amvr_i,
-                ) {
-                    let amvr_pen = if sqh.amvr_enable_flag != 0 {
-                        ((amvr_i as f64) + 1.0) * fw.lambda_sad
-                    } else {
-                        0.0
-                    };
-                    let tot = sc + amvr_pen;
-                    if best_aff_l1.is_none_or(|(_, _, bc)| tot < bc) {
-                        best_aff_l1 = Some((amvr_i, cp, tot));
+            if fw.params.cu_cache_enable {
+                if let Some(ce) = scratch.lcu_cache.get(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                    if ce.has_aff_l1 && ce.aff_r1 == best_r1 as u8 {
+                        let amvr_i = ce.aff_amvr1;
+                        let mvr = affine_amvr_shift(amvr_i);
+                        let mvp1 = derive_affine_mvp(
+                            rec_pic, fw.dpb, x, y, w, h, 1, best_r1 as i8, fw.patch_id, amvr_i,
+                        );
+                        let mut snapped = [[0i32; 2]; 2];
+                        for cp in 0..2 {
+                            for axis in 0..2 {
+                                let dq = rounding_shift(ce.aff_cp1[cp][axis] - mvp1[cp][axis], mvr);
+                                snapped[cp][axis] = clip3(-131072, 131071, mvp1[cp][axis] + (dq << mvr));
+                            }
+                        }
+                        let cp3 = [snapped[0], snapped[1], [0, 0]];
+                        if check_affine_memory_access(w, h, 2, &cp3) {
+                            derive_affine_subblock_mvs(
+                                w, h, uni_sub_size, 2, &cp3, &mut scratch.affine_mv_l1[..uni_n_sb],
+                            );
+                            if affine_subblocks_respect_pir(
+                                x, w, h, uni_sub_size, &scratch.affine_mv_l1[..uni_n_sb], fw.pir_max_ref_x,
+                            ) {
+                                best_aff_l1 = Some((amvr_i, snapped, 0.0));
+                            }
+                        }
+                    }
+                }
+            }
+            if best_aff_l1.is_none() {
+                for &amvr_i in aff_amvr_modes {
+                    if let Some((cp, sc)) = search_affine_inter_uni(
+                        &fw_s,
+                        rec_pic,
+                        scratch,
+                        x,
+                        y,
+                        w,
+                        h,
+                        1,
+                        best_r1 as i8,
+                        best_mv1,
+                        None,
+                        amvr_i,
+                    ) {
+                        let amvr_pen = if sqh.amvr_enable_flag != 0 {
+                            ((amvr_i as f64) + 1.0) * fw.lambda_sad
+                        } else {
+                            0.0
+                        };
+                        let tot = sc + amvr_pen;
+                        if best_aff_l1.is_none_or(|(_, _, bc)| tot < bc) {
+                            best_aff_l1 = Some((amvr_i, cp, tot));
+                        }
+                    }
+                }
+                if fw.params.cu_cache_enable {
+                    if let Some((amvr_i, cp1, _)) = best_aff_l1 {
+                        if let Some(ce) = scratch.lcu_cache.entry_mut(fw.lcu_x0, fw.lcu_y0, x, y, w, h) {
+                            ce.has_aff_l1 = true;
+                            ce.aff_r1 = best_r1 as u8;
+                            ce.aff_amvr1 = amvr_i;
+                            ce.aff_cp1 = cp1;
+                        }
                     }
                 }
             }
@@ -6256,11 +8394,11 @@ fn search_inter_and_intra_cu(
                 cand.ctp_zero_flag = u8::from(side_gt_64);
                 cand.qp_delta = cu_qp_delta;
 
-                let b0 = st_base.frac_bits_q8;
+                let b0 = base_bits_q8;
                 let (cost, dist) = eval_inter_cand(
-                    fw,
+                    &fw_s,
                     ae_rdo,
-                    &st_base,
+                    &rdo_mark,
                     state,
                     &state_saved,
                     scratch,
@@ -6269,8 +8407,19 @@ fn search_inter_and_intra_cu(
                 );
                 let dbits = ae_rdo.bits_q8() - b0;
                 has_valid_inter = true;
-                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                    best_res_inter = Some((cand, cost));
+                if side_gt_64 {
+                    if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                        best_nores = Some((cand, cost, dist, dbits));
+                    }
+                } else if track_top2 {
+                    top2.push(cand, cost);
+                }
+                if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                    let cbf_y = scratch.last_cu.cbf[0];
+                    best_res_inter = Some((cand, cost, cbf_y));
+                    if need_sbt_cache && cbf_y != 0 {
+                        snapshot_sbt_base(scratch, w, h, has_chroma);
+                    }
                 }
                 if cost < best_cost {
                     best_cost = cost;
@@ -6379,21 +8528,28 @@ fn search_inter_and_intra_cu(
                         base_aff_bi.ctp_zero_flag = u8::from(side_gt_64);
                         base_aff_bi.qp_delta = cu_qp_delta;
 
-                        let bgc_trials: &[(u8, u8)] =
-                            if sqh.bgc_enable_flag != 0 && area >= 256 {
-                                &[(0, 0), (1, 0), (1, 1)]
-                            } else {
-                                &[(0, 0)]
-                            };
-                        for &(bf, bi) in bgc_trials {
+                        let try_bgc = if sqh.bgc_enable_flag != 0 && area >= 256 {
+                            screen_bgc_affine(&fw_s, scratch, &base_aff_bi, 8)
+                        } else {
+                            [false, false]
+                        };
+                        let bgc_trials = [
+                            (true, 0u8, 0u8),
+                            (try_bgc[0], 1u8, 0u8),
+                            (try_bgc[1], 1u8, 1u8),
+                        ];
+                        for &(run_t, bf, bi) in &bgc_trials {
+                            if !run_t {
+                                continue;
+                            }
                             let mut cand = base_aff_bi;
                             cand.bgc_flag = bf;
                             cand.bgc_idx = bi;
-                            let b0 = st_base.frac_bits_q8;
+                            let b0 = base_bits_q8;
                             let (cost, dist) = eval_inter_cand(
-                                fw,
+                                &fw_s,
                                 ae_rdo,
-                                &st_base,
+                                &rdo_mark,
                                 state,
                                 &state_saved,
                                 scratch,
@@ -6402,8 +8558,19 @@ fn search_inter_and_intra_cu(
                             );
                             let dbits = ae_rdo.bits_q8() - b0;
                             has_valid_inter = true;
-                            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc)| cost < bc) {
-                                best_res_inter = Some((cand, cost));
+                            if side_gt_64 {
+                                if best_nores.is_none_or(|(_, bc, _, _)| cost < bc) {
+                                    best_nores = Some((cand, cost, dist, dbits));
+                                }
+                            } else if track_top2 {
+                                top2.push(cand, cost);
+                            }
+                            if !side_gt_64 && best_res_inter.is_none_or(|(_, bc, _)| cost < bc) {
+                                let cbf_y = scratch.last_cu.cbf[0];
+                                best_res_inter = Some((cand, cost, cbf_y));
+                                if need_sbt_cache && cbf_y != 0 {
+                                    snapshot_sbt_base(scratch, w, h, has_chroma);
+                                }
                             }
                             if cost < best_cost {
                                 best_cost = cost;
@@ -6421,108 +8588,162 @@ fn search_inter_and_intra_cu(
         }
     }
 
-    /* 2b. Inter IST (DST-VII) & SBT (Sub-Block Transform) RDO on best residual-capable Inter CU */
-    if let Some((base_inter, _)) = best_res_inter {
-        if sqh.ist_enable_flag != 0
+    /* 2b. Inter IST (DST-VII) & SBT (Sub-Block Transform) RDO on best residual-capable Inter CU
+     * P0-3 / P1: Gate on !best_is_skip && base_cbf_y != 0, honor sbt_modes_mask (Half vs All),
+     * and reuse cached pred_y + chroma recon/coeffs (zero repeat Inter/Chroma MC/TQ). */
+    if let Some((base_inter, base_res_cost, base_cbf_y)) = best_res_inter {
+        let try_ist = sqh.ist_enable_flag != 0
             && fw.params.try_ist_top_k > 0
             && !side_gt_64
             && w < 32
-            && h < 32
-        {
-            let mut cand = base_inter;
-            cand.sbt_info = 0;
-            cand.ist_tu_flag = 1;
-            let b0 = st_base.frac_bits_q8;
-            let (cost, dist) = eval_inter_cand(
-                fw,
-                ae_rdo,
-                &st_base,
-                state,
-                &state_saved,
-                scratch,
-                rec_pic,
-                &cand,
-            );
-            let dbits = ae_rdo.bits_q8() - b0;
-            if cost < best_cost {
-                best_cost = cost;
-                best_inter_sse = dist;
-                best_bits_q8 = dbits;
-                best_cu = cand;
-                best_is_last = true;
-            } else {
-                best_is_last = false;
-            }
-        }
-
-        if sqh.sbt_enable_flag != 0
+            && h < 32;
+        let try_sbt = sqh.sbt_enable_flag != 0
             && fw.params.try_sbt
+            && fw.params.sbt_modes_mask != 0
             && !side_gt_64
             && w <= 64
             && h <= 64
-            && (w > 4 || h > 4)
-        {
-            let max_ratio = sqh.max_part_ratio as usize;
-            let sbt_ver_half = w >= 8 && h * 2 <= w * max_ratio;
-            let sbt_ver_quad = w >= 16 && h * 4 <= w * max_ratio;
-            let sbt_hor_half = h >= 8 && w * 2 <= h * max_ratio;
-            let sbt_hor_quad = h >= 16 && w * 4 <= h * max_ratio;
+            && (w > 4 || h > 4);
+        let res_competitive = fw.params.tree_prune_level < 2 || base_res_cost <= best_cost * 1.06;
+        if (try_ist || try_sbt) && best_cu.pred_mode != PredMode::Skip && base_cbf_y != 0 && res_competitive {
+            let orig_y = &fw.orig_pic.y_buf[fw.orig_pic.y_offset(x as isize, y as isize)..];
+            sub_block(
+                orig_y,
+                fw.orig_pic.stride_y,
+                &scratch.sbt_base.pred_y[..area],
+                w,
+                &mut scratch.res_in[..area],
+                w,
+                w,
+                h,
+            );
 
-            let modes = [
-                (sbt_ver_half, 0u8, 0u8),
-                (sbt_hor_half, 0u8, 1u8),
-                (sbt_ver_quad, 1u8, 0u8),
-                (sbt_hor_quad, 1u8, 1u8),
-            ];
-            for &(allowed, quad, dir) in &modes {
-                if !allowed {
-                    continue;
+            if try_ist {
+                let mut cand = base_inter;
+                cand.sbt_info = 0;
+                cand.ist_tu_flag = 1;
+                let b0 = base_bits_q8;
+                let (cost, dist) = eval_inter_luma_tq_only(
+                    &fw_s,
+                    ae_rdo,
+                    &rdo_mark,
+                    state,
+                    &state_saved,
+                    scratch,
+                    rec_pic,
+                    1,
+                    0,
+                );
+                let dbits = ae_rdo.bits_q8() - b0;
+                if track_top2 {
+                    top2.push(cand, cost);
                 }
-                for pos in 0u8..2u8 {
-                    let mut cand = base_inter;
-                    cand.ist_tu_flag = 0;
-                    cand.sbt_info = sbt_info_pack(quad, dir, pos);
-                    let b0 = st_base.frac_bits_q8;
-                    let (cost, dist) = eval_inter_cand(
-                        fw,
-                        ae_rdo,
-                        &st_base,
-                        state,
-                        &state_saved,
-                        scratch,
-                        rec_pic,
-                        &cand,
-                    );
-                    let dbits = ae_rdo.bits_q8() - b0;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_inter_sse = dist;
-                        best_bits_q8 = dbits;
-                        best_cu = cand;
-                        best_is_last = true;
-                    } else {
-                        best_is_last = false;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_inter_sse = dist;
+                    best_bits_q8 = dbits;
+                    best_cu = cand;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+
+            if try_sbt {
+                let max_ratio = sqh.max_part_ratio as usize;
+                let allow_half = (fw.params.sbt_modes_mask & 1) != 0;
+                let allow_quad = (fw.params.sbt_modes_mask & 2) != 0;
+                let sbt_ver_half = allow_half && w >= 8 && h * 2 <= w * max_ratio;
+                let sbt_ver_quad = allow_quad && w >= 16 && h * 4 <= w * max_ratio;
+                let sbt_hor_half = allow_half && h >= 8 && w * 2 <= h * max_ratio;
+                let sbt_hor_quad = allow_quad && h >= 16 && w * 4 <= h * max_ratio;
+
+                let modes = [
+                    (sbt_ver_half, 0u8, 0u8),
+                    (sbt_hor_half, 0u8, 1u8),
+                    (sbt_ver_quad, 1u8, 0u8),
+                    (sbt_hor_quad, 1u8, 1u8),
+                ];
+                for &(allowed, quad, dir) in &modes {
+                    if !allowed {
+                        continue;
+                    }
+                    for pos in 0u8..2u8 {
+                        let sinfo = sbt_info_pack(quad, dir, pos);
+                        let mut cand = base_inter;
+                        cand.ist_tu_flag = 0;
+                        cand.sbt_info = sinfo;
+                        let b0 = base_bits_q8;
+                        let (cost, dist) = eval_inter_luma_tq_only(
+                            &fw_s,
+                            ae_rdo,
+                            &rdo_mark,
+                            state,
+                            &state_saved,
+                            scratch,
+                            rec_pic,
+                            0,
+                            sinfo,
+                        );
+                        let dbits = ae_rdo.bits_q8() - b0;
+                        if track_top2 {
+                            top2.push(cand, cost);
+                        }
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_inter_sse = dist;
+                            best_bits_q8 = dbits;
+                            best_cu = cand;
+                            best_is_last = true;
+                        } else {
+                            best_is_last = false;
+                        }
                     }
                 }
             }
         }
     }
 
-    /* 3. Intra fallback (only if side <= 64, cons_pred != ConsPred::Inter, and threshold allows) */
+    /* 3. Intra fallback (only if side <= 64, cons_pred != ConsPred::Inter, and calibrated threshold allows) */
+    let intra_skip_mult = if best_cu.pred_mode == PredMode::Skip && fw.params.tree_prune_level >= 2 {
+        1.5
+    } else if fw.params.tree_prune_level >= 2 && best_res_inter.is_some_and(|(_, _, cbf)| cbf == 0) {
+        1.15
+    } else {
+        0.85
+    };
     let skip_intra_fast = !fw.is_placebo
         && has_valid_inter
         && fw.params.intra_in_inter_thresh > 0.0
         && (best_inter_sse as f64)
-            <= fw.params.intra_in_inter_thresh * fw.lambda_sse * ((area as f64) * 0.35);
+            <= fw.params.intra_in_inter_thresh * fw.lambda_sse * ((area as f64) * intra_skip_mult);
 
+    let isc_pool_entry = isc_pool.len();
     if !side_gt_64 && cons_pred != ConsPred::Inter && !skip_intra_fast {
-        ae_rdo.load_rdo(&st_base);
+        ae_rdo.rdo_restore(&rdo_mark);
         *state = state_saved.clone();
         clear_scu_region(rec_pic, x, y, w, h);
 
         let (intra_cu, intra_cost, intra_dist, intra_bits_q8, intra_committed) = search_intra_cu(
-            fw, ae_rdo, state, scratch, rec_pic, isc_pool, x, y, w, h, depth, tree_comp, cons_pred,
+            fw,
+            ae_rdo,
+            state,
+            scratch,
+            rec_pic,
+            isc_pool,
+            x,
+            y,
+            w,
+            h,
+            depth,
+            tree_comp,
+            cons_pred,
+            false,
+            if track_top2 { Some(&mut top2) } else { None },
         );
+        if intra_cu.pred_mode == PredMode::Isc && best_nores.is_none_or(|(_, bc, _, _)| intra_cost < bc) {
+            best_nores = Some((intra_cu, intra_cost, intra_dist, intra_bits_q8));
+        }
         if intra_cost < best_cost {
             best_cost = intra_cost;
             best_inter_sse = intra_dist;
@@ -6530,15 +8751,82 @@ fn search_inter_and_intra_cu(
             best_cu = intra_cu;
             best_is_last = intra_committed;
         } else {
+            isc_pool.truncate(isc_pool_entry);
             best_is_last = false;
+        }
+    }
+
+    /* 4. P1 Unified Two-Stage RDOQ Refinement Pass (WinnerOnly: 1 pass; Top2: up to 2 passes) */
+    if two_stage_rdoq {
+        if fw.rdoq_mode == RdoqMode::WinnerOnly {
+            if !matches!(best_cu.pred_mode, PredMode::Skip | PredMode::Isc)
+                && !side_gt_64
+                && best_cu.ctp_zero_flag == 0
+            {
+                ae_rdo.rdo_restore(&rdo_mark);
+                *state = state_saved.clone();
+                clear_scu_region(rec_pic, x, y, w, h);
+                let b0 = ae_rdo.bits_q8();
+                let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &best_cu, isc_pool);
+                let dbits = ae_rdo.bits_q8() - b0;
+                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                best_cost = cost;
+                best_inter_sse = dist;
+                best_bits_q8 = dbits;
+                best_is_last = true;
+                if let Some((ncu, ncost, ndist, nbits)) = best_nores {
+                    if ncost < best_cost {
+                        best_cu = ncu;
+                        best_cost = ncost;
+                        best_inter_sse = ndist;
+                        best_bits_q8 = nbits;
+                        best_is_last = false;
+                    }
+                }
+            }
+        } else if fw.rdoq_mode == RdoqMode::Top2 && top2.cnt > 0 {
+            if let Some((ncu, ncost, ndist, nbits)) = best_nores {
+                best_cu = ncu;
+                best_cost = ncost;
+                best_inter_sse = ndist;
+                best_bits_q8 = nbits;
+                best_is_last = false;
+            } else {
+                best_cost = 1e30_f64;
+                best_is_last = false;
+            }
+            for i in 0..top2.cnt {
+                let cand = top2.cands[i].0;
+                ae_rdo.rdo_restore(&rdo_mark);
+                *state = state_saved.clone();
+                clear_scu_region(rec_pic, x, y, w, h);
+                let b0 = ae_rdo.bits_q8();
+                let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
+                let dbits = ae_rdo.bits_q8() - b0;
+                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_inter_sse = dist;
+                    best_bits_q8 = dbits;
+                    best_cu = cand;
+                    best_is_last = true;
+                } else {
+                    best_is_last = false;
+                }
+            }
+        }
+        if best_cu.pred_mode != PredMode::Isc {
+            isc_pool.truncate(isc_pool_entry);
         }
     }
 
     if !best_is_last {
         /* Restore baseline state before returning (caller commits winning CU) */
-        ae_rdo.load_rdo(&st_base);
+        ae_rdo.rdo_rollback(rdo_mark);
         *state = state_saved;
         clear_scu_region(rec_pic, x, y, w, h);
+    } else {
+        ae_rdo.rdo_commit(rdo_mark);
     }
 
     (best_cu, best_cost, best_inter_sse, best_bits_q8, best_is_last)
@@ -6564,10 +8852,21 @@ fn search_tree_node(
     qt_allowed: bool,
     tree_comp: TreeComp,
     cons_pred: ConsPred,
+    cost_limit: f64,
+    mtt_depth: u8,
+    forbid_split: SplitMode,
 ) -> f64 {
     let sqh = fw.sqh;
     let pic_w = sqh.pic_width_in_luma;
     let pic_h = sqh.pic_height_in_luma;
+    let prune_lvl = fw.params.tree_prune_level;
+    let use_ab = prune_lvl >= 1;
+    let max_mtt_depth: u8 = fw.params.mtt_max_depth;
+    let max_eqt_mtt_depth: u8 = match prune_lvl {
+        0 => max_mtt_depth,
+        1 => 1u8.min(max_mtt_depth),
+        _ => 0,
+    };
 
     let allow = get_allowed_splits(sqh, fw.ph.pic_type, x0, y0, w, h, depth, qt_allowed);
 
@@ -6623,15 +8922,24 @@ fn search_tree_node(
         /* Preset-driven RDO split exploration obeying Table 34 & Appendix B.2 */
         let p = &fw.params;
         let max_rdo_depth = p.max_rdo_depth;
-        let bt_max_depth = if p.max_rdo_depth >= 6 {
+        let bt_max_depth = if prune_lvl == 0 {
             p.max_rdo_depth
+        } else if p.max_rdo_depth >= 6 {
+            p.max_rdo_depth - 1
         } else {
             (p.max_rdo_depth - 1).max(2)
         };
-        let eqt_max_depth = if p.max_rdo_depth >= 6 {
+        let eqt_max_depth = if prune_lvl == 0 {
             p.max_rdo_depth - 1
+        } else if p.max_rdo_depth >= 6 {
+            3
         } else {
             2
+        };
+        let min_eqt_sub = if prune_lvl >= 2 {
+            p.min_cu_size_rdo
+        } else {
+            p.min_cu_size_rdo.min(4)
         };
 
         if depth < max_rdo_depth || num_splits == 0 {
@@ -6644,7 +8952,9 @@ fn search_tree_node(
                     && w <= 64
                     && h <= 64
                     && (h >> 1) >= p.min_cu_size_rdo
-                    && depth < bt_max_depth)
+                    && depth < bt_max_depth
+                    && mtt_depth < max_mtt_depth
+                    && forbid_split != SplitMode::BtHor)
                     || num_splits == 0)
             {
                 cand_splits[num_splits] = SplitMode::BtHor;
@@ -6655,7 +8965,9 @@ fn search_tree_node(
                     && w <= 64
                     && h <= 64
                     && (w >> 1) >= p.min_cu_size_rdo
-                    && depth < bt_max_depth)
+                    && depth < bt_max_depth
+                    && mtt_depth < max_mtt_depth
+                    && forbid_split != SplitMode::BtVer)
                     || num_splits == 0)
             {
                 cand_splits[num_splits] = SplitMode::BtVer;
@@ -6665,8 +8977,9 @@ fn search_tree_node(
                 && p.allow_eqt
                 && w <= p.max_eqt_size
                 && h <= p.max_eqt_size
-                && (h >> 2) >= p.min_cu_size_rdo.min(4)
+                && (h >> 2) >= min_eqt_sub
                 && depth <= eqt_max_depth
+                && mtt_depth <= max_eqt_mtt_depth
             {
                 cand_splits[num_splits] = SplitMode::EqtHor;
                 num_splits += 1;
@@ -6675,8 +8988,9 @@ fn search_tree_node(
                 && p.allow_eqt
                 && w <= p.max_eqt_size
                 && h <= p.max_eqt_size
-                && (w >> 2) >= p.min_cu_size_rdo.min(4)
+                && (w >> 2) >= min_eqt_sub
                 && depth <= eqt_max_depth
+                && mtt_depth <= max_eqt_mtt_depth
             {
                 cand_splits[num_splits] = SplitMode::EqtVer;
                 num_splits += 1;
@@ -6684,20 +8998,43 @@ fn search_tree_node(
         }
     }
 
-    /* Save baseline state at entry to this node (skip when only 1 split option exists) */
-    let mut st_entry = MaecRdoState::default();
+    /* Save baseline state at entry to this node via zero-alloc undo trail (skip when only 1 split option exists) */
+    let entry_mark = if num_splits > 1 {
+        Some(ae_rdo.rdo_checkpoint())
+    } else {
+        None
+    };
     let state_entry = if num_splits > 1 {
-        ae_rdo.save_rdo(&mut st_entry);
         Some(state.clone())
     } else {
         None
     };
     let plan_start = arena.cur_plan_len;
 
+    let has_bt_or_eqt = cand_splits[..num_splits]
+        .iter()
+        .any(|&s| matches!(s, SplitMode::BtHor | SplitMode::BtVer | SplitMode::EqtHor | SplitMode::EqtVer));
+    let (grad_h, grad_v) = if prune_lvl >= 2 && has_bt_or_eqt {
+        block_hv_gradient(fw.orig_pic, x0, y0, w, h)
+    } else {
+        (0, 0)
+    };
+
     let mut best_cost = 1e30_f64;
+    let mut best_valid = false;
     let mut best_len = 0usize;
     let mut best_idx = 0usize;
+    let mut last_tested_si: Option<usize> = None;
     let mut early_stop = false;
+    let mut skip_bt = false;
+    let mut skip_eqt = false;
+    let mut none_cost: Option<f64> = None;
+    let mut qt_sub_costs = [0.0_f64; 4];
+    let mut qt_sub_valid = false;
+    let mut bt_hor_cost: Option<f64> = None;
+    let mut bt_ver_cost: Option<f64> = None;
+    let mut bt_hor_tried = false;
+    let mut bt_ver_tried = false;
     let slot_d = (depth.max(0) as usize).min(MAX_PLAN_DEPTH - 1);
 
     for (si, &sp) in cand_splits[..num_splits].iter().enumerate() {
@@ -6705,12 +9042,96 @@ fn search_tree_node(
             break;
         }
 
+        /* P1 Pre-split heuristic pruning (NEVER prune unless a valid candidate already exists) */
+        if best_valid && prune_lvl >= 1 {
+            let diff_hor = if qt_sub_valid {
+                ((qt_sub_costs[0] + qt_sub_costs[1]) - (qt_sub_costs[2] + qt_sub_costs[3])).abs()
+            } else {
+                0.0
+            };
+            let diff_ver = if qt_sub_valid {
+                ((qt_sub_costs[0] + qt_sub_costs[2]) - (qt_sub_costs[1] + qt_sub_costs[3])).abs()
+            } else {
+                0.0
+            };
+            match sp {
+                SplitMode::BtHor => {
+                    if skip_bt {
+                        continue;
+                    }
+                    if prune_lvl >= 2 {
+                        let ratio = if prune_lvl >= 3 { 16u64 } else { 22u64 };
+                        if grad_h.saturating_mul(10) > grad_v.saturating_mul(ratio)
+                            && (!qt_sub_valid || diff_ver >= diff_hor * 1.15)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                SplitMode::BtVer => {
+                    if skip_bt {
+                        continue;
+                    }
+                    if prune_lvl >= 2 {
+                        let ratio = if prune_lvl >= 3 { 16u64 } else { 22u64 };
+                        if grad_v.saturating_mul(10) > grad_h.saturating_mul(ratio)
+                            && (!qt_sub_valid || diff_hor >= diff_ver * 1.15)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                SplitMode::EqtHor => {
+                    if skip_eqt {
+                        continue;
+                    }
+                    if prune_lvl >= 2 && bt_hor_tried && bt_ver_tried {
+                        let min_bt = bt_hor_cost.unwrap_or(1e30).min(bt_ver_cost.unwrap_or(1e30));
+                        if min_bt >= best_cost * 1.03 {
+                            continue;
+                        }
+                    }
+                    if let (Some(bh), Some(bv)) = (bt_hor_cost, bt_ver_cost) {
+                        let dir_k = if prune_lvl >= 2 { 1.06 } else { 1.15 };
+                        if bv * dir_k < bh {
+                            continue;
+                        }
+                    }
+                    if prune_lvl >= 2 && grad_h.saturating_mul(10) > grad_v.saturating_mul(18) {
+                        continue;
+                    }
+                }
+                SplitMode::EqtVer => {
+                    if skip_eqt {
+                        continue;
+                    }
+                    if prune_lvl >= 2 && bt_hor_tried && bt_ver_tried {
+                        let min_bt = bt_hor_cost.unwrap_or(1e30).min(bt_ver_cost.unwrap_or(1e30));
+                        if min_bt >= best_cost * 1.03 {
+                            continue;
+                        }
+                    }
+                    if let (Some(bh), Some(bv)) = (bt_hor_cost, bt_ver_cost) {
+                        let dir_k = if prune_lvl >= 2 { 1.06 } else { 1.15 };
+                        if bh * dir_k < bv {
+                            continue;
+                        }
+                    }
+                    if prune_lvl >= 2 && grad_v.saturating_mul(10) > grad_h.saturating_mul(18) {
+                        continue;
+                    }
+                }
+                SplitMode::None | SplitMode::Qt => {}
+            }
+        }
+
         /* Restore entry state for each split attempt (skip restore on first attempt) */
-        if si > 0 {
-            ae_rdo.load_rdo(&st_entry);
+        if last_tested_si.is_some() {
+            ae_rdo.rdo_restore(entry_mark.as_ref().unwrap());
             *state = state_entry.as_ref().unwrap().clone();
             clear_scu_region(rec_pic, x0, y0, w, h);
         }
+        last_tested_si = Some(si);
         arena.cur_plan_len = plan_start;
 
         let need_cons = need_cons_pred_mode(fw.ph.pic_type, cons_pred, w, h, sp);
@@ -6755,73 +9176,154 @@ fn search_tree_node(
         );
         let split_bits = (ae_rdo.bits_q8() - b_start) as f64 * (1.0 / 256.0);
         let mut total_cost = fw.lambda_sse * split_bits;
+        let cur_bound = if use_ab {
+            best_cost.min(cost_limit)
+        } else {
+            best_cost
+        };
+        let mut pruned = use_ab && total_cost >= cur_bound;
 
         if sp == SplitMode::None {
-            let (best_leaf, _leaf_cost, leaf_dist, leaf_bits_q8, already_committed) =
-                search_inter_and_intra_cu(
-                    fw,
-                    ae_rdo,
-                    state,
-                    scratch,
-                    rec_pic,
-                    &mut arena.isc_pool,
-                    x0,
-                    y0,
-                    w,
-                    h,
-                    depth,
-                    tree_comp,
-                    cons_pred,
-                );
+            if !pruned {
+                let (best_leaf, _leaf_cost, leaf_dist, leaf_bits_q8, already_committed) =
+                    search_inter_and_intra_cu(
+                        fw,
+                        ae_rdo,
+                        state,
+                        scratch,
+                        rec_pic,
+                        &mut arena.isc_pool,
+                        x0,
+                        y0,
+                        w,
+                        h,
+                        depth,
+                        tree_comp,
+                        cons_pred,
+                    );
 
-            /* Record winning leaf in plan */
-            let cu_rec_pos = arena.cur_plan_len;
-            arena.cur_plan_len += 1;
-            arena.cur_plan[cu_rec_pos] = PlanRec {
-                is_split: false,
-                split: SplitMode::None,
-                child_cons: ConsPred::None,
-                cu: best_leaf,
-            };
+                /* Record winning leaf in plan */
+                let cu_rec_pos = arena.cur_plan_len;
+                arena.cur_plan_len += 1;
+                arena.cur_plan[cu_rec_pos] = PlanRec {
+                    is_split: false,
+                    split: SplitMode::None,
+                    child_cons: ConsPred::None,
+                    cu: best_leaf,
+                };
 
-            let csse = if already_committed {
-                total_cost += leaf_dist as f64 + fw.lambda_sse * (leaf_bits_q8 as f64 * (1.0 / 256.0));
-                leaf_dist
-            } else {
-                let cb0 = ae_rdo.bits_q8();
-                let d = encode_and_commit_cu(
-                    fw,
-                    ae_rdo,
-                    state,
-                    scratch,
-                    rec_pic,
-                    &best_leaf,
-                    &arena.isc_pool,
-                );
-                let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
-                total_cost += d as f64 + fw.lambda_sse * cbits;
-                d
-            };
-            if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
-                scratch.isc_search.index_cu(rec_pic, x0, y0, w, h);
-            }
+                let csse = if already_committed {
+                    total_cost += leaf_dist as f64 + fw.lambda_sse * (leaf_bits_q8 as f64 * (1.0 / 256.0));
+                    leaf_dist
+                } else {
+                    let cb0 = ae_rdo.bits_q8();
+                    let d = encode_and_commit_cu(
+                        fw,
+                        ae_rdo,
+                        state,
+                        scratch,
+                        rec_pic,
+                        &best_leaf,
+                        &arena.isc_pool,
+                    );
+                    let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
+                    total_cost += d as f64 + fw.lambda_sse * cbits;
+                    d
+                };
+                if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
+                    scratch.isc_search.index_cu(rec_pic, x0, y0, w, h);
+                }
+                none_cost = Some(total_cost);
+                if use_ab && total_cost >= cur_bound {
+                    pruned = true;
+                }
 
-            /* Fast early termination on clean zero-residual flat/skip blocks (disabled on placebo) */
-            if !fw.is_placebo {
-                let area_f = (w * h) as f64;
-                let thr_per_pel = 0.25 * (1u32 << (2 * (sqh.bit_depth - 8))) as f64;
-                let scu0 = (y0 >> 2) * rec_pic.scu_w + (x0 >> 2);
-                if rec_pic.cbf_y[scu0] == 0 && (csse as f64) <= thr_per_pel * area_f {
-                    early_stop = true;
-                } else if fw.params.skip_early_exit_scale > 0.0
-                    && best_leaf.pred_mode == PredMode::Skip
-                    && (csse as f64)
-                        <= fw.params.skip_early_exit_scale * fw.lambda_sse * (area_f * 0.25)
-                {
-                    early_stop = true;
+                /* P1 Skip / CBF==0 early split termination & neighbor-depth clamp (disabled on placebo) */
+                if !fw.is_placebo {
+                    let area_f = (w * h) as f64;
+                    let bd_scale = (1u32 << (2 * (sqh.bit_depth - 8))) as f64;
+                    let scu0 = (y0 >> 2) * rec_pic.scu_w + (x0 >> 2);
+                    let cbf_zero = rec_pic.cbf_y[scu0] == 0;
+                    let is_skip = best_leaf.pred_mode == PredMode::Skip;
+
+                    if (cbf_zero && (csse as f64) <= 0.25 * bd_scale * area_f)
+                        || (prune_lvl >= 1 && is_skip && (csse as f64) <= 4.0 * fw.lambda_sse)
+                        || (fw.params.skip_early_exit_scale > 0.0
+                            && is_skip
+                            && (csse as f64)
+                                <= fw.params.skip_early_exit_scale * fw.lambda_sse * (area_f * 0.25))
+                    {
+                        early_stop = true;
+                    } else if prune_lvl >= 1 {
+                        let size_att = if w >= 128 || h >= 128 {
+                            0.12
+                        } else if w >= 64 || h >= 64 {
+                            0.25
+                        } else {
+                            1.0
+                        };
+                        let mse_k = match prune_lvl {
+                            1 => 0.03,
+                            2 => 0.08,
+                            _ => 0.16,
+                        };
+                        let bits_k = match prune_lvl {
+                            1 => 5.0,
+                            2 => 8.0,
+                            _ => 12.0,
+                        };
+                        if is_skip
+                            && (csse as f64)
+                                <= (mse_k * size_att * area_f).max(bits_k) * fw.lambda_sse
+                        {
+                            early_stop = true;
+                        } else if cbf_zero
+                            && w <= 32
+                            && h <= 32
+                            && is_inter_mode(best_leaf.pred_mode as u8)
+                            && (csse as f64)
+                                <= (0.5 * mse_k * area_f).max(0.5 * bits_k) * fw.lambda_sse
+                        {
+                            early_stop = true;
+                        } else if cbf_zero && w <= 32 && h <= 32 && prune_lvl >= 2 {
+                            let intra_k = if prune_lvl >= 3 { 0.08 } else { 0.04 };
+                            if (csse as f64) <= (intra_k * area_f).max(4.0) * fw.lambda_sse {
+                                early_stop = true;
+                            }
+                        }
+
+                        /* Neighbor-depth clamp on fast/veryfast for tiny Inter CUs */
+                        if !early_stop
+                            && prune_lvl >= 3
+                            && depth >= 2
+                            && (w <= 8 || h <= 8)
+                            && is_inter_mode(best_leaf.pred_mode as u8)
+                            && x0 >= 4
+                            && y0 >= 4
+                        {
+                            let l_scu = (y0 >> 2) * rec_pic.scu_w + ((x0 - 4) >> 2);
+                            let t_scu = ((y0 - 4) >> 2) * rec_pic.scu_w + (x0 >> 2);
+                            if rec_pic.coded_flag[l_scu] != 0
+                                && rec_pic.coded_flag[t_scu] != 0
+                                && rec_pic.patch_id[l_scu] == fw.patch_id
+                                && rec_pic.patch_id[t_scu] == fw.patch_id
+                            {
+                                let (_, _, lw, lh) = rec_pic.cu_pos_size[l_scu];
+                                let (_, _, tw, th) = rec_pic.cu_pos_size[t_scu];
+                                if (lw as usize) >= w
+                                    && (lh as usize) >= h
+                                    && (tw as usize) >= w
+                                    && (th as usize) >= h
+                                {
+                                    skip_bt = true;
+                                    skip_eqt = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        } else {
+        } else if !pruned {
             let occur4 = child_size_occur4(w, h, sp);
             let emit_chroma = occur4 && tree_comp == TreeComp::LumaChroma;
             let child_comp = if emit_chroma {
@@ -6830,145 +9332,152 @@ fn search_tree_node(
                 tree_comp
             };
 
-            let mut pruned = false;
+            let mut qt_children_done = 0usize;
+            let next_mtt = if sp == SplitMode::Qt || allow.is_boundary || w == 128 || h == 128 {
+                mtt_depth
+            } else if matches!(sp, SplitMode::EqtHor | SplitMode::EqtVer)
+                && prune_lvl >= 2
+                && fw.params.min_cu_size_rdo >= 8
+            {
+                max_mtt_depth
+            } else {
+                mtt_depth.saturating_add(1)
+            };
+            macro_rules! run_child {
+                ($cx:expr, $cy:expr, $cw:expr, $ch:expr, $cqt:expr, $cforbid:expr) => {{
+                    let rem = if use_ab && cur_bound < 1e29 {
+                        cur_bound - total_cost
+                    } else {
+                        1e30_f64
+                    };
+                    if rem <= 0.0 {
+                        pruned = true;
+                        1e30_f64
+                    } else {
+                        let cc = search_tree_node(
+                            fw,
+                            ae_rdo,
+                            state,
+                            arena,
+                            scratch,
+                            rec_pic,
+                            $cx,
+                            $cy,
+                            $cw,
+                            $ch,
+                            depth + 1,
+                            $cqt,
+                            child_comp,
+                            child_cons,
+                            rem,
+                            next_mtt,
+                            $cforbid,
+                        );
+                        if cc >= 1e29 {
+                            pruned = true;
+                        } else {
+                            total_cost += cc;
+                            if total_cost >= cur_bound {
+                                pruned = true;
+                            }
+                        }
+                        cc
+                    }
+                }};
+            }
+
             match sp {
                 SplitMode::Qt => {
                     let hw = w >> 1;
                     let hh = h >> 1;
-                    total_cost += search_tree_node(
-                        fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0, hw, hh, depth + 1,
-                        true, child_comp, child_cons,
-                    );
-                    if total_cost >= best_cost {
-                        pruned = true;
-                    }
+                    let c0 = run_child!(x0, y0, hw, hh, true, SplitMode::None);
+                    qt_sub_costs[0] = c0;
+                    qt_children_done = 1;
                     if !pruned && x0 + hw < pic_w {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + hw, y0, hw, hh,
-                            depth + 1, true, child_comp, child_cons,
-                        );
-                        if total_cost >= best_cost {
-                            pruned = true;
-                        }
+                        let c1 = run_child!(x0 + hw, y0, hw, hh, true, SplitMode::None);
+                        qt_sub_costs[1] = c1;
+                        qt_children_done = 2;
                     }
                     if !pruned && y0 + hh < pic_h {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0 + hh, hw, hh,
-                            depth + 1, true, child_comp, child_cons,
-                        );
-                        if total_cost >= best_cost {
-                            pruned = true;
-                        }
+                        let c2 = run_child!(x0, y0 + hh, hw, hh, true, SplitMode::None);
+                        qt_sub_costs[2] = c2;
+                        qt_children_done = 3;
                     }
                     if !pruned && x0 + hw < pic_w && y0 + hh < pic_h {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + hw, y0 + hh, hw, hh,
-                            depth + 1, true, child_comp, child_cons,
-                        );
+                        let c3 = run_child!(x0 + hw, y0 + hh, hw, hh, true, SplitMode::None);
+                        qt_sub_costs[3] = c3;
+                        qt_children_done = 4;
+                        if !pruned {
+                            qt_sub_valid = true;
+                        }
                     }
                 }
                 SplitMode::BtVer => {
                     let hw = w >> 1;
-                    total_cost += search_tree_node(
-                        fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0, hw, h, depth + 1,
-                        false, child_comp, child_cons,
-                    );
-                    if total_cost >= best_cost {
-                        pruned = true;
-                    }
+                    let c0_pos = arena.cur_plan_len;
+                    let _ = run_child!(x0, y0, hw, h, false, SplitMode::None);
                     if !pruned && x0 + hw < pic_w {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + hw, y0, hw, h,
-                            depth + 1, false, child_comp, child_cons,
-                        );
+                        let c1_forbid = if prune_lvl >= 1
+                            && qt_allowed
+                            && w == h
+                            && c0_pos < arena.cur_plan_len
+                            && arena.cur_plan[c0_pos].is_split
+                            && arena.cur_plan[c0_pos].split == SplitMode::BtHor
+                        {
+                            SplitMode::BtHor
+                        } else {
+                            SplitMode::None
+                        };
+                        let _ = run_child!(x0 + hw, y0, hw, h, false, c1_forbid);
                     }
                 }
                 SplitMode::BtHor => {
                     let hh = h >> 1;
-                    total_cost += search_tree_node(
-                        fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0, w, hh, depth + 1,
-                        false, child_comp, child_cons,
-                    );
-                    if total_cost >= best_cost {
-                        pruned = true;
-                    }
+                    let c0_pos = arena.cur_plan_len;
+                    let _ = run_child!(x0, y0, w, hh, false, SplitMode::None);
                     if !pruned && y0 + hh < pic_h {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0 + hh, w, hh,
-                            depth + 1, false, child_comp, child_cons,
-                        );
+                        let c1_forbid = if prune_lvl >= 1
+                            && qt_allowed
+                            && w == h
+                            && c0_pos < arena.cur_plan_len
+                            && arena.cur_plan[c0_pos].is_split
+                            && arena.cur_plan[c0_pos].split == SplitMode::BtVer
+                        {
+                            SplitMode::BtVer
+                        } else {
+                            SplitMode::None
+                        };
+                        let _ = run_child!(x0, y0 + hh, w, hh, false, c1_forbid);
                     }
                 }
                 SplitMode::EqtVer => {
                     let qw = w >> 2;
                     let hw = w >> 1;
                     let hh = h >> 1;
-                    total_cost += search_tree_node(
-                        fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0, qw, h, depth + 1,
-                        false, child_comp, child_cons,
-                    );
-                    if total_cost >= best_cost {
-                        pruned = true;
+                    let _ = run_child!(x0, y0, qw, h, false, SplitMode::None);
+                    if !pruned {
+                        let _ = run_child!(x0 + qw, y0, hw, hh, false, SplitMode::None);
                     }
                     if !pruned {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + qw, y0, hw, hh,
-                            depth + 1, false, child_comp, child_cons,
-                        );
-                        if total_cost >= best_cost {
-                            pruned = true;
-                        }
+                        let _ = run_child!(x0 + qw, y0 + hh, hw, hh, false, SplitMode::None);
                     }
                     if !pruned {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + qw, y0 + hh, hw, hh,
-                            depth + 1, false, child_comp, child_cons,
-                        );
-                        if total_cost >= best_cost {
-                            pruned = true;
-                        }
-                    }
-                    if !pruned {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + 3 * qw, y0, qw, h,
-                            depth + 1, false, child_comp, child_cons,
-                        );
+                        let _ = run_child!(x0 + 3 * qw, y0, qw, h, false, SplitMode::None);
                     }
                 }
                 SplitMode::EqtHor => {
                     let qh = h >> 2;
                     let hw = w >> 1;
                     let hh = h >> 1;
-                    total_cost += search_tree_node(
-                        fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0, w, qh, depth + 1,
-                        false, child_comp, child_cons,
-                    );
-                    if total_cost >= best_cost {
-                        pruned = true;
+                    let _ = run_child!(x0, y0, w, qh, false, SplitMode::None);
+                    if !pruned {
+                        let _ = run_child!(x0, y0 + qh, hw, hh, false, SplitMode::None);
                     }
                     if !pruned {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0 + qh, hw, hh,
-                            depth + 1, false, child_comp, child_cons,
-                        );
-                        if total_cost >= best_cost {
-                            pruned = true;
-                        }
+                        let _ = run_child!(x0 + hw, y0 + qh, hw, hh, false, SplitMode::None);
                     }
                     if !pruned {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0 + hw, y0 + qh, hw, hh,
-                            depth + 1, false, child_comp, child_cons,
-                        );
-                        if total_cost >= best_cost {
-                            pruned = true;
-                        }
-                    }
-                    if !pruned {
-                        total_cost += search_tree_node(
-                            fw, ae_rdo, state, arena, scratch, rec_pic, x0, y0 + 3 * qh, w, qh,
-                            depth + 1, false, child_comp, child_cons,
-                        );
+                        let _ = run_child!(x0, y0 + 3 * qh, w, qh, false, SplitMode::None);
                     }
                 }
                 SplitMode::None => unreachable!(),
@@ -7021,11 +9530,60 @@ fn search_tree_node(
                 );
                 let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
                 total_cost += csse as f64 + fw.lambda_sse * cbits;
+                if use_ab && total_cost >= cur_bound {
+                    pruned = true;
+                }
+            }
+
+            /* Post-split QT/BT pruning signals */
+            match sp {
+                SplitMode::Qt => {
+                    if prune_lvl >= 1 {
+                        if let Some(nc) = none_cost {
+                            if !pruned {
+                                if prune_lvl >= 3 && total_cost > nc * 1.08 {
+                                    early_stop = true;
+                                } else if prune_lvl == 2 {
+                                    if total_cost > nc * 1.12 {
+                                        skip_eqt = true;
+                                    }
+                                    if total_cost > nc * 1.22 {
+                                        early_stop = true;
+                                    }
+                                } else if prune_lvl == 1 && total_cost > nc * 1.25 {
+                                    skip_eqt = true;
+                                }
+                            } else if prune_lvl >= 3 && qt_children_done <= 2 {
+                                early_stop = true;
+                            } else if prune_lvl == 2 {
+                                if qt_children_done <= 1 {
+                                    early_stop = true;
+                                } else if qt_children_done <= 3 {
+                                    skip_eqt = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                SplitMode::BtHor => {
+                    bt_hor_tried = true;
+                    if !pruned {
+                        bt_hor_cost = Some(total_cost);
+                    }
+                }
+                SplitMode::BtVer => {
+                    bt_ver_tried = true;
+                    if !pruned {
+                        bt_ver_cost = Some(total_cost);
+                    }
+                }
+                _ => {}
             }
         }
 
-        if total_cost < best_cost {
+        if !pruned && total_cost < best_cost && (!use_ab || total_cost < cost_limit) {
             best_cost = total_cost;
+            best_valid = true;
             best_idx = si;
             best_len = arena.cur_plan_len - plan_start;
             if num_splits > 1 {
@@ -7035,15 +9593,22 @@ fn search_tree_node(
         }
     }
 
+    if !best_valid {
+        if let Some(m) = entry_mark {
+            ae_rdo.rdo_rollback(m);
+        }
+        return 1e30_f64;
+    }
+
     /* If the winning split was NOT the final tested split, restore & replay it into RDO state */
     if num_splits > 1 {
+        let em = entry_mark.unwrap();
         arena.cur_plan[plan_start..plan_start + best_len]
             .copy_from_slice(&arena.best_plan[slot_d][..best_len]);
         arena.cur_plan_len = plan_start + best_len;
 
-        let last_tested = if early_stop { 0 } else { num_splits - 1 };
-        if best_idx != last_tested {
-            ae_rdo.load_rdo(&st_entry);
+        if last_tested_si != Some(best_idx) {
+            ae_rdo.rdo_restore(&em);
             *state = state_entry.unwrap();
             clear_scu_region(rec_pic, x0, y0, w, h);
             let mut cursor = plan_start;
@@ -7064,6 +9629,7 @@ fn search_tree_node(
                 &arena.cur_plan,
                 &arena.isc_pool,
                 &mut cursor,
+                None,
             );
             if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
                 let iw = w.min(rec_pic.coded_w.saturating_sub(x0));
@@ -7071,6 +9637,7 @@ fn search_tree_node(
                 scratch.isc_search.index_cu(rec_pic, x0, y0, iw, ih);
             }
         }
+        ae_rdo.rdo_commit(em);
     }
 
     best_cost
@@ -7890,20 +10457,102 @@ fn encode_lcu_single_pass(
  * Deterministic Patch Encoding & Multi-Patch Threading Helpers
  * ========================================================================= */
 
-/// Copy reconstructed Y/U/V pixels and all 4x4 SCU metadata maps for one patch
-/// from a parallel worker's local `Avs3Pic` into the master reconstructed picture.
-fn copy_patch_region(dst: &mut Avs3Pic, src: &Avs3Pic, pht: &Avs3PatchHdr, lcu_size: usize) {
+/// Extract reconstructed Y/U/V pixels and 4x4 SCU metadata for ONLY one patch rectangle
+/// `[px0..px1, py0..py1]` from a worker's `Avs3Pic` into a reused `CompactPatchResult`.
+fn extract_compact_patch(
+    src: &Avs3Pic,
+    pht: &Avs3PatchHdr,
+    lcu_size: usize,
+    out: &mut CompactPatchResult,
+) {
     let px0 = pht.lcu_x * lcu_size;
     let py0 = pht.lcu_y * lcu_size;
-    let px1 = ((pht.lcu_x + pht.lcu_w) * lcu_size).min(dst.coded_w);
-    let py1 = ((pht.lcu_y + pht.lcu_h) * lcu_size).min(dst.coded_h);
+    let px1 = ((pht.lcu_x + pht.lcu_w) * lcu_size).min(src.coded_w);
+    let py1 = ((pht.lcu_y + pht.lcu_h) * lcu_size).min(src.coded_h);
     let pw = px1 - px0;
     let ph = py1 - py0;
 
+    out.pht = pht.clone();
+    out.pw = pw;
+    out.ph = ph;
+
+    out.y_buf.resize(pw * ph, 0);
     for j in 0..ph {
         let s0 = src.y_offset(px0 as isize, (py0 + j) as isize);
+        let d0 = j * pw;
+        out.y_buf[d0..d0 + pw].copy_from_slice(&src.y_buf[s0..s0 + pw]);
+    }
+
+    let cx0 = px0 >> 1;
+    let cy0 = py0 >> 1;
+    let cw = pw >> 1;
+    let ch = ph >> 1;
+    out.u_buf.resize(cw * ch, 0);
+    out.v_buf.resize(cw * ch, 0);
+    for j in 0..ch {
+        let s0 = src.c_offset(cx0 as isize, (cy0 + j) as isize);
+        let d0 = j * cw;
+        out.u_buf[d0..d0 + cw].copy_from_slice(&src.u_buf[s0..s0 + cw]);
+        out.v_buf[d0..d0 + cw].copy_from_slice(&src.v_buf[s0..s0 + cw]);
+    }
+
+    let sx0 = px0 >> 2;
+    let sy0 = py0 >> 2;
+    let sw = pw >> 2;
+    let sh = ph >> 2;
+    let n_scu = sw * sh;
+    out.coded_flag.resize(n_scu, 0);
+    out.cu_id.resize(n_scu, 0);
+    out.patch_id.resize(n_scu, 0);
+    out.qp_map.resize(n_scu, 0);
+    out.cbf_y.resize(n_scu, 0);
+    out.intra_mode.resize(n_scu, 0);
+    out.pred_mode.resize(n_scu, 0);
+    out.mv0.resize(n_scu, Mv::ZERO);
+    out.mv1.resize(n_scu, Mv::ZERO);
+    out.ref_idx0.resize(n_scu, -1);
+    out.ref_idx1.resize(n_scu, -1);
+    out.bv.resize(n_scu, Mv::ZERO);
+    out.affine_flag.resize(n_scu, 0);
+    out.bgc_flag.resize(n_scu, 0);
+    out.bgc_idx.resize(n_scu, 0);
+    out.isc_cbvp_ok.resize(n_scu, 0);
+    out.cu_pos_size.resize(n_scu, (0, 0, 0, 0));
+
+    for j in 0..sh {
+        let row_s = (sy0 + j) * src.scu_w + sx0;
+        let row_d = j * sw;
+        out.coded_flag[row_d..row_d + sw].copy_from_slice(&src.coded_flag[row_s..row_s + sw]);
+        out.cu_id[row_d..row_d + sw].copy_from_slice(&src.cu_id[row_s..row_s + sw]);
+        out.patch_id[row_d..row_d + sw].copy_from_slice(&src.patch_id[row_s..row_s + sw]);
+        out.qp_map[row_d..row_d + sw].copy_from_slice(&src.qp_map[row_s..row_s + sw]);
+        out.cbf_y[row_d..row_d + sw].copy_from_slice(&src.cbf_y[row_s..row_s + sw]);
+        out.intra_mode[row_d..row_d + sw].copy_from_slice(&src.intra_mode[row_s..row_s + sw]);
+        out.pred_mode[row_d..row_d + sw].copy_from_slice(&src.pred_mode[row_s..row_s + sw]);
+        out.mv0[row_d..row_d + sw].copy_from_slice(&src.mv[0][row_s..row_s + sw]);
+        out.mv1[row_d..row_d + sw].copy_from_slice(&src.mv[1][row_s..row_s + sw]);
+        out.ref_idx0[row_d..row_d + sw].copy_from_slice(&src.ref_idx[0][row_s..row_s + sw]);
+        out.ref_idx1[row_d..row_d + sw].copy_from_slice(&src.ref_idx[1][row_s..row_s + sw]);
+        out.bv[row_d..row_d + sw].copy_from_slice(&src.bv[row_s..row_s + sw]);
+        out.affine_flag[row_d..row_d + sw].copy_from_slice(&src.affine_flag[row_s..row_s + sw]);
+        out.bgc_flag[row_d..row_d + sw].copy_from_slice(&src.bgc_flag[row_s..row_s + sw]);
+        out.bgc_idx[row_d..row_d + sw].copy_from_slice(&src.bgc_idx[row_s..row_s + sw]);
+        out.isc_cbvp_ok[row_d..row_d + sw].copy_from_slice(&src.isc_cbvp_ok[row_s..row_s + sw]);
+        out.cu_pos_size[row_d..row_d + sw].copy_from_slice(&src.cu_pos_size[row_s..row_s + sw]);
+    }
+}
+
+/// Apply one `CompactPatchResult` into the master reconstructed picture.
+fn apply_compact_patch(dst: &mut Avs3Pic, res: &CompactPatchResult, lcu_size: usize) {
+    let px0 = res.pht.lcu_x * lcu_size;
+    let py0 = res.pht.lcu_y * lcu_size;
+    let pw = res.pw;
+    let ph = res.ph;
+
+    for j in 0..ph {
+        let s0 = j * pw;
         let d0 = dst.y_offset(px0 as isize, (py0 + j) as isize);
-        dst.y_buf[d0..d0 + pw].copy_from_slice(&src.y_buf[s0..s0 + pw]);
+        dst.y_buf[d0..d0 + pw].copy_from_slice(&res.y_buf[s0..s0 + pw]);
     }
 
     let cx0 = px0 >> 1;
@@ -7911,10 +10560,10 @@ fn copy_patch_region(dst: &mut Avs3Pic, src: &Avs3Pic, pht: &Avs3PatchHdr, lcu_s
     let cw = pw >> 1;
     let ch = ph >> 1;
     for j in 0..ch {
-        let s0 = src.c_offset(cx0 as isize, (cy0 + j) as isize);
+        let s0 = j * cw;
         let d0 = dst.c_offset(cx0 as isize, (cy0 + j) as isize);
-        dst.u_buf[d0..d0 + cw].copy_from_slice(&src.u_buf[s0..s0 + cw]);
-        dst.v_buf[d0..d0 + cw].copy_from_slice(&src.v_buf[s0..s0 + cw]);
+        dst.u_buf[d0..d0 + cw].copy_from_slice(&res.u_buf[s0..s0 + cw]);
+        dst.v_buf[d0..d0 + cw].copy_from_slice(&res.v_buf[s0..s0 + cw]);
     }
 
     let sx0 = px0 >> 2;
@@ -7922,26 +10571,546 @@ fn copy_patch_region(dst: &mut Avs3Pic, src: &Avs3Pic, pht: &Avs3PatchHdr, lcu_s
     let sw = pw >> 2;
     let sh = ph >> 2;
     for j in 0..sh {
-        let row_s = (sy0 + j) * src.scu_w + sx0;
+        let row_s = j * sw;
         let row_d = (sy0 + j) * dst.scu_w + sx0;
-        dst.coded_flag[row_d..row_d + sw].copy_from_slice(&src.coded_flag[row_s..row_s + sw]);
-        dst.cu_id[row_d..row_d + sw].copy_from_slice(&src.cu_id[row_s..row_s + sw]);
-        dst.patch_id[row_d..row_d + sw].copy_from_slice(&src.patch_id[row_s..row_s + sw]);
-        dst.qp_map[row_d..row_d + sw].copy_from_slice(&src.qp_map[row_s..row_s + sw]);
-        dst.cbf_y[row_d..row_d + sw].copy_from_slice(&src.cbf_y[row_s..row_s + sw]);
-        dst.intra_mode[row_d..row_d + sw].copy_from_slice(&src.intra_mode[row_s..row_s + sw]);
-        dst.pred_mode[row_d..row_d + sw].copy_from_slice(&src.pred_mode[row_s..row_s + sw]);
-        dst.mv[0][row_d..row_d + sw].copy_from_slice(&src.mv[0][row_s..row_s + sw]);
-        dst.mv[1][row_d..row_d + sw].copy_from_slice(&src.mv[1][row_s..row_s + sw]);
-        dst.ref_idx[0][row_d..row_d + sw].copy_from_slice(&src.ref_idx[0][row_s..row_s + sw]);
-        dst.ref_idx[1][row_d..row_d + sw].copy_from_slice(&src.ref_idx[1][row_s..row_s + sw]);
-        dst.bv[row_d..row_d + sw].copy_from_slice(&src.bv[row_s..row_s + sw]);
-        dst.affine_flag[row_d..row_d + sw].copy_from_slice(&src.affine_flag[row_s..row_s + sw]);
-        dst.bgc_flag[row_d..row_d + sw].copy_from_slice(&src.bgc_flag[row_s..row_s + sw]);
-        dst.bgc_idx[row_d..row_d + sw].copy_from_slice(&src.bgc_idx[row_s..row_s + sw]);
-        dst.isc_cbvp_ok[row_d..row_d + sw].copy_from_slice(&src.isc_cbvp_ok[row_s..row_s + sw]);
-        dst.cu_pos_size[row_d..row_d + sw].copy_from_slice(&src.cu_pos_size[row_s..row_s + sw]);
+        dst.coded_flag[row_d..row_d + sw].copy_from_slice(&res.coded_flag[row_s..row_s + sw]);
+        dst.cu_id[row_d..row_d + sw].copy_from_slice(&res.cu_id[row_s..row_s + sw]);
+        dst.patch_id[row_d..row_d + sw].copy_from_slice(&res.patch_id[row_s..row_s + sw]);
+        dst.qp_map[row_d..row_d + sw].copy_from_slice(&res.qp_map[row_s..row_s + sw]);
+        dst.cbf_y[row_d..row_d + sw].copy_from_slice(&res.cbf_y[row_s..row_s + sw]);
+        dst.intra_mode[row_d..row_d + sw].copy_from_slice(&res.intra_mode[row_s..row_s + sw]);
+        dst.pred_mode[row_d..row_d + sw].copy_from_slice(&res.pred_mode[row_s..row_s + sw]);
+        dst.mv[0][row_d..row_d + sw].copy_from_slice(&res.mv0[row_s..row_s + sw]);
+        dst.mv[1][row_d..row_d + sw].copy_from_slice(&res.mv1[row_s..row_s + sw]);
+        dst.ref_idx[0][row_d..row_d + sw].copy_from_slice(&res.ref_idx0[row_s..row_s + sw]);
+        dst.ref_idx[1][row_d..row_d + sw].copy_from_slice(&res.ref_idx1[row_s..row_s + sw]);
+        dst.bv[row_d..row_d + sw].copy_from_slice(&res.bv[row_s..row_s + sw]);
+        dst.affine_flag[row_d..row_d + sw].copy_from_slice(&res.affine_flag[row_s..row_s + sw]);
+        dst.bgc_flag[row_d..row_d + sw].copy_from_slice(&res.bgc_flag[row_s..row_s + sw]);
+        dst.bgc_idx[row_d..row_d + sw].copy_from_slice(&res.bgc_idx[row_s..row_s + sw]);
+        dst.isc_cbvp_ok[row_d..row_d + sw].copy_from_slice(&res.isc_cbvp_ok[row_s..row_s + sw]);
+        dst.cu_pos_size[row_d..row_d + sw].copy_from_slice(&res.cu_pos_size[row_s..row_s + sw]);
     }
+}
+
+/// Reset ONLY the SCU metadata inside patch `pht` on a worker's persistent `rec_pic`
+/// so the worker's whole `rec_pic` stays `coded_flag == 0` and `patch_id == u16::MAX`
+/// everywhere between patches in O(patch_area) instead of O(frame_area).
+fn clear_patch_scu_region(pic: &mut Avs3Pic, pht: &Avs3PatchHdr, lcu_size: usize) {
+    let px0 = pht.lcu_x * lcu_size;
+    let py0 = pht.lcu_y * lcu_size;
+    let px1 = ((pht.lcu_x + pht.lcu_w) * lcu_size).min(pic.coded_w);
+    let py1 = ((pht.lcu_y + pht.lcu_h) * lcu_size).min(pic.coded_h);
+    let sx0 = px0 >> 2;
+    let sy0 = py0 >> 2;
+    let sx1 = px1 >> 2;
+    let sy1 = py1 >> 2;
+    for sy in sy0..sy1 {
+        let row = sy * pic.scu_w;
+        pic.coded_flag[row + sx0..row + sx1].fill(0);
+        pic.patch_id[row + sx0..row + sx1].fill(u16::MAX);
+        pic.cu_id[row + sx0..row + sx1].fill(0);
+        pic.mv[0][row + sx0..row + sx1].fill(Mv::ZERO);
+        pic.mv[1][row + sx0..row + sx1].fill(Mv::ZERO);
+        pic.ref_idx[0][row + sx0..row + sx1].fill(-1);
+        pic.ref_idx[1][row + sx0..row + sx1].fill(-1);
+        pic.bv[row + sx0..row + sx1].fill(Mv::ZERO);
+        pic.pred_mode[row + sx0..row + sx1].fill(PredMode::Intra as u8);
+        pic.intra_mode[row + sx0..row + sx1].fill(0);
+        pic.qp_map[row + sx0..row + sx1].fill(0);
+        pic.cbf_y[row + sx0..row + sx1].fill(0);
+        pic.affine_flag[row + sx0..row + sx1].fill(0);
+        pic.bgc_flag[row + sx0..row + sx1].fill(0);
+        pic.bgc_idx[row + sx0..row + sx1].fill(0);
+        pic.isc_cbvp_ok[row + sx0..row + sx1].fill(0);
+        pic.cu_pos_size[row + sx0..row + sx1].fill((0, 0, 0, 0));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DbfBandJob {
+    plane: u8, // 0 = Y, 1 = U, 2 = V
+    a: usize,  // y0 (ver) or e0 (hor)
+    b: usize,  // y1 (ver) or e1 (hor)
+}
+
+/// Zero-`unsafe`, 0B-exact 2-pass parallel AVS3 Deblocking Filter using `Avs3ThreadPool`.
+/// Pass 1 runs all vertical edges (Y + U + V) in one parallel dispatch; Pass 2 runs all
+/// horizontal edges (Y + U + V) in one second parallel dispatch. Falls back to `deblock_pic`
+/// when single-threaded or on tiny frames.
+fn deblock_pic_with_pool(
+    pool: Option<&Avs3ThreadPool>,
+    eff_threads: usize,
+    rec_arc: &mut Arc<Avs3Pic>,
+    sqh: &Arc<Avs3Sqh>,
+    ph: &Arc<Avs3PicHdr>,
+    dpb: Option<&Arc<Dpb>>,
+    dbf_bands: &mut Arc<Vec<Mutex<Vec<Pel>>>>,
+) {
+    if ph.deblocking_filter_disable_flag != 0 {
+        return;
+    }
+    let coded_h = rec_arc.coded_h;
+    let Some(pool) = pool.filter(|_| coded_h >= 64) else {
+        let pic = Arc::get_mut(rec_arc).expect("unique rec_pic for DBF");
+        deblock_pic(pic, sqh, ph, dpb.map(|d| d.as_ref()));
+        return;
+    };
+
+    let ch = coded_h >> 1;
+    let max_y_bands = (eff_threads * 2).max(2);
+    let max_c_bands = eff_threads.max(1);
+
+    /* Pass 1: All vertical edges across Y, U, V row bands in 1 parallel dispatch */
+    let mut ver_jobs = Vec::with_capacity(max_y_bands + 2 * max_c_bands);
+    for (y0, y1) in dbf_ver_band_ranges(coded_h, max_y_bands) {
+        ver_jobs.push(DbfBandJob { plane: 0, a: y0, b: y1 });
+    }
+    for (cy0, cy1) in dbf_ver_band_ranges(ch, max_c_bands) {
+        ver_jobs.push(DbfBandJob { plane: 1, a: cy0, b: cy1 });
+    }
+    for (cy0, cy1) in dbf_ver_band_ranges(ch, max_c_bands) {
+        ver_jobs.push(DbfBandJob { plane: 2, a: cy0, b: cy1 });
+    }
+    let n_ver = ver_jobs.len();
+    {
+        let bands_v = Arc::get_mut(dbf_bands).expect("unique dbf_bands");
+        while bands_v.len() < n_ver {
+            bands_v.push(Mutex::new(Vec::new()));
+        }
+    }
+    if n_ver > 0 {
+        let jobs_arc = Arc::new(ver_jobs);
+        let pic_c = Arc::clone(rec_arc);
+        let sqh_c = Arc::clone(sqh);
+        let ph_c = Arc::clone(ph);
+        let dpb_c = dpb.map(Arc::clone);
+        let bands_c = Arc::clone(dbf_bands);
+        let jobs_c = Arc::clone(&jobs_arc);
+        pool.parallel_for(
+            n_ver,
+            Arc::new(move |idx| {
+                let job = jobs_c[idx];
+                let mut buf = bands_c[idx].lock().unwrap();
+                match job.plane {
+                    0 => deblock_luma_ver_band(
+                        &pic_c,
+                        &sqh_c,
+                        &ph_c,
+                        dpb_c.as_deref(),
+                        job.a,
+                        job.b,
+                        &mut buf,
+                    ),
+                    1 => deblock_chroma_ver_band(
+                        &pic_c,
+                        &sqh_c,
+                        &ph_c,
+                        dpb_c.as_deref(),
+                        COMP_U,
+                        job.a,
+                        job.b,
+                        &mut buf,
+                    ),
+                    _ => deblock_chroma_ver_band(
+                        &pic_c,
+                        &sqh_c,
+                        &ph_c,
+                        dpb_c.as_deref(),
+                        COMP_V,
+                        job.a,
+                        job.b,
+                        &mut buf,
+                    ),
+                }
+            }),
+        );
+
+        let pic = Arc::get_mut(rec_arc).expect("unique rec_pic after DBF pass 1");
+        let stride_y = pic.stride_y;
+        let margin_y = pic.margin_y;
+        let stride_c = pic.stride_c;
+        let margin_c = pic.margin_c;
+        let bands_v = Arc::get_mut(dbf_bands).expect("unique dbf_bands");
+        for (idx, job) in jobs_arc.iter().enumerate() {
+            let buf = bands_v[idx].get_mut().unwrap();
+            match job.plane {
+                0 => {
+                    let dst_off = (margin_y + job.a) * stride_y;
+                    pic.y_buf[dst_off..dst_off + buf.len()].copy_from_slice(buf);
+                }
+                1 => {
+                    let dst_off = (margin_c + job.a) * stride_c;
+                    pic.u_buf[dst_off..dst_off + buf.len()].copy_from_slice(buf);
+                }
+                _ => {
+                    let dst_off = (margin_c + job.a) * stride_c;
+                    pic.v_buf[dst_off..dst_off + buf.len()].copy_from_slice(buf);
+                }
+            }
+        }
+    }
+
+    /* Pass 2: All horizontal edges across Y, U, V row bands in 1 parallel dispatch */
+    let mut hor_jobs = Vec::with_capacity(max_y_bands + 2 * max_c_bands);
+    for (e0, e1) in dbf_hor_edge_ranges(coded_h, max_y_bands) {
+        hor_jobs.push(DbfBandJob { plane: 0, a: e0, b: e1 });
+    }
+    for (e0, e1) in dbf_hor_edge_ranges(ch, max_c_bands) {
+        hor_jobs.push(DbfBandJob { plane: 1, a: e0, b: e1 });
+    }
+    for (e0, e1) in dbf_hor_edge_ranges(ch, max_c_bands) {
+        hor_jobs.push(DbfBandJob { plane: 2, a: e0, b: e1 });
+    }
+    let n_hor = hor_jobs.len();
+    {
+        let bands_v = Arc::get_mut(dbf_bands).expect("unique dbf_bands");
+        while bands_v.len() < n_hor {
+            bands_v.push(Mutex::new(Vec::new()));
+        }
+    }
+    if n_hor > 0 {
+        let jobs_arc = Arc::new(hor_jobs);
+        let pic_c = Arc::clone(rec_arc);
+        let sqh_c = Arc::clone(sqh);
+        let ph_c = Arc::clone(ph);
+        let dpb_c = dpb.map(Arc::clone);
+        let bands_c = Arc::clone(dbf_bands);
+        let jobs_c = Arc::clone(&jobs_arc);
+        pool.parallel_for(
+            n_hor,
+            Arc::new(move |idx| {
+                let job = jobs_c[idx];
+                let mut buf = bands_c[idx].lock().unwrap();
+                match job.plane {
+                    0 => deblock_luma_hor_band(
+                        &pic_c,
+                        &sqh_c,
+                        &ph_c,
+                        dpb_c.as_deref(),
+                        job.a,
+                        job.b,
+                        &mut buf,
+                    ),
+                    1 => deblock_chroma_hor_band(
+                        &pic_c,
+                        &sqh_c,
+                        &ph_c,
+                        dpb_c.as_deref(),
+                        COMP_U,
+                        job.a,
+                        job.b,
+                        &mut buf,
+                    ),
+                    _ => deblock_chroma_hor_band(
+                        &pic_c,
+                        &sqh_c,
+                        &ph_c,
+                        dpb_c.as_deref(),
+                        COMP_V,
+                        job.a,
+                        job.b,
+                        &mut buf,
+                    ),
+                }
+            }),
+        );
+
+        let pic = Arc::get_mut(rec_arc).expect("unique rec_pic after DBF pass 2");
+        let stride_y = pic.stride_y;
+        let margin_y = pic.margin_y;
+        let stride_c = pic.stride_c;
+        let margin_c = pic.margin_c;
+        let bands_v = Arc::get_mut(dbf_bands).expect("unique dbf_bands");
+        for (idx, job) in jobs_arc.iter().enumerate() {
+            let buf = bands_v[idx].get_mut().unwrap();
+            let r0 = job.a - 4;
+            match job.plane {
+                0 => {
+                    let dst_off = (margin_y + r0) * stride_y;
+                    pic.y_buf[dst_off..dst_off + buf.len()].copy_from_slice(buf);
+                }
+                1 => {
+                    let dst_off = (margin_c + r0) * stride_c;
+                    pic.u_buf[dst_off..dst_off + buf.len()].copy_from_slice(buf);
+                }
+                _ => {
+                    let dst_off = (margin_c + r0) * stride_c;
+                    pic.v_buf[dst_off..dst_off + buf.len()].copy_from_slice(buf);
+                }
+            }
+        }
+    }
+}
+
+/// Hierarchical RA-B Reference Picture List builder guaranteeing 100% 0B ST == MT exactness
+/// for lossless Frame-Parallel Processing (FPP):
+/// - Active references (`0..active_l0`, `0..active_l1`) strictly use `tid < cur_tid`
+///   (or `tid == 0` when `cur_tid == 0`) and NEVER include leaf frames (`tid >= leaf_tid`);
+/// - Inactive DPB-retention tail in `rpl0` (`active_l0..num_ref_pic`) retains all `tid < leaf_tid`
+///   DPB refs + same-wave non-leaf peers (`extra_keep_refs`) sorted ascending by DOI per Section 9.2.4.
+#[allow(clippy::too_many_arguments)]
+fn build_rpl_rab_hierarchical(
+    dpb: &Dpb,
+    cur_doi: i32,
+    cur_poi: i32,
+    cur_tid: u8,
+    leaf_tid: u8,
+    max_refs_l0: usize,
+    max_refs_l1: usize,
+    extra_keep_refs: &[(i32, i32)],
+) -> (Rpl, Rpl, usize, usize) {
+    let mut rpl0 = Rpl::default();
+    let mut rpl1 = Rpl::default();
+
+    let cap = dpb.max_dpb_size.saturating_sub(1).min(AVS3_MAX_REFS).max(1);
+    let t0_cap = if cur_tid == 0 {
+        let reserve = if leaf_tid >= 3 && dpb.max_dpb_size >= 8 {
+            6
+        } else {
+            5
+        };
+        dpb.max_dpb_size.saturating_sub(reserve).max(1)
+    } else {
+        cap
+    };
+    let want_l0 = max_refs_l0.max(1).min(cap).min(t0_cap);
+    let want_l1 = max_refs_l1.max(1).min(cap).min(t0_cap);
+
+    let mut active_past: Vec<(i32, i32)> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
+    let mut active_future: Vec<(i32, i32)> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
+    let mut keep_refs: Vec<(i32, i32)> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
+    let mut fallback_past: Vec<(i32, i32)> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
+    let mut fallback_future: Vec<(i32, i32)> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
+
+    for i in 0..dpb.max_dpb_size {
+        if let Some(ref p) = dpb.slots[i] {
+            if !p.in_use || !p.is_referenced || (p.poi - cur_poi).abs() >= 128 {
+                continue;
+            }
+            if p.poi < cur_poi {
+                fallback_past.push((p.poi, p.doi));
+            } else if p.poi > cur_poi {
+                fallback_future.push((p.poi, p.doi));
+            }
+            if p.temporal_id >= leaf_tid {
+                continue;
+            }
+            let is_active = if cur_tid == 0 {
+                p.temporal_id == 0
+            } else {
+                p.temporal_id < cur_tid
+            };
+            if is_active {
+                if p.poi < cur_poi {
+                    active_past.push((p.poi, p.doi));
+                } else if p.poi > cur_poi {
+                    active_future.push((p.poi, p.doi));
+                }
+            }
+            if cur_tid > 0 {
+                keep_refs.push((p.poi, p.doi));
+            }
+        }
+    }
+    if cur_tid > 0 {
+        for &(poi, doi) in extra_keep_refs {
+            if (poi - cur_poi).abs() < 128 {
+                keep_refs.push((poi, doi));
+            }
+        }
+    }
+
+    if active_past.is_empty() && active_future.is_empty() {
+        active_past = fallback_past;
+        active_future = fallback_future;
+    }
+
+    active_past.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    active_future.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let rpl_has_doi = |rpl: &Rpl, doi: i32| -> bool {
+        (0..rpl.num_ref_pic).any(|k| rpl.ref_doi[k] == doi)
+    };
+    let rpl_push = |rpl: &mut Rpl, poi: i32, doi: i32| {
+        let idx = rpl.num_ref_pic;
+        rpl.ref_poi[idx] = poi;
+        rpl.ref_doi[idx] = doi;
+        rpl.num_ref_pic += 1;
+    };
+
+    /* Deterministic DPB-slot guard for tight max_dpb_size (< 10):
+     * pictures with `poi <= cur_doi - 5` are already output (output_reorder_delay = 4),
+     * so capping their count to `max_dpb_size - 5` guarantees zero DPB overflow while
+     * remaining 100% independent of `p.is_output` (0B ST == FPP MT exact). */
+    let extra_out_budget = if dpb.max_dpb_size < 10 {
+        dpb.max_dpb_size.saturating_sub(5)
+    } else {
+        AVS3_MAX_DPB_SIZE
+    };
+    let mut used_out_dois: Vec<i32> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
+    let mut try_allow_ref = |poi: i32, doi: i32, force_non_empty: bool| -> bool {
+        if poi > cur_doi - 5 {
+            return true;
+        }
+        if used_out_dois.contains(&doi) {
+            return true;
+        }
+        if force_non_empty || used_out_dois.len() < extra_out_budget {
+            used_out_dois.push(doi);
+            return true;
+        }
+        false
+    };
+
+    for &(poi, doi) in &active_past {
+        if rpl0.num_ref_pic >= want_l0 {
+            break;
+        }
+        if !rpl_has_doi(&rpl0, doi) && try_allow_ref(poi, doi, rpl0.num_ref_pic == 0) {
+            rpl_push(&mut rpl0, poi, doi);
+        }
+    }
+    for &(poi, doi) in &active_future {
+        if rpl0.num_ref_pic >= want_l0 {
+            break;
+        }
+        if !rpl_has_doi(&rpl0, doi) && try_allow_ref(poi, doi, rpl0.num_ref_pic == 0) {
+            rpl_push(&mut rpl0, poi, doi);
+        }
+    }
+    let active_l0 = rpl0.num_ref_pic.max(1);
+
+    for &(poi, doi) in &active_future {
+        if rpl1.num_ref_pic >= want_l1 {
+            break;
+        }
+        if !rpl_has_doi(&rpl1, doi) && try_allow_ref(poi, doi, rpl1.num_ref_pic == 0) {
+            rpl_push(&mut rpl1, poi, doi);
+        }
+    }
+    for &(poi, doi) in &active_past {
+        if rpl1.num_ref_pic >= want_l1 {
+            break;
+        }
+        if !rpl_has_doi(&rpl1, doi) && try_allow_ref(poi, doi, rpl1.num_ref_pic == 0) {
+            rpl_push(&mut rpl1, poi, doi);
+        }
+    }
+    let active_l1 = rpl1.num_ref_pic.max(1);
+
+    if cur_tid > 0 {
+        /* Prioritize highest-POI refs under tight DPB budget, then sort accepted tail by DOI */
+        keep_refs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut accepted_tail: Vec<(i32, i32)> = Vec::with_capacity(keep_refs.len());
+        let mut seen_dois: Vec<i32> = Vec::with_capacity(keep_refs.len());
+        for &(poi, doi) in &keep_refs {
+            if seen_dois.contains(&doi) || rpl_has_doi(&rpl0, doi) || rpl_has_doi(&rpl1, doi) {
+                continue;
+            }
+            seen_dois.push(doi);
+            if try_allow_ref(poi, doi, false) {
+                accepted_tail.push((poi, doi));
+            }
+        }
+        accepted_tail.sort_by(|a, b| a.1.cmp(&b.1));
+        for &(poi, doi) in &accepted_tail {
+            if rpl0.num_ref_pic >= cap {
+                break;
+            }
+            rpl_push(&mut rpl0, poi, doi);
+        }
+    }
+
+    for rpl in [&mut rpl0, &mut rpl1] {
+        let mut doi_base = cur_doi;
+        rpl.ref_to_lib_enable = false;
+        for i in 0..rpl.num_ref_pic {
+            rpl.lib_idx_flag[i] = 0;
+            rpl.delta_doi[i] = doi_base - rpl.ref_doi[i];
+            doi_base = rpl.ref_doi[i];
+        }
+    }
+
+    (rpl0, rpl1, active_l0, active_l1)
+}
+
+/// Clone ONLY the unique active reference slots of `ph` from `master_dpb` into their exact
+/// same DPB slot indices so an FPP worker reads identical `ref_list`/`ref_pic` to 1T.
+fn dpb_clone_active_view(master_dpb: &Dpb, ph: &Avs3PicHdr) -> Dpb {
+    let mut view = Dpb::new(master_dpb.max_dpb_size);
+    view.doi_prev = ph.decode_order_index as i32;
+    view.doi_cycle_cnt = master_dpb.doi_cycle_cnt;
+    if (ph.decode_order_index as i32) < master_dpb.doi_prev {
+        view.doi_cycle_cnt += 1;
+    }
+    let num_lists = match ph.pic_type {
+        PicType::I => 0,
+        PicType::P => 1,
+        PicType::B => 2,
+    };
+    for l in 0..num_lists {
+        let mut doi_base = ph.doi;
+        let n = ph.rpl[l].num_ref_pic.min(AVS3_MAX_REFS);
+        view.num_ref_list[l] = n;
+        view.num_ref_active[l] = ph.num_ref_active[l];
+        for j in 0..n {
+            let r_doi = doi_base - ph.rpl[l].delta_doi[j];
+            doi_base = r_doi;
+            if j < ph.num_ref_active[l] {
+                if let Some(slot_idx) = (0..master_dpb.max_dpb_size).find(|&i| {
+                    master_dpb.slots[i]
+                        .as_ref()
+                        .is_some_and(|p| p.in_use && p.doi == r_doi)
+                }) {
+                    view.ref_list[l][j] = Some(slot_idx);
+                    if view.slots[slot_idx].is_none() {
+                        view.slots[slot_idx] = master_dpb.slots[slot_idx].clone();
+                        view.num_pics += 1;
+                    }
+                }
+            }
+        }
+    }
+    view
+}
+
+/// Select a free DPB slot index matching `dpb_take_free_slot` priority (1: `!in_use`,
+/// 2: `None`, 3: evict `!is_referenced && is_output`), recycling any displaced `Avs3Pic`.
+fn dpb_alloc_slot_idx(dpb: &mut Dpb, rec_pool: &mut Vec<Avs3Pic>) -> Option<usize> {
+    for i in 0..dpb.max_dpb_size {
+        if dpb.slots[i].as_ref().is_some_and(|p| !p.in_use) {
+            if let Some(old) = dpb.slots[i].take() {
+                if rec_pool.len() < 4 {
+                    rec_pool.push(old);
+                }
+            }
+            return Some(i);
+        }
+    }
+    for i in 0..dpb.max_dpb_size {
+        if dpb.slots[i].is_none() {
+            return Some(i);
+        }
+    }
+    for i in 0..dpb.max_dpb_size {
+        if dpb.slots[i]
+            .as_ref()
+            .is_some_and(|p| p.in_use && !p.is_referenced && p.is_output)
+        {
+            if let Some(mut old) = dpb.slots[i].take() {
+                old.in_use = false;
+                if dpb.num_pics > 0 {
+                    dpb.num_pics -= 1;
+                }
+                if rec_pool.len() < 4 {
+                    rec_pool.push(old);
+                }
+            }
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Encode a single self-contained patch deterministically into `bs` and `rec_pic`.
@@ -7957,7 +11126,7 @@ fn encode_single_patch(
     lambda_sse: f64,
     lambda_sad: f64,
     params: PresetParams,
-    rdoq_enable: bool,
+    rdoq_mode: RdoqMode,
     is_placebo: bool,
     pir_refresh_col: Option<usize>,
     rc: &RateControl,
@@ -7981,6 +11150,8 @@ fn encode_single_patch(
         pb.recs.clear();
         pb.lcu_ranges.clear();
         pb.isc_parts.clear();
+        pb.cu_logs.clear();
+        pb.coeffs.clear();
     }
     if rec_pic.bit_depth == 8 && rec_pic.y_buf_u8.len() == rec_pic.y_buf.len() {
         rec_pic.y_u8_valid = true;
@@ -8011,13 +11182,16 @@ fn encode_single_patch(
         lambda_sse,
         lambda_sad,
         params,
-        rdoq_enable,
+        rdoq_enable: rdoq_mode.is_enabled(),
+        rdoq_mode,
         is_placebo,
         pir_force_intra: false,
         pir_max_ref_x: None,
         rc_lcu_qp_off: 0,
         cutree_qp_map,
         cutree_bw,
+        lcu_x0: 0,
+        lcu_y0: 0,
     };
 
     for ly in pht.lcu_y..(pht.lcu_y + pht.lcu_h) {
@@ -8031,6 +11205,11 @@ fn encode_single_patch(
         for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
             let x0 = lx * lcu_size;
             let y0 = ly * lcu_size;
+            fw.lcu_x0 = x0;
+            fw.lcu_y0 = y0;
+            if fw.params.cu_cache_enable {
+                scratch.lcu_cache.reset();
+            }
 
             /* Periodic Intra Refresh rolling column constraints (P-frames only) */
             if let Some(ref_col) = pir_refresh_col {
@@ -8113,25 +11292,20 @@ fn encode_single_patch(
                     true,
                     TreeComp::LumaChroma,
                     ConsPred::None,
+                    1e30_f64,
+                    0,
+                    SplitMode::None,
                 );
                 patch_bits_est += (ae_rdo.bits_q8().saturating_sub(b_lcu_start) >> 8) as u64;
 
                 if let Some(pb) = save_plan.as_deref_mut() {
-                    let start = pb.recs.len();
+                    let rec_start = pb.recs.len();
+                    let cu_log_start = pb.cu_logs.len();
                     pb.recs.extend_from_slice(&arena.cur_plan[..arena.cur_plan_len]);
-                    for rec in &mut pb.recs[start..] {
-                        if !rec.is_split && rec.cu.pred_mode == PredMode::Isc {
-                            let s0 = rec.cu.isc_parts_start as usize;
-                            let slen = rec.cu.isc_parts_len as usize;
-                            let d0 = pb.isc_parts.len();
-                            pb.isc_parts.extend_from_slice(&arena.isc_pool[s0..s0 + slen]);
-                            rec.cu.isc_parts_start = d0 as u32;
-                        }
-                    }
-                    pb.lcu_ranges.push((start, arena.cur_plan_len));
+                    pb.lcu_ranges.push((rec_start, cu_log_start));
                 }
 
-                /* Phase 2: Deterministic commit into real MAEC & rec_pic */
+                /* Phase 2: Deterministic commit into real MAEC & rec_pic (logging finalized CUs+coeffs for Stage 3) */
                 *state = state_lcu;
                 clear_scu_region(rec_pic, x0, y0, lcu_size, lcu_size);
 
@@ -8153,6 +11327,7 @@ fn encode_single_patch(
                     &arena.cur_plan,
                     &arena.isc_pool,
                     &mut cursor,
+                    save_plan.as_deref_mut(),
                 );
                 if ph.picture_isc_os_enable_flag != 0 {
                     let iw = lcu_size.min(rec_pic.coded_w.saturating_sub(x0));
@@ -8171,35 +11346,25 @@ fn encode_single_patch(
     }
 }
 
-/// Stage 3 deterministic patch emission for two-stage ESAO/ALF/EALF picture packaging.
-/// Emits exact LCU loop-filter enable flags (`CTX_ESAO_LCU_ENABLE=398`, `CTX_ALF_LCU_ENABLE=9`,
-/// disjoint from all CU/SRCC contexts) right before replaying each saved LCU `PlanRec` tree into
-/// `replay_pic` (keeping post-DBF/ESAO/ALF `rec_pic` intact for MD5 and DPB).
+/// Stage 3 deterministic patch emission for two-stage ESAO/CCSAO/ALF/EALF picture packaging.
+/// P0-4: Zero-recompute CABAC-only replay — emits exact LCU loop-filter enable flags
+/// (`CTX_ESAO_LCU_ENABLE=398`, `CTX_CCSAO_LCU_ENABLE=399`, `CTX_ALF_LCU_ENABLE=9`, disjoint from
+/// all CU/SRCC contexts) right before replaying each saved LCU `PlanRec` + `CommittedCuLog`
+/// tree without re-running MC, Intra pred, transforms, quantization/RDOQ, or pixel writes.
 #[allow(clippy::too_many_arguments)]
 fn replay_single_patch_with_lf(
     sqh: &Avs3Sqh,
-    dpb: &Dpb,
     ph: &Avs3PicHdr,
     pht: &Avs3PatchHdr,
-    orig_pic: &Avs3Pic,
     patch_id: u16,
-    lambda_sse: f64,
-    lambda_sad: f64,
-    params: PresetParams,
-    rdoq_enable: bool,
-    is_placebo: bool,
     plan_buf: &PatchPlanBuf,
     bs: &mut Bitstream,
     ae_real: &mut MaecEncoder,
     state: &mut TreeState,
-    scratch: &mut EncScratch,
     replay_pic: &mut Avs3Pic,
 ) {
     let lcu_size = sqh.lcu_size;
     write_patch_hdr(bs, sqh, ph, pht);
-    if replay_pic.bit_depth == 8 && replay_pic.y_buf_u8.len() == replay_pic.y_buf.len() {
-        replay_pic.y_u8_valid = true;
-    }
 
     ae_real.reset(ph.pic_type);
     state.next_cu_id = (patch_id as u32) << 20;
@@ -8209,34 +11374,12 @@ fn replay_single_patch_with_lf(
     let total_lcus = pht.lcu_w * pht.lcu_h;
     let mut lcu_done = 0usize;
 
-    let fw = FrameWork {
-        sqh,
-        dpb,
-        ph,
-        pht,
-        orig_pic,
-        patch_id,
-        lambda_sse,
-        lambda_sad,
-        params,
-        rdoq_enable,
-        is_placebo,
-        pir_force_intra: false,
-        pir_max_ref_x: None,
-        rc_lcu_qp_off: 0,
-        cutree_qp_map: None,
-        cutree_bw: 0,
-    };
-
     for ly in pht.lcu_y..(pht.lcu_y + pht.lcu_h) {
-        state.hmvp.reset(sqh.num_of_hmvp_cand as usize);
-        state.intra_hmvp.reset(sqh.num_of_intra_hmvp_cand as usize);
-
         for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
             let x0 = lx * lcu_size;
             let y0 = ly * lcu_size;
             let lcu_idx = ly * sqh.pic_width_in_lcu + lx;
-            let (start, _len) = plan_buf.lcu_ranges[lcu_done];
+            let (rec_start, cu_start) = plan_buf.lcu_ranges[lcu_done];
 
             lcu_done += 1;
             let is_last_lcu = lcu_done == total_lcus;
@@ -8254,12 +11397,15 @@ fn replay_single_patch_with_lf(
             );
             cabac_encode_lcu_loop_filter_flags(ae_real, sqh, ph, lcu_idx);
 
-            let mut cursor = start;
-            replay_tree_node(
-                &fw,
+            let mut rec_cursor = rec_start;
+            let mut cu_cursor = cu_start;
+            replay_tree_node_cabac_only(
+                sqh,
+                ph,
+                pht,
+                patch_id,
                 ae_real,
                 state,
-                scratch,
                 replay_pic,
                 x0,
                 y0,
@@ -8269,9 +11415,9 @@ fn replay_single_patch_with_lf(
                 true,
                 TreeComp::LumaChroma,
                 ConsPred::None,
-                &plan_buf.recs,
-                &plan_buf.isc_parts,
-                &mut cursor,
+                plan_buf,
+                &mut rec_cursor,
+                &mut cu_cursor,
             );
 
             cabac_encode_lcu_end(ae_real, is_last_lcu);
@@ -8290,95 +11436,118 @@ impl EncCore {
     #[allow(clippy::too_many_arguments)]
     fn encode_frame<F: FnMut(usize, &[u8])>(
         &mut self,
-        orig_pic: &Avs3Pic,
+        orig_pic: &Arc<Avs3Pic>,
         pic_type: PicType,
         doi: i32,
         poi: i32,
         temporal_id: u8,
+        leaf_tid: u8,
         qp: i32,
         lookahead_cplx: Option<f64>,
-        cutree_qp_map: Option<&[i8]>,
+        cutree_qp_map: Option<&Arc<Vec<i8>>>,
         cutree_bw: usize,
         out_buf: &mut Vec<u8>,
         mut on_patch: F,
     ) -> Result<EncStat, String> {
         /* Frame-level CBR/CRF/BBV QP selection (no-op in CQP mode) */
-        let eff_qp = self
-            .rc
+        let eff_qp = Arc::get_mut(&mut self.rc)
+            .expect("unique rc")
             .choose_frame_qp_with_cplx(pic_type, temporal_id, qp, lookahead_cplx);
 
         /* Prepare Picture Header */
-        let mut ph = pic_hdr_init(&self.sqh, &self.cfg, pic_type, doi, poi, eff_qp);
-        ph.temporal_id = temporal_id;
+        let mut ph_raw = pic_hdr_init(&self.sqh, &self.cfg, pic_type, doi, poi, eff_qp);
+        ph_raw.temporal_id = temporal_id;
 
         /* Build RPL0 / RPL1 before updating DPB (respecting preset max_refs_l0 / l1) */
         match pic_type {
             PicType::P => {
                 let dpb_cap = self.sqh.max_dpb_size.saturating_sub(1).max(1);
                 let max_refs = self.params.max_refs_l0.max(1).min(dpb_cap).min(4);
-                ph.rpl[0] = dpb_build_rpl_ldp(&self.dpb, doi, poi, max_refs);
-                ph.num_ref_active[0] = self
+                ph_raw.rpl[0] = dpb_build_rpl_ldp(&self.dpb, doi, poi, max_refs);
+                ph_raw.num_ref_active[0] = self
                     .params
                     .max_refs_l0
                     .max(1)
-                    .min(ph.rpl[0].num_ref_pic)
+                    .min(ph_raw.rpl[0].num_ref_pic)
                     .max(1);
-                ph.num_ref_active[1] = 0;
-                ph.num_ref_active_override_flag = u8::from(
-                    ph.num_ref_active[0] != (self.sqh.num_ref_default_active_minus1[0] + 1),
+                ph_raw.num_ref_active[1] = 0;
+                ph_raw.num_ref_active_override_flag = u8::from(
+                    ph_raw.num_ref_active[0] != (self.sqh.num_ref_default_active_minus1[0] + 1),
                 );
-                ph.num_ref_active_minus1[0] = ph.num_ref_active[0] - 1;
-                ph.num_ref_active_minus1[1] = 0;
+                ph_raw.num_ref_active_minus1[0] = ph_raw.num_ref_active[0] - 1;
+                ph_raw.num_ref_active_minus1[1] = 0;
             }
             PicType::B => {
-                let dpb_cap = self.sqh.max_dpb_size.saturating_sub(1).max(1);
-                let max_refs = self
-                    .params
-                    .max_refs_l0
-                    .max(self.params.max_refs_l1)
-                    .max(2)
-                    .min(dpb_cap)
-                    .min(4);
-                let (rpl0, rpl1) = dpb_build_rpl_rab(&self.dpb, doi, poi, max_refs);
-                ph.rpl[0] = rpl0;
-                ph.rpl[1] = rpl1;
-                ph.num_ref_active[0] = self
-                    .params
-                    .max_refs_l0
-                    .max(1)
-                    .min(ph.rpl[0].num_ref_pic)
-                    .max(1);
-                ph.num_ref_active[1] = self
-                    .params
-                    .max_refs_l1
-                    .max(1)
-                    .min(ph.rpl[1].num_ref_pic)
-                    .max(1);
+                if leaf_tid < 255 {
+                    let (rpl0, rpl1, act0, act1) = build_rpl_rab_hierarchical(
+                        &self.dpb,
+                        doi,
+                        poi,
+                        temporal_id,
+                        leaf_tid,
+                        self.params.max_refs_l0,
+                        self.params.max_refs_l1,
+                        &[],
+                    );
+                    ph_raw.rpl[0] = rpl0;
+                    ph_raw.rpl[1] = rpl1;
+                    ph_raw.num_ref_active[0] = act0;
+                    ph_raw.num_ref_active[1] = act1;
+                } else {
+                    let dpb_cap = self.sqh.max_dpb_size.saturating_sub(1).max(1);
+                    let max_refs = self
+                        .params
+                        .max_refs_l0
+                        .max(self.params.max_refs_l1)
+                        .max(2)
+                        .min(dpb_cap)
+                        .min(4);
+                    let (rpl0, rpl1) = dpb_build_rpl_rab(&self.dpb, doi, poi, max_refs);
+                    ph_raw.rpl[0] = rpl0;
+                    ph_raw.rpl[1] = rpl1;
+                    ph_raw.num_ref_active[0] = self
+                        .params
+                        .max_refs_l0
+                        .max(1)
+                        .min(ph_raw.rpl[0].num_ref_pic)
+                        .max(1);
+                    ph_raw.num_ref_active[1] = self
+                        .params
+                        .max_refs_l1
+                        .max(1)
+                        .min(ph_raw.rpl[1].num_ref_pic)
+                        .max(1);
+                }
                 let def0 = self.sqh.num_ref_default_active_minus1[0] + 1;
                 let def1 = self.sqh.num_ref_default_active_minus1[1] + 1;
-                ph.num_ref_active_override_flag =
-                    u8::from(ph.num_ref_active[0] != def0 || ph.num_ref_active[1] != def1);
-                ph.num_ref_active_minus1[0] = ph.num_ref_active[0] - 1;
-                ph.num_ref_active_minus1[1] = ph.num_ref_active[1] - 1;
+                ph_raw.num_ref_active_override_flag =
+                    u8::from(ph_raw.num_ref_active[0] != def0 || ph_raw.num_ref_active[1] != def1);
+                ph_raw.num_ref_active_minus1[0] = ph_raw.num_ref_active[0] - 1;
+                ph_raw.num_ref_active_minus1[1] = ph_raw.num_ref_active[1] - 1;
             }
             PicType::I => {
-                ph.num_ref_active = [0, 0];
+                ph_raw.num_ref_active = [0, 0];
             }
         }
 
         /* Section 9.2.2, 9.2.4, 9.2.5: Update DPB & construct ref_list[0/1] */
-        dpb_update_before_pic(&mut self.dpb, &ph);
+        let (slot_idx, mut rec_pic_raw) = {
+            let dpb_m = Arc::get_mut(&mut self.dpb).expect("unique dpb");
+            dpb_update_before_pic(dpb_m, &ph_raw);
+            dpb_take_free_slot(dpb_m, &self.sqh)
+                .ok_or_else(|| "DPB has no free picture slot".to_string())?
+        };
+        rec_pic_raw.doi = doi;
+        rec_pic_raw.doi_mod = ph_raw.decode_order_index as i32;
+        rec_pic_raw.poi = poi;
+        rec_pic_raw.temporal_id = temporal_id;
+        rec_pic_raw.pic_type = pic_type;
+        rec_pic_raw.qp = ph_raw.picture_qp as i32;
+        rec_pic_raw.cu_delta_qp_flag = ph_raw.cu_delta_qp_flag;
+        rec_pic_raw.patch_id.fill(u16::MAX);
 
-        /* Take free reconstructed picture slot out of DPB */
-        let (slot_idx, mut rec_pic) = dpb_take_free_slot(&mut self.dpb, &self.sqh)
-            .ok_or_else(|| "DPB has no free picture slot".to_string())?;
-        rec_pic.doi = doi;
-        rec_pic.doi_mod = ph.decode_order_index as i32;
-        rec_pic.poi = poi;
-        rec_pic.temporal_id = temporal_id;
-        rec_pic.pic_type = pic_type;
-        rec_pic.qp = ph.picture_qp as i32;
-        rec_pic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
+        let mut rec_arc = Arc::new(rec_pic_raw);
+        let mut ph_arc = Arc::new(ph_raw);
 
         /* Periodic Intra Refresh rolling LCU column index on P-frames */
         let pir_refresh_col = if self.cfg.intra_refresh && pic_type == PicType::P && doi > 0 {
@@ -8401,7 +11570,10 @@ impl EncCore {
         }
         let sqh_prefix_bytes = self.bs.byte_count();
         if use_bbv_delay {
-            ph.bbv_delay = self.rc.compute_bbv_delay(sqh_prefix_bytes);
+            let bbv_d = Arc::get_mut(&mut self.rc)
+                .expect("unique rc")
+                .compute_bbv_delay(sqh_prefix_bytes);
+            Arc::get_mut(&mut ph_arc).expect("unique ph").bbv_delay = bbv_d;
         }
 
         let mut after_pic_hdr_len = 0usize;
@@ -8423,324 +11595,388 @@ impl EncCore {
                 if emit_sqh {
                     write_sqh(&mut self.bs, &self.sqh);
                 }
-                rec_pic.clear_maps();
-                rec_pic.patch_id.fill(u16::MAX);
-                ph.esao = EsaoPicParam::default();
-                ph.ccsao = CcsaoPicParam::default();
-                ph.alf = AlfPicParam::default();
-                ph.alf.is_ealf = self.sqh.ealf_enable_flag != 0;
-                ph.alf.luma_filter_num = 1;
-                ph.picture_alf_enable_flag = [0; 3];
+                {
+                    let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                    rec_m.clear_maps();
+                    rec_m.patch_id.fill(u16::MAX);
+                }
+                {
+                    let ph_m = Arc::get_mut(&mut ph_arc).expect("unique ph");
+                    ph_m.esao = EsaoPicParam::default();
+                    ph_m.ccsao = CcsaoPicParam::default();
+                    ph_m.alf = AlfPicParam::default();
+                    ph_m.alf.is_ealf = self.sqh.ealf_enable_flag != 0;
+                    ph_m.alf.luma_filter_num = 1;
+                    ph_m.picture_alf_enable_flag = [0; 3];
+                }
             }
-            rec_pic.qp = ph.picture_qp as i32;
-            rec_pic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
-            let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, pic_type);
+            {
+                let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                rec_m.qp = ph_arc.picture_qp as i32;
+                rec_m.cu_delta_qp_flag = ph_arc.cu_delta_qp_flag;
+            }
+            let lambda_sse = calc_lambda_sse(ph_arc.picture_qp as i32, pic_type);
             let lambda_sad = lambda_sse.sqrt();
-            let rdoq_enable = self.cfg.rdoq_enable && (!self.params.single_pass_commit || two_stage_lf);
+            let rdoq_mode = if self.params.single_pass_commit && !two_stage_lf {
+                RdoqMode::Off
+            } else {
+                self.params.resolve_rdoq_mode(self.cfg.rdoq_enable)
+            };
 
             if !two_stage_lf {
-                /* Direct zero-overhead path (ESAO & ALF/EALF disabled) */
+                /* Direct zero-overhead path (ESAO, CCSAO & ALF/EALF disabled) */
                 if pic_type == PicType::I {
-                    write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                    write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph_arc);
                 } else {
-                    write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                    write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph_arc);
                 }
                 after_pic_hdr_len = self.bs.byte_count();
                 patch_ranges.clear();
 
-                if num_patches <= 1 || self.eff_threads <= 1 {
+                if num_patches <= 1 || self.pool.is_none() {
+                    let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                    let ct_slice = cutree_qp_map.map(|v| v.as_slice());
                     for p in 0..num_patches {
-                        let pht = patch_hdr_init(&self.sqh, &ph, p);
+                        let pht = patch_hdr_init(&self.sqh, &ph_arc, p);
                         let p_start = self.bs.byte_count();
                         encode_single_patch(
                             &self.sqh,
                             &self.dpb,
-                            &ph,
+                            &ph_arc,
                             &pht,
                             orig_pic,
                             p as u16,
                             lambda_sse,
                             lambda_sad,
                             self.params,
-                            rdoq_enable,
+                            rdoq_mode,
                             self.is_placebo,
                             pir_refresh_col,
                             &self.rc,
-                            cutree_qp_map,
+                            ct_slice,
                             cutree_bw,
                             &mut self.bs,
-                            &mut self.ae_real,
-                            &mut self.ae_rdo,
-                            &mut self.state,
-                            &mut self.arena,
-                            &mut self.scratch,
-                            &mut rec_pic,
+                            &mut self.main_ws.ae_real,
+                            &mut self.main_ws.ae_rdo,
+                            &mut self.main_ws.state,
+                            &mut self.main_ws.arena,
+                            &mut self.main_ws.scratch,
+                            rec_m,
                             None,
                         );
                         let p_end = self.bs.byte_count();
                         patch_ranges.push((p_start, p_end));
                     }
                 } else {
-                    let num_workers = self.eff_threads.min(num_patches);
-                    while self.workers.len() < num_workers {
-                        self.workers.push(PatchWorker::new(&self.sqh));
+                    {
+                        let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+                        while po.len() < num_patches {
+                            po.push(Mutex::new(CompactPatchResult::default()));
+                        }
                     }
-                    let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
-                        .map(|p| patch_hdr_init(&self.sqh, &ph, p))
-                        .collect();
-
-                    let sqh_ref = &self.sqh;
-                    let dpb_ref = &self.dpb;
-                    let ph_ref = &ph;
-                    let patch_hdrs_ref = &patch_hdrs;
-                    let rc_ref = &self.rc;
+                    let patch_hdrs = Arc::new(
+                        (0..num_patches)
+                            .map(|p| patch_hdr_init(&self.sqh, &ph_arc, p))
+                            .collect::<Vec<_>>(),
+                    );
+                    let sqh_c = Arc::clone(&self.sqh);
+                    let dpb_c = Arc::clone(&self.dpb);
+                    let ph_c = Arc::clone(&ph_arc);
+                    let patch_hdrs_c = Arc::clone(&patch_hdrs);
+                    let orig_c = Arc::clone(orig_pic);
+                    let rc_c = Arc::clone(&self.rc);
+                    let ct_c = cutree_qp_map.map(Arc::clone);
+                    let patch_out_c = Arc::clone(&self.patch_out);
                     let params = self.params;
                     let is_placebo = self.is_placebo;
 
-                    std::thread::scope(|scope| {
-                        for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
-                            worker.rec_pic.doi = doi;
-                            worker.rec_pic.doi_mod = ph_ref.decode_order_index as i32;
-                            worker.rec_pic.poi = poi;
-                            worker.rec_pic.temporal_id = temporal_id;
-                            worker.rec_pic.pic_type = pic_type;
-                            worker.rec_pic.qp = ph_ref.picture_qp as i32;
-                            worker.rec_pic.cu_delta_qp_flag = ph_ref.cu_delta_qp_flag;
-                            worker.rec_pic.coded_flag.fill(0);
-                            worker.rec_pic.patch_id.fill(u16::MAX);
+                    self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                        &mut self.main_ws,
+                        num_patches,
+                        move |ws, p| {
+                            let pht = &patch_hdrs_c[p];
+                            ws.init_rec_pic(&sqh_c);
+                            let ws_rec = ws.rec_pic.as_mut().unwrap();
+                            ws_rec.doi = ph_c.doi;
+                            ws_rec.doi_mod = ph_c.decode_order_index as i32;
+                            ws_rec.poi = ph_c.poi;
+                            ws_rec.temporal_id = ph_c.temporal_id;
+                            ws_rec.pic_type = ph_c.pic_type;
+                            ws_rec.qp = ph_c.picture_qp as i32;
+                            ws_rec.cu_delta_qp_flag = ph_c.cu_delta_qp_flag;
+                            ws.bs.reset();
 
-                            scope.spawn(move || {
-                                let mut p = wid;
-                                let mut slot = 0usize;
-                                while p < num_patches {
-                                    if slot >= worker.patch_bs.len() {
-                                        worker.patch_bs.push((p, Bitstream::with_capacity(16384)));
-                                    }
-                                    worker.patch_bs[slot].0 = p;
-                                    worker.patch_bs[slot].1.reset();
-                                    encode_single_patch(
-                                        sqh_ref,
-                                        dpb_ref,
-                                        ph_ref,
-                                        &patch_hdrs_ref[p],
-                                        orig_pic,
-                                        p as u16,
-                                        lambda_sse,
-                                        lambda_sad,
-                                        params,
-                                        rdoq_enable,
-                                        is_placebo,
-                                        pir_refresh_col,
-                                        rc_ref,
-                                        cutree_qp_map,
-                                        cutree_bw,
-                                        &mut worker.patch_bs[slot].1,
-                                        &mut worker.ae_real,
-                                        &mut worker.ae_rdo,
-                                        &mut worker.state,
-                                        &mut worker.arena,
-                                        &mut worker.scratch,
-                                        &mut worker.rec_pic,
-                                        None,
-                                    );
-                                    p += num_workers;
-                                    slot += 1;
-                                }
-                            });
-                        }
-                    });
+                            encode_single_patch(
+                                &sqh_c,
+                                &dpb_c,
+                                &ph_c,
+                                pht,
+                                &orig_c,
+                                p as u16,
+                                lambda_sse,
+                                lambda_sad,
+                                params,
+                                rdoq_mode,
+                                is_placebo,
+                                pir_refresh_col,
+                                &rc_c,
+                                ct_c.as_deref().map(|v| v.as_slice()),
+                                cutree_bw,
+                                &mut ws.bs,
+                                &mut ws.ae_real,
+                                &mut ws.ae_rdo,
+                                &mut ws.state,
+                                &mut ws.arena,
+                                &mut ws.scratch,
+                                ws_rec,
+                                None,
+                            );
 
+                            let mut out = patch_out_c[p].lock().unwrap();
+                            extract_compact_patch(ws_rec, pht, lcu_size, &mut out);
+                            out.bs_bytes.clear();
+                            out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                            drop(out);
+                            clear_patch_scu_region(ws_rec, pht, lcu_size);
+                        },
+                    );
+
+                    let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                    let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
                     for p in 0..num_patches {
-                        let wid = p % num_workers;
-                        let slot = p / num_workers;
-                        let (pid, ref pbs) = self.workers[wid].patch_bs[slot];
-                        debug_assert_eq!(pid, p);
-                        let slice = pbs.as_slice();
+                        let res = po[p].get_mut().unwrap();
                         let p_start = self.bs.byte_count();
-                        self.bs.write_raw_bytes(slice);
+                        self.bs.write_raw_bytes(&res.bs_bytes);
                         let p_end = self.bs.byte_count();
                         patch_ranges.push((p_start, p_end));
-                        copy_patch_region(
-                            &mut rec_pic,
-                            &self.workers[wid].rec_pic,
-                            &patch_hdrs[p],
-                            lcu_size,
-                        );
+                        apply_compact_patch(rec_m, res, lcu_size);
                     }
                 }
             } else {
-                /* Two-Stage Picture Packaging for ESAO + ALF/EALF:
+                /* Two-Stage Picture Packaging for ESAO + CCSAO + ALF/EALF:
                  * Stage 1: Encode all patches (saving per-LCU PlanRecs) & merge rec_pic
-                 * Stage 1.5/2: Run DBF -> ESAO -> ALF/EALF on rec_pic & populate ph.{esao,alf}
-                 * Stage 3: Emit PicHdr with final LF params + replay patches with LCU LF flags */
-                let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
-                    .map(|p| patch_hdr_init(&self.sqh, &ph, p))
-                    .collect();
+                 * Stage 1.5/2: Run parallel DBF -> ESAO -> CCSAO -> ALF/EALF & populate ph
+                 * Stage 3: Emit PicHdr with final LF params + parallel CABAC-only patch replay */
+                let patch_hdrs = Arc::new(
+                    (0..num_patches)
+                        .map(|p| patch_hdr_init(&self.sqh, &ph_arc, p))
+                        .collect::<Vec<_>>(),
+                );
 
-                if num_patches <= 1 || self.eff_threads <= 1 {
+                if num_patches <= 1 || self.pool.is_none() {
                     while self.st_patch_plans.len() < num_patches {
                         self.st_patch_plans.push(PatchPlanBuf::default());
                     }
+                    let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                    let ct_slice = cutree_qp_map.map(|v| v.as_slice());
                     for p in 0..num_patches {
                         encode_single_patch(
                             &self.sqh,
                             &self.dpb,
-                            &ph,
+                            &ph_arc,
                             &patch_hdrs[p],
                             orig_pic,
                             p as u16,
                             lambda_sse,
                             lambda_sad,
                             self.params,
-                            rdoq_enable,
+                            rdoq_mode,
                             self.is_placebo,
                             pir_refresh_col,
                             &self.rc,
-                            cutree_qp_map,
+                            ct_slice,
                             cutree_bw,
                             &mut self.bs,
-                            &mut self.ae_real,
-                            &mut self.ae_rdo,
-                            &mut self.state,
-                            &mut self.arena,
-                            &mut self.scratch,
-                            &mut rec_pic,
+                            &mut self.main_ws.ae_real,
+                            &mut self.main_ws.ae_rdo,
+                            &mut self.main_ws.state,
+                            &mut self.main_ws.arena,
+                            &mut self.main_ws.scratch,
+                            rec_m,
                             Some(&mut self.st_patch_plans[p]),
                         );
                     }
                 } else {
-                    let num_workers = self.eff_threads.min(num_patches);
-                    while self.workers.len() < num_workers {
-                        self.workers.push(PatchWorker::new(&self.sqh));
+                    {
+                        let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+                        while po.len() < num_patches {
+                            po.push(Mutex::new(CompactPatchResult::default()));
+                        }
                     }
-                    let sqh_ref = &self.sqh;
-                    let dpb_ref = &self.dpb;
-                    let ph_ref = &ph;
-                    let patch_hdrs_ref = &patch_hdrs;
-                    let rc_ref = &self.rc;
+                    let sqh_c = Arc::clone(&self.sqh);
+                    let dpb_c = Arc::clone(&self.dpb);
+                    let ph_c = Arc::clone(&ph_arc);
+                    let patch_hdrs_c = Arc::clone(&patch_hdrs);
+                    let orig_c = Arc::clone(orig_pic);
+                    let rc_c = Arc::clone(&self.rc);
+                    let ct_c = cutree_qp_map.map(Arc::clone);
+                    let patch_out_c = Arc::clone(&self.patch_out);
                     let params = self.params;
                     let is_placebo = self.is_placebo;
 
-                    std::thread::scope(|scope| {
-                        for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
-                            worker.rec_pic.doi = doi;
-                            worker.rec_pic.doi_mod = ph_ref.decode_order_index as i32;
-                            worker.rec_pic.poi = poi;
-                            worker.rec_pic.temporal_id = temporal_id;
-                            worker.rec_pic.pic_type = pic_type;
-                            worker.rec_pic.qp = ph_ref.picture_qp as i32;
-                            worker.rec_pic.cu_delta_qp_flag = ph_ref.cu_delta_qp_flag;
-                            worker.rec_pic.coded_flag.fill(0);
-                            worker.rec_pic.patch_id.fill(u16::MAX);
+                    self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                        &mut self.main_ws,
+                        num_patches,
+                        move |ws, p| {
+                            let pht = &patch_hdrs_c[p];
+                            ws.init_rec_pic(&sqh_c);
+                            let ws_rec = ws.rec_pic.as_mut().unwrap();
+                            ws_rec.doi = ph_c.doi;
+                            ws_rec.doi_mod = ph_c.decode_order_index as i32;
+                            ws_rec.poi = ph_c.poi;
+                            ws_rec.temporal_id = ph_c.temporal_id;
+                            ws_rec.pic_type = ph_c.pic_type;
+                            ws_rec.qp = ph_c.picture_qp as i32;
+                            ws_rec.cu_delta_qp_flag = ph_c.cu_delta_qp_flag;
 
-                            scope.spawn(move || {
-                                let mut p = wid;
-                                let mut slot = 0usize;
-                                while p < num_patches {
-                                    if slot >= worker.patch_bs.len() {
-                                        worker.patch_bs.push((p, Bitstream::with_capacity(16384)));
-                                    }
-                                    if slot >= worker.patch_plans.len() {
-                                        worker.patch_plans.push((p, PatchPlanBuf::default()));
-                                    }
-                                    worker.patch_bs[slot].0 = p;
-                                    worker.patch_plans[slot].0 = p;
-                                    encode_single_patch(
-                                        sqh_ref,
-                                        dpb_ref,
-                                        ph_ref,
-                                        &patch_hdrs_ref[p],
-                                        orig_pic,
-                                        p as u16,
-                                        lambda_sse,
-                                        lambda_sad,
-                                        params,
-                                        rdoq_enable,
-                                        is_placebo,
-                                        pir_refresh_col,
-                                        rc_ref,
-                                        cutree_qp_map,
-                                        cutree_bw,
-                                        &mut worker.patch_bs[slot].1,
-                                        &mut worker.ae_real,
-                                        &mut worker.ae_rdo,
-                                        &mut worker.state,
-                                        &mut worker.arena,
-                                        &mut worker.scratch,
-                                        &mut worker.rec_pic,
-                                        Some(&mut worker.patch_plans[slot].1),
-                                    );
-                                    p += num_workers;
-                                    slot += 1;
-                                }
-                            });
-                        }
-                    });
+                            encode_single_patch(
+                                &sqh_c,
+                                &dpb_c,
+                                &ph_c,
+                                pht,
+                                &orig_c,
+                                p as u16,
+                                lambda_sse,
+                                lambda_sad,
+                                params,
+                                rdoq_mode,
+                                is_placebo,
+                                pir_refresh_col,
+                                &rc_c,
+                                ct_c.as_deref().map(|v| v.as_slice()),
+                                cutree_bw,
+                                &mut ws.bs,
+                                &mut ws.ae_real,
+                                &mut ws.ae_rdo,
+                                &mut ws.state,
+                                &mut ws.arena,
+                                &mut ws.scratch,
+                                ws_rec,
+                                Some(&mut ws.plan_buf),
+                            );
 
+                            let mut out = patch_out_c[p].lock().unwrap();
+                            extract_compact_patch(ws_rec, pht, lcu_size, &mut out);
+                            std::mem::swap(&mut out.plan_buf, &mut ws.plan_buf);
+                            drop(out);
+                            clear_patch_scu_region(ws_rec, pht, lcu_size);
+                        },
+                    );
+
+                    let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                    let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
                     for p in 0..num_patches {
-                        let wid = p % num_workers;
-                        copy_patch_region(
-                            &mut rec_pic,
-                            &self.workers[wid].rec_pic,
-                            &patch_hdrs[p],
-                            lcu_size,
-                        );
+                        let res = po[p].get_mut().unwrap();
+                        apply_compact_patch(rec_m, res, lcu_size);
                     }
                 }
 
-                /* Stage 1.5: In-Loop Deblocking Filter (Sec 9.10) */
-                deblock_pic(&mut rec_pic, &self.sqh, &ph, Some(&self.dpb));
+                /* Stage 1.5: Parallel 2-Pass In-Loop Deblocking Filter (Sec 9.10) */
+                deblock_pic_with_pool(
+                    self.pool.as_ref(),
+                    self.eff_threads,
+                    &mut rec_arc,
+                    &self.sqh,
+                    &ph_arc,
+                    Some(&self.dpb),
+                    &mut self.dbf_bands,
+                );
 
                 /* Stage 2: Solve & Apply ESAO (Sec 9.11.2) -> CCSAO (Sec 9.11.3) -> ALF/EALF (Sec 9.12) */
-                if self.sqh.ccsao_enable_flag != 0 {
-                    let dbf_pic = self.ccsao_dbf_pic.get_or_insert_with(|| {
-                        Avs3Pic::new(
-                            self.sqh.horizontal_size as usize,
-                            self.sqh.vertical_size as usize,
-                            self.sqh.lcu_size,
-                            self.sqh.bit_depth,
-                            false,
-                        )
-                    });
-                    dbf_pic.y_buf.copy_from_slice(&rec_pic.y_buf);
-                    dbf_pic.u_buf.copy_from_slice(&rec_pic.u_buf);
-                    dbf_pic.v_buf.copy_from_slice(&rec_pic.v_buf);
-                }
-                if self.sqh.esao_enable_flag != 0 {
-                    esao_encode_picture(orig_pic, &mut rec_pic, &self.sqh, &mut ph, lambda_sse);
-                }
-                if self.sqh.ccsao_enable_flag != 0 {
-                    let dbf_ref = self
-                        .ccsao_dbf_pic
-                        .as_ref()
-                        .expect("ccsao_dbf_pic snapshot initialized");
-                    ccsao_encode_picture(
-                        orig_pic,
-                        dbf_ref,
-                        &mut rec_pic,
-                        &self.sqh,
-                        &mut ph,
-                        lambda_sse,
-                    );
-                }
-                if self.sqh.alf_enable_flag != 0 {
-                    alf_encode_picture(orig_pic, &mut rec_pic, &self.sqh, &mut ph, lambda_sse);
+                {
+                    let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
+                    let ph_m = Arc::get_mut(&mut ph_arc).expect("unique ph");
+                    if self.sqh.ccsao_enable_flag != 0 {
+                        let dbf_pic = self.ccsao_dbf_pic.get_or_insert_with(|| {
+                            Avs3Pic::new(
+                                self.sqh.horizontal_size as usize,
+                                self.sqh.vertical_size as usize,
+                                self.sqh.lcu_size,
+                                self.sqh.bit_depth,
+                                false,
+                            )
+                        });
+                        dbf_pic.y_buf.copy_from_slice(&rec_m.y_buf);
+                        dbf_pic.u_buf.copy_from_slice(&rec_m.u_buf);
+                        dbf_pic.v_buf.copy_from_slice(&rec_m.v_buf);
+                    }
+                    if let Some(ref pool) = self.pool {
+                        let par_for = |count: usize, f: Arc<dyn Fn(usize) + Send + Sync + 'static>| {
+                            pool.parallel_for(count, f);
+                        };
+                        if self.sqh.esao_enable_flag != 0 {
+                            esao_encode_picture_par(
+                                orig_pic,
+                                rec_m,
+                                &self.sqh,
+                                ph_m,
+                                lambda_sse,
+                                &par_for,
+                            );
+                        }
+                        if self.sqh.ccsao_enable_flag != 0 {
+                            let dbf_ref = self
+                                .ccsao_dbf_pic
+                                .as_ref()
+                                .expect("ccsao_dbf_pic snapshot initialized");
+                            ccsao_encode_picture_par(
+                                orig_pic,
+                                dbf_ref,
+                                rec_m,
+                                &self.sqh,
+                                ph_m,
+                                lambda_sse,
+                                &par_for,
+                            );
+                        }
+                        if self.sqh.alf_enable_flag != 0 {
+                            alf_encode_picture_par(
+                                orig_pic,
+                                rec_m,
+                                &self.sqh,
+                                ph_m,
+                                lambda_sse,
+                                &par_for,
+                            );
+                        }
+                    } else {
+                        if self.sqh.esao_enable_flag != 0 {
+                            esao_encode_picture(orig_pic, rec_m, &self.sqh, ph_m, lambda_sse);
+                        }
+                        if self.sqh.ccsao_enable_flag != 0 {
+                            let dbf_ref = self
+                                .ccsao_dbf_pic
+                                .as_ref()
+                                .expect("ccsao_dbf_pic snapshot initialized");
+                            ccsao_encode_picture(
+                                orig_pic,
+                                dbf_ref,
+                                rec_m,
+                                &self.sqh,
+                                ph_m,
+                                lambda_sse,
+                            );
+                        }
+                        if self.sqh.alf_enable_flag != 0 {
+                            alf_encode_picture(orig_pic, rec_m, &self.sqh, ph_m, lambda_sse);
+                        }
+                    }
                 }
 
-                /* Stage 3: Emit Final PicHdr (with solved ESAO/ALF params) + Patch Replay */
+                /* Stage 3: Emit Final PicHdr (with solved ESAO/CCSAO/ALF params) + Patch Replay */
                 self.bs.reset();
                 if emit_sqh {
                     write_sqh(&mut self.bs, &self.sqh);
                 }
                 if pic_type == PicType::I {
-                    write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                    write_intra_pic_hdr(&mut self.bs, &self.sqh, &ph_arc);
                 } else {
-                    write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph);
+                    write_inter_pic_hdr(&mut self.bs, &self.sqh, &ph_arc);
                 }
                 after_pic_hdr_len = self.bs.byte_count();
                 patch_ranges.clear();
 
-                if num_patches <= 1 || self.eff_threads <= 1 {
+                if num_patches <= 1 || self.pool.is_none() {
                     let replay_pic = self.replay_pic.get_or_insert_with(|| {
                         Avs3Pic::new(
                             self.sqh.horizontal_size as usize,
@@ -8751,12 +11987,12 @@ impl EncCore {
                         )
                     });
                     replay_pic.doi = doi;
-                    replay_pic.doi_mod = ph.decode_order_index as i32;
+                    replay_pic.doi_mod = ph_arc.decode_order_index as i32;
                     replay_pic.poi = poi;
                     replay_pic.temporal_id = temporal_id;
                     replay_pic.pic_type = pic_type;
-                    replay_pic.qp = ph.picture_qp as i32;
-                    replay_pic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
+                    replay_pic.qp = ph_arc.picture_qp as i32;
+                    replay_pic.cu_delta_qp_flag = ph_arc.cu_delta_qp_flag;
                     replay_pic.clear_maps();
                     replay_pic.patch_id.fill(u16::MAX);
 
@@ -8764,81 +12000,69 @@ impl EncCore {
                         let p_start = self.bs.byte_count();
                         replay_single_patch_with_lf(
                             &self.sqh,
-                            &self.dpb,
-                            &ph,
+                            &ph_arc,
                             &patch_hdrs[p],
-                            orig_pic,
                             p as u16,
-                            lambda_sse,
-                            lambda_sad,
-                            self.params,
-                            rdoq_enable,
-                            self.is_placebo,
                             &self.st_patch_plans[p],
                             &mut self.bs,
-                            &mut self.ae_real,
-                            &mut self.state,
-                            &mut self.scratch,
+                            &mut self.main_ws.ae_real,
+                            &mut self.main_ws.state,
                             replay_pic,
                         );
                         let p_end = self.bs.byte_count();
                         patch_ranges.push((p_start, p_end));
                     }
                 } else {
-                    let num_workers = self.eff_threads.min(num_patches);
-                    let sqh_ref = &self.sqh;
-                    let dpb_ref = &self.dpb;
-                    let ph_ref = &ph;
-                    let patch_hdrs_ref = &patch_hdrs;
-                    let params = self.params;
-                    let is_placebo = self.is_placebo;
+                    let sqh_c = Arc::clone(&self.sqh);
+                    let ph_c = Arc::clone(&ph_arc);
+                    let patch_hdrs_c = Arc::clone(&patch_hdrs);
+                    let patch_out_c = Arc::clone(&self.patch_out);
 
-                    std::thread::scope(|scope| {
-                        for (wid, worker) in self.workers[..num_workers].iter_mut().enumerate() {
-                            worker.rec_pic.clear_maps();
-                            worker.rec_pic.patch_id.fill(u16::MAX);
+                    self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                        &mut self.main_ws,
+                        num_patches,
+                        move |ws, p| {
+                            {
+                                let mut out = patch_out_c[p].lock().unwrap();
+                                std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
+                            }
+                            let pht = &patch_hdrs_c[p];
+                            ws.init_rec_pic(&sqh_c);
+                            let ws_rec = ws.rec_pic.as_mut().unwrap();
+                            ws_rec.doi = ph_c.doi;
+                            ws_rec.doi_mod = ph_c.decode_order_index as i32;
+                            ws_rec.poi = ph_c.poi;
+                            ws_rec.temporal_id = ph_c.temporal_id;
+                            ws_rec.pic_type = ph_c.pic_type;
+                            ws_rec.qp = ph_c.picture_qp as i32;
+                            ws_rec.cu_delta_qp_flag = ph_c.cu_delta_qp_flag;
+                            ws.bs.reset();
 
-                            scope.spawn(move || {
-                                let mut p = wid;
-                                let mut slot = 0usize;
-                                while p < num_patches {
-                                    debug_assert_eq!(worker.patch_plans[slot].0, p);
-                                    worker.patch_bs[slot].0 = p;
-                                    worker.patch_bs[slot].1.reset();
-                                    replay_single_patch_with_lf(
-                                        sqh_ref,
-                                        dpb_ref,
-                                        ph_ref,
-                                        &patch_hdrs_ref[p],
-                                        orig_pic,
-                                        p as u16,
-                                        lambda_sse,
-                                        lambda_sad,
-                                        params,
-                                        rdoq_enable,
-                                        is_placebo,
-                                        &worker.patch_plans[slot].1,
-                                        &mut worker.patch_bs[slot].1,
-                                        &mut worker.ae_real,
-                                        &mut worker.state,
-                                        &mut worker.scratch,
-                                        &mut worker.rec_pic,
-                                    );
-                                    p += num_workers;
-                                    slot += 1;
-                                }
-                            });
-                        }
-                    });
+                            replay_single_patch_with_lf(
+                                &sqh_c,
+                                &ph_c,
+                                pht,
+                                p as u16,
+                                &ws.plan_buf,
+                                &mut ws.bs,
+                                &mut ws.ae_real,
+                                &mut ws.state,
+                                ws_rec,
+                            );
+                            clear_patch_scu_region(ws_rec, pht, lcu_size);
 
+                            let mut out = patch_out_c[p].lock().unwrap();
+                            out.bs_bytes.clear();
+                            out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                            std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
+                        },
+                    );
+
+                    let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
                     for p in 0..num_patches {
-                        let wid = p % num_workers;
-                        let slot = p / num_workers;
-                        let (pid, ref pbs) = self.workers[wid].patch_bs[slot];
-                        debug_assert_eq!(pid, p);
-                        let slice = pbs.as_slice();
+                        let res = po[p].get_mut().unwrap();
                         let p_start = self.bs.byte_count();
-                        self.bs.write_raw_bytes(slice);
+                        self.bs.write_raw_bytes(&res.bs_bytes);
                         let p_end = self.bs.byte_count();
                         patch_ranges.push((p_start, p_end));
                     }
@@ -8846,14 +12070,15 @@ impl EncCore {
             }
 
             /* Check CBR/VBV BBV underflow guard before committing */
-            if attempt + 1 < max_attempts && (ph.picture_qp as i32) < max_qp {
+            if attempt + 1 < max_attempts && (ph_arc.picture_qp as i32) < max_qp {
                 let body_bits =
                     ((self.bs.byte_count().saturating_sub(sqh_prefix_bytes + 4)) * 8) as f64;
                 let budget_bits = self.rc.current_bbv_budget_bits();
                 if body_bits > 0.88 * budget_bits {
                     let ratio = (body_bits / (budget_bits * 0.80).max(256.0)).max(1.1);
                     let bump = (8.0 * ratio.log2()).ceil().max(4.0) as i32;
-                    ph.picture_qp = clip3(0, max_qp, ph.picture_qp as i32 + bump) as u8;
+                    Arc::get_mut(&mut ph_arc).expect("unique ph").picture_qp =
+                        clip3(0, max_qp, ph_arc.picture_qp as i32 + bump) as u8;
                     continue;
                 }
             }
@@ -8870,10 +12095,21 @@ impl EncCore {
             on_patch(p, &final_raw[s..e]);
         }
 
-        /* Section 9.10: In-loop Deblocking Filter (already ran in Stage 1.5 if two_stage_lf) */
+        /* Section 9.10: Parallel 2-Pass In-loop Deblocking Filter (already ran in Stage 1.5 if two_stage_lf) */
         if !two_stage_lf {
-            deblock_pic(&mut rec_pic, &self.sqh, &ph, Some(&self.dpb));
+            deblock_pic_with_pool(
+                self.pool.as_ref(),
+                self.eff_threads,
+                &mut rec_arc,
+                &self.sqh,
+                &ph_arc,
+                Some(&self.dpb),
+                &mut self.dbf_bands,
+            );
         }
+
+        let mut rec_pic = Arc::try_unwrap(rec_arc).ok().expect("unique rec_pic");
+        let ph = Arc::try_unwrap(ph_arc).ok().expect("unique ph");
 
         /* Table 13 extension_and_user_data(1): Picture MD5 user_data (0xB2) */
         let md5_user_data = if self.cfg.emit_md5 {
@@ -8890,7 +12126,12 @@ impl EncCore {
         rec_pic.sync_y_u8();
 
         /* Insert reconstructed picture back into DPB */
-        dpb_insert_pic(&mut self.dpb, slot_idx, rec_pic, &ph);
+        dpb_insert_pic(
+            Arc::get_mut(&mut self.dpb).expect("unique dpb"),
+            slot_idx,
+            rec_pic,
+            &ph,
+        );
         self.last_coded_doi = doi;
         self.has_coded_pic = true;
 
@@ -8906,12 +12147,14 @@ impl EncCore {
 
         /* Update CBR/CRF/BBV complexity & exact Appendix C d*_n payload byte count */
         let pic_after_sc_bytes = out_buf.len().saturating_sub(sqh_prefix_bytes + 4);
-        self.rc.update_after_frame_with_sc(
-            pic_type,
-            ph.picture_qp as i32,
-            out_buf.len(),
-            pic_after_sc_bytes,
-        );
+        Arc::get_mut(&mut self.rc)
+            .expect("unique rc")
+            .update_after_frame_with_sc(
+                pic_type,
+                ph.picture_qp as i32,
+                out_buf.len(),
+                pic_after_sc_bytes,
+            );
 
         Ok(EncStat {
             has_pkt: true,
@@ -8921,6 +12164,732 @@ impl EncCore {
             poi,
             qp: ph.picture_qp as i32,
         })
+    }
+
+    /// Encode a wave of `W >= 2` mutually-independent RA-B frames (`{B1, B3}`, `{B2, B6}`,
+    /// or `{B1, B3, B5, B7}`) concurrently across `Avs3ThreadPool` while remaining **100% 0B
+    /// bit-identical** to sequential `--threads 1` encoding (even at `--patch-cols 1 --patch-rows 1`!).
+    fn encode_fpp_wave(
+        &mut self,
+        frames: &[FppFrameInput],
+        cutree_bw: usize,
+    ) -> Result<Vec<FppReadyFrame>, String> {
+        let w_len = frames.len();
+        let num_patches = self.sqh.num_patch_cols * self.sqh.num_patch_rows;
+        let lcu_size = self.sqh.lcu_size;
+        let two_stage_lf = self.sqh.esao_enable_flag != 0
+            || self.sqh.ccsao_enable_flag != 0
+            || self.sqh.alf_enable_flag != 0;
+        let rdoq_mode = if self.params.single_pass_commit && !two_stage_lf {
+            RdoqMode::Off
+        } else {
+            self.params.resolve_rdoq_mode(self.cfg.rdoq_enable)
+        };
+
+        struct FppJobFrame {
+            orig_pic: Arc<Avs3Pic>,
+            ph: Arc<Avs3PicHdr>,
+            view_dpb: Arc<Dpb>,
+            patch_hdrs: Vec<Avs3PatchHdr>,
+            lambda_sse: f64,
+            lambda_sad: f64,
+            cutree_qp_off: Option<Arc<Vec<i8>>>,
+        }
+
+        /* Step 1: Deterministic DOI-order QP selection, hierarchical RPL, and active DPB views */
+        let mut peer_keep_refs: Vec<(i32, i32)> = Vec::with_capacity(w_len);
+        let mut job_frames: Vec<FppJobFrame> = Vec::with_capacity(w_len);
+        let mut rec_pics: Vec<Avs3Pic> = Vec::with_capacity(w_len);
+
+        for f in frames {
+            let eff_qp = Arc::get_mut(&mut self.rc)
+                .expect("unique rc")
+                .choose_frame_qp_with_cplx(PicType::B, f.temporal_id, f.qp, f.lookahead_cplx);
+
+            let mut ph = pic_hdr_init(&self.sqh, &self.cfg, PicType::B, f.doi, f.poi, eff_qp);
+            ph.temporal_id = f.temporal_id;
+
+            let (rpl0, rpl1, act0, act1) = build_rpl_rab_hierarchical(
+                &self.dpb,
+                f.doi,
+                f.poi,
+                f.temporal_id,
+                f.leaf_tid,
+                self.params.max_refs_l0,
+                self.params.max_refs_l1,
+                &peer_keep_refs,
+            );
+            ph.rpl[0] = rpl0;
+            ph.rpl[1] = rpl1;
+            ph.num_ref_active[0] = act0;
+            ph.num_ref_active[1] = act1;
+            let def0 = self.sqh.num_ref_default_active_minus1[0] + 1;
+            let def1 = self.sqh.num_ref_default_active_minus1[1] + 1;
+            ph.num_ref_active_override_flag = u8::from(act0 != def0 || act1 != def1);
+            ph.num_ref_active_minus1[0] = act0 - 1;
+            ph.num_ref_active_minus1[1] = act1 - 1;
+
+            if f.temporal_id < f.leaf_tid {
+                peer_keep_refs.push((f.poi, f.doi));
+            }
+
+            let view_dpb = Arc::new(dpb_clone_active_view(&self.dpb, &ph));
+            let patch_hdrs = (0..num_patches)
+                .map(|p| patch_hdr_init(&self.sqh, &ph, p))
+                .collect();
+            let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, PicType::B);
+            let lambda_sad = lambda_sse.sqrt();
+
+            let mut rpic = self.fpp_rec_pool.pop().unwrap_or_else(|| {
+                Avs3Pic::new(
+                    self.sqh.horizontal_size as usize,
+                    self.sqh.vertical_size as usize,
+                    self.sqh.lcu_size,
+                    self.sqh.bit_depth,
+                    true,
+                )
+            });
+            rpic.clear_maps();
+            rpic.patch_id.fill(u16::MAX);
+            rpic.doi = f.doi;
+            rpic.doi_mod = ph.decode_order_index as i32;
+            rpic.poi = f.poi;
+            rpic.temporal_id = f.temporal_id;
+            rpic.pic_type = PicType::B;
+            rpic.qp = ph.picture_qp as i32;
+            rpic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
+            rec_pics.push(rpic);
+
+            job_frames.push(FppJobFrame {
+                orig_pic: Arc::clone(&f.orig_pic),
+                ph: Arc::new(ph),
+                view_dpb,
+                patch_hdrs,
+                lambda_sse,
+                lambda_sad,
+                cutree_qp_off: f.cutree_qp_off.as_ref().map(Arc::clone),
+            });
+        }
+
+        let total_jobs = w_len * num_patches;
+        {
+            let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+            while po.len() < total_jobs {
+                po.push(Mutex::new(CompactPatchResult::default()));
+            }
+        }
+
+        let jobs_arc = Arc::new(job_frames);
+
+        /* Step 2 (Stage 1): Flat parallel patch encoding across all W * num_patches jobs */
+        if num_patches == 1 {
+            /* Zero-copy 1x1 patch path: each worker encodes directly into rec_slots[k]! */
+            let rec_slots = Arc::new(rec_pics.into_iter().map(Mutex::new).collect::<Vec<_>>());
+            let sqh_c = Arc::clone(&self.sqh);
+            let jobs_c = Arc::clone(&jobs_arc);
+            let rc_c = Arc::clone(&self.rc);
+            let po_c = Arc::clone(&self.patch_out);
+            let rec_slots_c = Arc::clone(&rec_slots);
+            let params = self.params;
+            let is_placebo = self.is_placebo;
+
+            self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                &mut self.main_ws,
+                w_len,
+                move |ws, k| {
+                    let jf = &jobs_c[k];
+                    let pht = &jf.patch_hdrs[0];
+                    let mut rpic = rec_slots_c[k].lock().unwrap();
+                    ws.bs.reset();
+
+                    encode_single_patch(
+                        &sqh_c,
+                        &jf.view_dpb,
+                        &jf.ph,
+                        pht,
+                        &jf.orig_pic,
+                        0,
+                        jf.lambda_sse,
+                        jf.lambda_sad,
+                        params,
+                        rdoq_mode,
+                        is_placebo,
+                        None,
+                        &rc_c,
+                        jf.cutree_qp_off.as_deref().map(|v| v.as_slice()),
+                        cutree_bw,
+                        &mut ws.bs,
+                        &mut ws.ae_real,
+                        &mut ws.ae_rdo,
+                        &mut ws.state,
+                        &mut ws.arena,
+                        &mut ws.scratch,
+                        &mut rpic,
+                        if two_stage_lf {
+                            Some(&mut ws.plan_buf)
+                        } else {
+                            None
+                        },
+                    );
+                    drop(rpic);
+
+                    let mut out = po_c[k].lock().unwrap();
+                    if two_stage_lf {
+                        std::mem::swap(&mut out.plan_buf, &mut ws.plan_buf);
+                    } else {
+                        out.bs_bytes.clear();
+                        out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                    }
+                },
+            );
+
+            rec_pics = Arc::try_unwrap(rec_slots)
+                .ok()
+                .expect("unique rec_slots")
+                .into_iter()
+                .map(|m| m.into_inner().unwrap())
+                .collect();
+        } else {
+            /* Multi-patch FPP: flat W * num_patches work-stealing across persistent pool */
+            let sqh_c = Arc::clone(&self.sqh);
+            let jobs_c = Arc::clone(&jobs_arc);
+            let rc_c = Arc::clone(&self.rc);
+            let po_c = Arc::clone(&self.patch_out);
+            let params = self.params;
+            let is_placebo = self.is_placebo;
+
+            self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                &mut self.main_ws,
+                total_jobs,
+                move |ws, j| {
+                    let k = j / num_patches;
+                    let p = j % num_patches;
+                    let jf = &jobs_c[k];
+                    let pht = &jf.patch_hdrs[p];
+                    ws.init_rec_pic(&sqh_c);
+                            let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    ws_rec.doi = jf.ph.doi;
+                    ws_rec.doi_mod = jf.ph.decode_order_index as i32;
+                    ws_rec.poi = jf.ph.poi;
+                    ws_rec.temporal_id = jf.ph.temporal_id;
+                    ws_rec.pic_type = PicType::B;
+                    ws_rec.qp = jf.ph.picture_qp as i32;
+                    ws_rec.cu_delta_qp_flag = jf.ph.cu_delta_qp_flag;
+                    ws.bs.reset();
+
+                    encode_single_patch(
+                        &sqh_c,
+                        &jf.view_dpb,
+                        &jf.ph,
+                        pht,
+                        &jf.orig_pic,
+                        p as u16,
+                        jf.lambda_sse,
+                        jf.lambda_sad,
+                        params,
+                        rdoq_mode,
+                        is_placebo,
+                        None,
+                        &rc_c,
+                        jf.cutree_qp_off.as_deref().map(|v| v.as_slice()),
+                        cutree_bw,
+                        &mut ws.bs,
+                        &mut ws.ae_real,
+                        &mut ws.ae_rdo,
+                        &mut ws.state,
+                        &mut ws.arena,
+                        &mut ws.scratch,
+                        ws_rec,
+                        if two_stage_lf {
+                            Some(&mut ws.plan_buf)
+                        } else {
+                            None
+                        },
+                    );
+
+                    let mut out = po_c[j].lock().unwrap();
+                    extract_compact_patch(ws_rec, pht, lcu_size, &mut out);
+                    if two_stage_lf {
+                        std::mem::swap(&mut out.plan_buf, &mut ws.plan_buf);
+                    } else {
+                        out.bs_bytes.clear();
+                        out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                    }
+                    drop(out);
+                    clear_patch_scu_region(ws_rec, pht, lcu_size);
+                },
+            );
+
+            let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+            for k in 0..w_len {
+                for p in 0..num_patches {
+                    let res = po[k * num_patches + p].get_mut().unwrap();
+                    apply_compact_patch(&mut rec_pics[k], res, lcu_size);
+                }
+            }
+        }
+
+        let job_frames = Arc::try_unwrap(jobs_arc).ok().expect("unique job_frames");
+
+        /* Step 3 (Stage 2 + optional Stage 3): DBF, optional ESAO/CCSAO/ALF, MD5, pad, packet assembly */
+        let emit_md5 = self.cfg.emit_md5;
+
+        if !two_stage_lf {
+            /* Pre-assemble header + patch bytes, then run DBF + MD5 + pad + sync_y_u8 in parallel across W frames */
+            struct PostDirectItem {
+                rec_pic: Avs3Pic,
+                ph: Avs3PicHdr,
+                view_dpb: Arc<Dpb>,
+                raw_bs: Vec<u8>,
+                after_pic_hdr_len: usize,
+                patch_ranges: Vec<(usize, usize)>,
+                out_ready: Option<FppReadyFrame>,
+            }
+
+            let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+            let mut items = Vec::with_capacity(w_len);
+            for (k, (jf, rpic)) in job_frames.into_iter().zip(rec_pics.into_iter()).enumerate() {
+                let ph = Arc::try_unwrap(jf.ph).ok().expect("unique ph");
+                let mut fbs = Bitstream::with_capacity(65536);
+                write_inter_pic_hdr(&mut fbs, &self.sqh, &ph);
+                let after_hdr = fbs.byte_count();
+                let mut pranges = Vec::with_capacity(num_patches);
+                for p in 0..num_patches {
+                    let res = po[k * num_patches + p].get_mut().unwrap();
+                    let s = fbs.byte_count();
+                    fbs.write_raw_bytes(&res.bs_bytes);
+                    let e = fbs.byte_count();
+                    pranges.push((s, e));
+                }
+                items.push(Mutex::new(PostDirectItem {
+                    rec_pic: rpic,
+                    ph,
+                    view_dpb: jf.view_dpb,
+                    raw_bs: fbs.as_slice().to_vec(),
+                    after_pic_hdr_len: after_hdr,
+                    patch_ranges: pranges,
+                    out_ready: None,
+                }));
+            }
+
+            let items_arc = Arc::new(items);
+            let sqh_c = Arc::clone(&self.sqh);
+            let items_c = Arc::clone(&items_arc);
+            self.pool.as_ref().unwrap().parallel_for(
+                w_len,
+                Arc::new(move |k| {
+                    let mut it = items_c[k].lock().unwrap();
+                    let PostDirectItem {
+                        ref mut rec_pic,
+                        ref ph,
+                        ref view_dpb,
+                        ref raw_bs,
+                        after_pic_hdr_len,
+                        ref mut patch_ranges,
+                        ..
+                    } = *it;
+
+                    deblock_pic(rec_pic, &sqh_c, ph, Some(view_dpb));
+
+                    let md5_bytes = if emit_md5 {
+                        let digest = md5_pic_coded_u16(rec_pic);
+                        let mut ubs = Bitstream::with_capacity(32);
+                        write_pic_md5_user_data(&mut ubs, &digest);
+                        Some(ubs.as_slice().to_vec())
+                    } else {
+                        None
+                    };
+
+                    pic_pad_border(rec_pic);
+                    rec_pic.sync_y_u8();
+
+                    let mut pkt_bytes =
+                        Vec::with_capacity(raw_bs.len() + md5_bytes.as_ref().map_or(0, Vec::len));
+                    let md5_shift = if let Some(ref mb) = md5_bytes {
+                        pkt_bytes.extend_from_slice(&raw_bs[..after_pic_hdr_len]);
+                        pkt_bytes.extend_from_slice(mb);
+                        pkt_bytes.extend_from_slice(&raw_bs[after_pic_hdr_len..]);
+                        mb.len()
+                    } else {
+                        pkt_bytes.extend_from_slice(raw_bs);
+                        0
+                    };
+                    if md5_shift > 0 {
+                        for (s, e) in patch_ranges.iter_mut() {
+                            *s += md5_shift;
+                            *e += md5_shift;
+                        }
+                    }
+
+                    let stat = EncStat {
+                        has_pkt: true,
+                        pkt_bytes: pkt_bytes.len(),
+                        pic_type: PicType::B,
+                        doi: ph.doi,
+                        poi: ph.poi,
+                        qp: ph.picture_qp as i32,
+                    };
+                    let rec_owned = std::mem::replace(
+                        &mut it.rec_pic,
+                        Avs3Pic::new(8, 8, 32, sqh_c.bit_depth, false),
+                    );
+                    let ph_owned = std::mem::take(&mut it.ph);
+                    let pr_owned = std::mem::take(&mut it.patch_ranges);
+                    it.out_ready = Some(FppReadyFrame {
+                        rec_pic: rec_owned,
+                        ph: ph_owned,
+                        pkt_bytes,
+                        patch_ranges: pr_owned,
+                        stat,
+                    });
+                }),
+            );
+
+            let ready = Arc::try_unwrap(items_arc)
+                .ok()
+                .expect("unique items_arc")
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().out_ready.unwrap())
+                .collect();
+            return Ok(ready);
+        }
+
+        /* Two-stage LF path (ESAO / CCSAO / ALF / EALF) for FPP wave */
+        let mut final_recs: Vec<Avs3Pic> = Vec::with_capacity(w_len);
+        let mut final_phs: Vec<Arc<Avs3PicHdr>> = Vec::with_capacity(w_len);
+        let mut final_patch_hdrs: Vec<Vec<Avs3PatchHdr>> = Vec::with_capacity(w_len);
+        let mut final_md5s: Vec<Option<Vec<u8>>> = Vec::with_capacity(w_len);
+
+        let use_inner_par =
+            self.eff_threads >= w_len * 2 && self.sqh.pic_height_in_luma >= 256;
+
+        if use_inner_par {
+            /* Use all eff_threads cores on each frame's parallel DBF + parallel ESAO/CCSAO/ALF */
+            for (jf, rpic) in job_frames.into_iter().zip(rec_pics.into_iter()) {
+                let mut r_arc = Arc::new(rpic);
+                let mut ph_arc = jf.ph;
+                deblock_pic_with_pool(
+                    self.pool.as_ref(),
+                    self.eff_threads,
+                    &mut r_arc,
+                    &self.sqh,
+                    &ph_arc,
+                    Some(&jf.view_dpb),
+                    &mut self.dbf_bands,
+                );
+                {
+                    let rec_m = Arc::get_mut(&mut r_arc).expect("unique r_arc");
+                    let ph_m = Arc::get_mut(&mut ph_arc).expect("unique ph_arc");
+                    let pool = self.pool.as_ref().unwrap();
+                    let par_for = |count: usize, f: Arc<dyn Fn(usize) + Send + Sync + 'static>| {
+                        pool.parallel_for(count, f);
+                    };
+                    if self.sqh.ccsao_enable_flag != 0 {
+                        let dbf_pic = self.ccsao_dbf_pic.get_or_insert_with(|| {
+                            Avs3Pic::new(
+                                self.sqh.horizontal_size as usize,
+                                self.sqh.vertical_size as usize,
+                                self.sqh.lcu_size,
+                                self.sqh.bit_depth,
+                                false,
+                            )
+                        });
+                        dbf_pic.y_buf.copy_from_slice(&rec_m.y_buf);
+                        dbf_pic.u_buf.copy_from_slice(&rec_m.u_buf);
+                        dbf_pic.v_buf.copy_from_slice(&rec_m.v_buf);
+                    }
+                    if self.sqh.esao_enable_flag != 0 {
+                        esao_encode_picture_par(
+                            &jf.orig_pic,
+                            rec_m,
+                            &self.sqh,
+                            ph_m,
+                            jf.lambda_sse,
+                            &par_for,
+                        );
+                    }
+                    if self.sqh.ccsao_enable_flag != 0 {
+                        let dbf_ref = self
+                            .ccsao_dbf_pic
+                            .as_ref()
+                            .expect("ccsao_dbf_pic snapshot initialized");
+                        ccsao_encode_picture_par(
+                            &jf.orig_pic,
+                            dbf_ref,
+                            rec_m,
+                            &self.sqh,
+                            ph_m,
+                            jf.lambda_sse,
+                            &par_for,
+                        );
+                    }
+                    if self.sqh.alf_enable_flag != 0 {
+                        alf_encode_picture_par(
+                            &jf.orig_pic,
+                            rec_m,
+                            &self.sqh,
+                            ph_m,
+                            jf.lambda_sse,
+                            &par_for,
+                        );
+                    }
+                }
+                let mut r_owned = Arc::try_unwrap(r_arc).ok().expect("unique r_arc");
+                let md5_b = if emit_md5 {
+                    let digest = md5_pic_coded_u16(&r_owned);
+                    let mut ubs = Bitstream::with_capacity(32);
+                    write_pic_md5_user_data(&mut ubs, &digest);
+                    Some(ubs.as_slice().to_vec())
+                } else {
+                    None
+                };
+                pic_pad_border(&mut r_owned);
+                r_owned.sync_y_u8();
+                final_recs.push(r_owned);
+                final_phs.push(ph_arc);
+                final_patch_hdrs.push(jf.patch_hdrs);
+                final_md5s.push(md5_b);
+            }
+        } else {
+            /* Run all W frames' DBF -> ESAO -> CCSAO -> ALF -> MD5 -> pad -> sync_y_u8 in parallel! */
+            struct PostLfItem {
+                orig_pic: Arc<Avs3Pic>,
+                rec_pic: Avs3Pic,
+                ph: Avs3PicHdr,
+                view_dpb: Arc<Dpb>,
+                patch_hdrs: Vec<Avs3PatchHdr>,
+                lambda_sse: f64,
+                md5_bytes: Option<Vec<u8>>,
+            }
+
+            let items = job_frames
+                .into_iter()
+                .zip(rec_pics.into_iter())
+                .map(|(jf, rpic)| {
+                    let ph = Arc::try_unwrap(jf.ph).ok().expect("unique ph");
+                    Mutex::new(PostLfItem {
+                        orig_pic: jf.orig_pic,
+                        rec_pic: rpic,
+                        ph,
+                        view_dpb: jf.view_dpb,
+                        patch_hdrs: jf.patch_hdrs,
+                        lambda_sse: jf.lambda_sse,
+                        md5_bytes: None,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let items_arc = Arc::new(items);
+            let sqh_c = Arc::clone(&self.sqh);
+            let items_c = Arc::clone(&items_arc);
+
+            self.pool.as_ref().unwrap().parallel_for(
+                w_len,
+                Arc::new(move |k| {
+                    let mut it = items_c[k].lock().unwrap();
+                    let PostLfItem {
+                        ref orig_pic,
+                        ref mut rec_pic,
+                        ref mut ph,
+                        ref view_dpb,
+                        lambda_sse,
+                        ref mut md5_bytes,
+                        ..
+                    } = *it;
+
+                    deblock_pic(rec_pic, &sqh_c, ph, Some(view_dpb));
+
+                    let ccsao_dbf = if sqh_c.ccsao_enable_flag != 0 {
+                        let mut dbf_pic = Avs3Pic::new(
+                            sqh_c.horizontal_size as usize,
+                            sqh_c.vertical_size as usize,
+                            sqh_c.lcu_size,
+                            sqh_c.bit_depth,
+                            false,
+                        );
+                        dbf_pic.y_buf.copy_from_slice(&rec_pic.y_buf);
+                        dbf_pic.u_buf.copy_from_slice(&rec_pic.u_buf);
+                        dbf_pic.v_buf.copy_from_slice(&rec_pic.v_buf);
+                        Some(dbf_pic)
+                    } else {
+                        None
+                    };
+                    if sqh_c.esao_enable_flag != 0 {
+                        esao_encode_picture(orig_pic, rec_pic, &sqh_c, ph, lambda_sse);
+                    }
+                    if let Some(ref dbf_ref) = ccsao_dbf {
+                        ccsao_encode_picture(orig_pic, dbf_ref, rec_pic, &sqh_c, ph, lambda_sse);
+                    }
+                    if sqh_c.alf_enable_flag != 0 {
+                        alf_encode_picture(orig_pic, rec_pic, &sqh_c, ph, lambda_sse);
+                    }
+
+                    if emit_md5 {
+                        let digest = md5_pic_coded_u16(rec_pic);
+                        let mut ubs = Bitstream::with_capacity(32);
+                        write_pic_md5_user_data(&mut ubs, &digest);
+                        *md5_bytes = Some(ubs.as_slice().to_vec());
+                    }
+                    pic_pad_border(rec_pic);
+                    rec_pic.sync_y_u8();
+                }),
+            );
+
+            for m in Arc::try_unwrap(items_arc).ok().expect("unique items_arc") {
+                let it = m.into_inner().unwrap();
+                final_recs.push(it.rec_pic);
+                final_phs.push(Arc::new(it.ph));
+                final_patch_hdrs.push(it.patch_hdrs);
+                final_md5s.push(it.md5_bytes);
+            }
+        }
+
+        /* Stage 3: Flat W * num_patches parallel CABAC-only replay with solved LF params */
+        let phs_arc = Arc::new(final_phs);
+        let phts_arc = Arc::new(final_patch_hdrs);
+        {
+            let sqh_c = Arc::clone(&self.sqh);
+            let phs_c = Arc::clone(&phs_arc);
+            let phts_c = Arc::clone(&phts_arc);
+            let po_c = Arc::clone(&self.patch_out);
+
+            self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                &mut self.main_ws,
+                total_jobs,
+                move |ws, j| {
+                    let k = j / num_patches;
+                    let p = j % num_patches;
+                    let ph = &phs_c[k];
+                    let pht = &phts_c[k][p];
+                    {
+                        let mut out = po_c[j].lock().unwrap();
+                        std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
+                    }
+                    ws.init_rec_pic(&sqh_c);
+                            let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    ws_rec.doi = ph.doi;
+                    ws_rec.doi_mod = ph.decode_order_index as i32;
+                    ws_rec.poi = ph.poi;
+                    ws_rec.temporal_id = ph.temporal_id;
+                    ws_rec.pic_type = PicType::B;
+                    ws_rec.qp = ph.picture_qp as i32;
+                    ws_rec.cu_delta_qp_flag = ph.cu_delta_qp_flag;
+                    ws.bs.reset();
+
+                    replay_single_patch_with_lf(
+                        &sqh_c,
+                        ph,
+                        pht,
+                        p as u16,
+                        &ws.plan_buf,
+                        &mut ws.bs,
+                        &mut ws.ae_real,
+                        &mut ws.state,
+                        ws_rec,
+                    );
+                    clear_patch_scu_region(ws_rec, pht, lcu_size);
+
+                    let mut out = po_c[j].lock().unwrap();
+                    out.bs_bytes.clear();
+                    out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                    std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
+                },
+            );
+        }
+
+        let final_phs = Arc::try_unwrap(phs_arc).ok().expect("unique phs_arc");
+        let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+        let mut ready = Vec::with_capacity(w_len);
+
+        for (k, ((rpic, ph_arc), md5_b)) in final_recs
+            .into_iter()
+            .zip(final_phs.into_iter())
+            .zip(final_md5s.into_iter())
+            .enumerate()
+        {
+            let ph = Arc::try_unwrap(ph_arc).ok().expect("unique ph");
+            let mut fbs = Bitstream::with_capacity(65536);
+            write_inter_pic_hdr(&mut fbs, &self.sqh, &ph);
+            let after_hdr = fbs.byte_count();
+            let mut pranges = Vec::with_capacity(num_patches);
+            for p in 0..num_patches {
+                let res = po[k * num_patches + p].get_mut().unwrap();
+                let s = fbs.byte_count();
+                fbs.write_raw_bytes(&res.bs_bytes);
+                let e = fbs.byte_count();
+                pranges.push((s, e));
+            }
+            let raw = fbs.as_slice();
+            let mut pkt_bytes = Vec::with_capacity(raw.len() + md5_b.as_ref().map_or(0, Vec::len));
+            let md5_shift = if let Some(ref mb) = md5_b {
+                pkt_bytes.extend_from_slice(&raw[..after_hdr]);
+                pkt_bytes.extend_from_slice(mb);
+                pkt_bytes.extend_from_slice(&raw[after_hdr..]);
+                mb.len()
+            } else {
+                pkt_bytes.extend_from_slice(raw);
+                0
+            };
+            if md5_shift > 0 {
+                for (s, e) in pranges.iter_mut() {
+                    *s += md5_shift;
+                    *e += md5_shift;
+                }
+            }
+            let stat = EncStat {
+                has_pkt: true,
+                pkt_bytes: pkt_bytes.len(),
+                pic_type: PicType::B,
+                doi: ph.doi,
+                poi: ph.poi,
+                qp: ph.picture_qp as i32,
+            };
+            ready.push(FppReadyFrame {
+                rec_pic: rpic,
+                ph,
+                pkt_bytes,
+                patch_ranges: pranges,
+                stat,
+            });
+        }
+
+        Ok(ready)
+    }
+
+    /// Commit one completed FPP wave frame into DPB, RC, `out_buf`, and `on_patch`
+    /// in strict DOI order (bit-identical to `encode_frame`).
+    fn commit_fpp_frame<F: FnMut(usize, &[u8])>(
+        &mut self,
+        ready: FppReadyFrame,
+        out_buf: &mut Vec<u8>,
+        mut on_patch: F,
+    ) -> Result<EncStat, String> {
+        let dpb_m = Arc::get_mut(&mut self.dpb).expect("unique dpb");
+        dpb_update_before_pic(dpb_m, &ready.ph);
+        let slot_idx = dpb_alloc_slot_idx(dpb_m, &mut self.fpp_rec_pool)
+            .ok_or_else(|| "DPB has no free picture slot".to_string())?;
+        dpb_insert_pic(dpb_m, slot_idx, ready.rec_pic, &ready.ph);
+
+        self.last_coded_doi = ready.stat.doi;
+        self.has_coded_pic = true;
+
+        for (p, &(s, e)) in ready.patch_ranges.iter().enumerate() {
+            on_patch(p, &ready.pkt_bytes[s..e]);
+        }
+
+        out_buf.clear();
+        out_buf.extend_from_slice(&ready.pkt_bytes);
+
+        let pic_after_sc_bytes = out_buf.len().saturating_sub(4);
+        Arc::get_mut(&mut self.rc)
+            .expect("unique rc")
+            .update_after_frame_with_sc(
+                ready.stat.pic_type,
+                ready.stat.qp,
+                out_buf.len(),
+                pic_after_sc_bytes,
+            );
+
+        Ok(ready.stat)
     }
 }
 
@@ -8987,43 +12956,38 @@ impl Avs3Encoder {
         };
 
         let init_bs_cap = (sqh.pic_width_in_luma * sqh.pic_height_in_luma).max(65536);
-        let num_patches = sqh.num_patch_cols * sqh.num_patch_rows;
-        let workers = if num_patches > 1 && eff_threads > 1 {
-            let nw = eff_threads.min(num_patches);
-            (0..nw).map(|_| PatchWorker::new(&sqh)).collect()
-        } else {
-            Vec::new()
-        };
+        let pool = Avs3ThreadPool::new(eff_threads);
 
         Ok(Self {
             core: EncCore {
                 cfg: cfg.clone(),
-                sqh,
+                sqh: Arc::new(sqh),
                 params,
                 is_placebo,
                 eff_threads,
-                rc,
-                dpb,
+                rc: Arc::new(rc),
+                dpb: Arc::new(dpb),
                 bs: Bitstream::with_capacity(init_bs_cap),
-                ae_real: MaecEncoder::new(PicType::I, 65536),
-                ae_rdo: MaecEncoder::new_rdo(PicType::I),
-                state: TreeState::default(),
+                main_ws: WorkerScratch::new(None),
+                pool,
+                patch_out: Arc::new(Vec::new()),
+                dbf_bands: Arc::new(Vec::new()),
+                fpp_rec_pool: Vec::new(),
                 last_coded_doi: 0,
                 has_coded_pic: false,
                 seq_hdr_emitted: false,
-                arena: PlanArena::new(),
-                scratch: EncScratch::new(),
                 replay_pic: None,
                 ccsao_dbf_pic: None,
                 st_patch_plans: Vec::new(),
-                workers,
             },
             next_doi: 0,
+            next_wave_id: 1,
             gop_buf,
             gop_cnt: 0,
             ready_q,
             ready_head: 0,
             ready_cnt: 0,
+            fpp_cache: VecDeque::new(),
             la_queue,
         })
     }
@@ -9032,12 +12996,23 @@ impl Avs3Encoder {
         &self.core.sqh
     }
 
+    fn alloc_wave_id(&mut self) -> u32 {
+        let id = self.next_wave_id;
+        self.next_wave_id = self.next_wave_id.wrapping_add(1);
+        if self.next_wave_id == 0 {
+            self.next_wave_id = 1;
+        }
+        id
+    }
+
     fn enqueue_ready_from_gop(
         &mut self,
         gop_idx: usize,
         pic_type: PicType,
         temporal_id: u8,
         qp_offset: i32,
+        wave_id: u32,
+        leaf_tid: u8,
     ) {
         let pos = (self.ready_head + self.ready_cnt) % MAX_GOP_BUF;
         let dst = &mut self.ready_q[pos];
@@ -9048,9 +13023,11 @@ impl Avs3Encoder {
         std::mem::swap(&mut dst.cutree_qp_off, &mut src.cutree_qp_off);
 
         dst.poi = src.poi;
-        dst.temporal_id = temporal_id;
+        dst.temporal_id = if pic_type == PicType::I { 0 } else { temporal_id };
         dst.pic_type = pic_type;
         dst.qp_offset = qp_offset;
+        dst.wave_id = wave_id;
+        dst.leaf_tid = leaf_tid;
         dst.lookahead_cplx = src.lookahead_cplx;
         self.ready_cnt += 1;
     }
@@ -9063,36 +13040,92 @@ impl Avs3Encoder {
         let ip = self.core.cfg.intra_period;
 
         if n == 4 {
-            /* Hierarchical GOP-4 coding order: [3 (T0), 1 (T1), 0 (T2), 2 (T2)] */
+            /* Hierarchical GOP-4 coding order: [3 (T0), 1 (T1), {0 (T2), 2 (T2)} wave] */
             const ORD4: [usize; 4] = [3, 1, 0, 2];
             const TID4: [u8; 4] = [0, 1, 2, 2];
             const QPO4: [i32; 4] = [1, 2, 3, 3];
+            let mut pts = [PicType::B; 4];
+            for i in 0..4 {
+                let p_poi = self.gop_buf[ORD4[i]].poi;
+                if ip > 0 && (p_poi % ip) == 0 {
+                    pts[i] = PicType::I;
+                }
+            }
+            let leaf_wave = if pts[2] == PicType::B && pts[3] == PicType::B {
+                self.alloc_wave_id()
+            } else {
+                0
+            };
+            let wids = [0, 0, leaf_wave, leaf_wave];
             for i in 0..4 {
                 let gi = ORD4[i];
-                let p_poi = self.gop_buf[gi].poi;
-                let pt = if ip > 0 && (p_poi % ip) == 0 {
-                    PicType::I
-                } else {
-                    PicType::B
-                };
+                let pt = pts[i];
                 let qpo = if pt == PicType::I { 0 } else { QPO4[i] };
-                self.enqueue_ready_from_gop(gi, pt, TID4[i], qpo);
+                self.enqueue_ready_from_gop(gi, pt, TID4[i], qpo, wids[i], 2);
             }
         } else if n == 8 {
-            /* Hierarchical GOP-8 coding order: [7, 3, 1, 0, 2, 5, 4, 6] */
-            const ORD8: [usize; 8] = [7, 3, 1, 0, 2, 5, 4, 6];
-            const TID8: [u8; 8] = [0, 1, 2, 3, 3, 2, 3, 3];
-            const QPO8: [i32; 8] = [1, 2, 3, 4, 4, 3, 4, 4];
-            for i in 0..8 {
-                let gi = ORD8[i];
-                let p_poi = self.gop_buf[gi].poi;
-                let pt = if ip > 0 && (p_poi % ip) == 0 {
-                    PicType::I
+            if self.core.sqh.max_dpb_size >= 8 {
+                /* Level-order Hierarchical GOP-8: [7 (T0), 3 (T1), {1 (T2), 5 (T2)}, {0, 2, 4, 6 (T3)}] */
+                const ORD8: [usize; 8] = [7, 3, 1, 5, 0, 2, 4, 6];
+                const TID8: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
+                const QPO8: [i32; 8] = [1, 2, 3, 3, 4, 4, 4, 4];
+                let mut pts = [PicType::B; 8];
+                for i in 0..8 {
+                    let p_poi = self.gop_buf[ORD8[i]].poi;
+                    if ip > 0 && (p_poi % ip) == 0 {
+                        pts[i] = PicType::I;
+                    }
+                }
+                let w2 = if pts[2] == PicType::B && pts[3] == PicType::B {
+                    self.alloc_wave_id()
                 } else {
-                    PicType::B
+                    0
                 };
-                let qpo = if pt == PicType::I { 0 } else { QPO8[i] };
-                self.enqueue_ready_from_gop(gi, pt, TID8[i], qpo);
+                let w3 = if pts[4] == PicType::B
+                    && pts[5] == PicType::B
+                    && pts[6] == PicType::B
+                    && pts[7] == PicType::B
+                {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let wids = [0, 0, w2, w2, w3, w3, w3, w3];
+                for i in 0..8 {
+                    let gi = ORD8[i];
+                    let pt = pts[i];
+                    let qpo = if pt == PicType::I { 0 } else { QPO8[i] };
+                    self.enqueue_ready_from_gop(gi, pt, TID8[i], qpo, wids[i], 3);
+                }
+            } else {
+                /* Small-DPB fallback GOP-8: [7, 3, 1, {0, 2}, 5, {4, 6}] */
+                const ORD8_SM: [usize; 8] = [7, 3, 1, 0, 2, 5, 4, 6];
+                const TID8_SM: [u8; 8] = [0, 1, 2, 3, 3, 2, 3, 3];
+                const QPO8_SM: [i32; 8] = [1, 2, 3, 4, 4, 3, 4, 4];
+                let mut pts = [PicType::B; 8];
+                for i in 0..8 {
+                    let p_poi = self.gop_buf[ORD8_SM[i]].poi;
+                    if ip > 0 && (p_poi % ip) == 0 {
+                        pts[i] = PicType::I;
+                    }
+                }
+                let wa = if pts[3] == PicType::B && pts[4] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let wb = if pts[6] == PicType::B && pts[7] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let wids = [0, 0, 0, wa, wa, 0, wb, wb];
+                for i in 0..8 {
+                    let gi = ORD8_SM[i];
+                    let pt = pts[i];
+                    let qpo = if pt == PicType::I { 0 } else { QPO8_SM[i] };
+                    self.enqueue_ready_from_gop(gi, pt, TID8_SM[i], qpo, wids[i], 3);
+                }
             }
         } else {
             /* Partial trailing GOP: encode last frame first as anchor, then remaining in display order */
@@ -9103,7 +13136,7 @@ impl Avs3Encoder {
             } else {
                 PicType::B
             };
-            self.enqueue_ready_from_gop(last, lpt, 0, if lpt == PicType::I { 0 } else { 1 });
+            self.enqueue_ready_from_gop(last, lpt, 0, if lpt == PicType::I { 0 } else { 1 }, 0, 255);
             for i in 0..last {
                 let p_poi = self.gop_buf[i].poi;
                 let pt = if ip > 0 && (p_poi % ip) == 0 {
@@ -9111,7 +13144,14 @@ impl Avs3Encoder {
                 } else {
                     PicType::B
                 };
-                self.enqueue_ready_from_gop(i, pt, 1, if pt == PicType::I { 0 } else { 2 });
+                self.enqueue_ready_from_gop(
+                    i,
+                    pt,
+                    1,
+                    if pt == PicType::I { 0 } else { 2 },
+                    0,
+                    255,
+                );
             }
         }
 
@@ -9145,17 +13185,20 @@ impl Avs3Encoder {
                 (None, in_pic)
             };
 
-            let (poi, la_cplx, cutree_slice): (i32, Option<f64>, Option<&[i8]>) =
+            let (poi, la_cplx, cutree_opt): (i32, Option<f64>, Option<&Arc<Vec<i8>>>) =
                 if let Some(ref mut lf) = la_frame_opt {
                     std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
                     let ct = if lf.cutree_qp_off.is_empty() {
                         None
                     } else {
-                        Some(lf.cutree_qp_off.as_slice())
+                        Some(&lf.cutree_qp_off)
                     };
                     (lf.poi, Some(lf.frame_cplx), ct)
                 } else if let Some(pic) = direct_pic_opt {
-                    copy_pic_pixels(&mut self.gop_buf[0].pic, pic);
+                    copy_pic_pixels(
+                        Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
+                        pic,
+                    );
                     (pic.poi, None, None)
                 } else {
                     return Ok(None);
@@ -9181,9 +13224,10 @@ impl Avs3Encoder {
                 doi,
                 poi,
                 0,
+                255,
                 qp,
                 la_cplx,
-                cutree_slice,
+                cutree_opt,
                 self.la_queue.bw,
                 out_buf,
                 on_patch,
@@ -9191,19 +13235,24 @@ impl Avs3Encoder {
             return Ok(Some(stat));
         }
 
-        /* RA-B Reordering Path (with optional LookaheadQueue prefix) */
+        /* RA-B Reordering Path (with optional LookaheadQueue prefix + Lossless FPP waves) */
         let gop_size = match self.core.cfg.gop_size {
             4 => 4usize,
             8 => 8usize,
             _ => 4usize,
         };
 
+        /* Step 1: Ingest incoming frame first so no input picture is ever dropped while draining fpp_cache */
         if self.la_queue.is_active() {
             if let Some(pic) = in_pic {
                 self.la_queue.push_frame(pic, self.core.sqh.lcu_size);
                 if self.la_queue.len() > self.la_queue.depth {
                     if let Some(mut lf) = self.la_queue.pop_analyzed() {
-                        if self.next_doi == 0 && self.gop_cnt == 0 && self.ready_cnt == 0 {
+                        if self.next_doi == 0
+                            && self.gop_cnt == 0
+                            && self.ready_cnt == 0
+                            && self.fpp_cache.is_empty()
+                        {
                             std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
                             let doi = self.next_doi;
                             self.next_doi += 1;
@@ -9211,7 +13260,7 @@ impl Avs3Encoder {
                             let ct = if lf.cutree_qp_off.is_empty() {
                                 None
                             } else {
-                                Some(lf.cutree_qp_off.as_slice())
+                                Some(&lf.cutree_qp_off)
                             };
                             let stat = self.core.encode_frame(
                                 &self.gop_buf[0].pic,
@@ -9219,6 +13268,7 @@ impl Avs3Encoder {
                                 doi,
                                 lf.poi,
                                 0,
+                                255,
                                 qp,
                                 Some(lf.frame_cplx),
                                 ct,
@@ -9239,7 +13289,7 @@ impl Avs3Encoder {
                         }
                     }
                 }
-            } else if self.ready_cnt == 0 {
+            } else if self.fpp_cache.is_empty() && self.ready_cnt == 0 {
                 /* Flush: drain remaining la_queue frames into gop_buf, then schedule */
                 while self.gop_cnt < gop_size && !self.la_queue.is_empty() {
                     if let Some(mut lf) = self.la_queue.pop_analyzed() {
@@ -9251,7 +13301,7 @@ impl Avs3Encoder {
                             let ct = if lf.cutree_qp_off.is_empty() {
                                 None
                             } else {
-                                Some(lf.cutree_qp_off.as_slice())
+                                Some(&lf.cutree_qp_off)
                             };
                             let stat = self.core.encode_frame(
                                 &self.gop_buf[0].pic,
@@ -9259,6 +13309,7 @@ impl Avs3Encoder {
                                 doi,
                                 lf.poi,
                                 0,
+                                255,
                                 qp,
                                 Some(lf.frame_cplx),
                                 ct,
@@ -9281,9 +13332,16 @@ impl Avs3Encoder {
                 }
             }
         } else if let Some(pic) = in_pic {
-            if self.next_doi == 0 && self.gop_cnt == 0 && self.ready_cnt == 0 {
+            if self.next_doi == 0
+                && self.gop_cnt == 0
+                && self.ready_cnt == 0
+                && self.fpp_cache.is_empty()
+            {
                 /* Frame 0: encode immediately as I-frame */
-                copy_pic_pixels(&mut self.gop_buf[0].pic, pic);
+                copy_pic_pixels(
+                    Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
+                    pic,
+                );
                 let doi = self.next_doi;
                 self.next_doi += 1;
                 let qp = self.core.cfg.qp;
@@ -9293,6 +13351,7 @@ impl Avs3Encoder {
                     doi,
                     pic.poi,
                     0,
+                    255,
                     qp,
                     None,
                     None,
@@ -9304,24 +13363,92 @@ impl Avs3Encoder {
             }
 
             /* Buffer incoming frame into current GOP */
-            copy_pic_pixels(&mut self.gop_buf[self.gop_cnt].pic, pic);
+            copy_pic_pixels(
+                Arc::get_mut(&mut self.gop_buf[self.gop_cnt].pic).expect("unique gop_buf pic"),
+                pic,
+            );
             self.gop_buf[self.gop_cnt].poi = pic.poi;
             self.gop_buf[self.gop_cnt].lookahead_cplx = None;
-            self.gop_buf[self.gop_cnt].cutree_qp_off.clear();
+            Arc::get_mut(&mut self.gop_buf[self.gop_cnt].cutree_qp_off)
+                .expect("unique cutree_qp_off")
+                .clear();
             self.gop_cnt += 1;
 
             if self.gop_cnt >= gop_size {
                 self.schedule_gop_buffer();
             }
-        } else {
+        } else if self.fpp_cache.is_empty() && self.ready_cnt == 0 && self.gop_cnt > 0 {
             /* Flush: schedule any partial trailing GOP */
-            if self.ready_cnt == 0 && self.gop_cnt > 0 {
-                self.schedule_gop_buffer();
-            }
+            self.schedule_gop_buffer();
+        }
+
+        /* Step 2: Emit next already-encoded FPP wave frame in strict DOI order */
+        if let Some(ready) = self.fpp_cache.pop_front() {
+            let stat = self.core.commit_fpp_frame(ready, out_buf, on_patch)?;
+            return Ok(Some(stat));
         }
 
         if self.ready_cnt == 0 {
             return Ok(None);
+        }
+
+        /* Step 3: Lossless RA-B Frame-Parallel Wave dispatch when eligible */
+        let fpp_allowed = self.core.pool.is_some()
+            && self.core.seq_hdr_emitted
+            && !self.core.rc.enabled
+            && !self.core.rc.vbv_capped
+            && !self.core.cfg.bbv_delay_enable;
+        if fpp_allowed {
+            let w_id = self.ready_q[self.ready_head].wave_id;
+            if w_id != 0 {
+                let mut wave_len = 0usize;
+                while wave_len < self.ready_cnt {
+                    let pos = (self.ready_head + wave_len) % MAX_GOP_BUF;
+                    let s = &self.ready_q[pos];
+                    if s.wave_id == w_id && s.pic_type == PicType::B {
+                        wave_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if wave_len >= 2 {
+                    let max_qp = 63 + 8 * (self.core.sqh.bit_depth - 8);
+                    let mut wave_inputs = Vec::with_capacity(wave_len);
+                    for _ in 0..wave_len {
+                        let slot = &self.ready_q[self.ready_head];
+                        let doi = self.next_doi;
+                        self.next_doi += 1;
+                        let qp = clip3(0, max_qp, self.core.cfg.qp + slot.qp_offset);
+                        let ct = if slot.cutree_qp_off.is_empty() {
+                            None
+                        } else {
+                            Some(Arc::clone(&slot.cutree_qp_off))
+                        };
+                        wave_inputs.push(FppFrameInput {
+                            orig_pic: Arc::clone(&slot.pic),
+                            doi,
+                            poi: slot.poi,
+                            temporal_id: slot.temporal_id,
+                            leaf_tid: slot.leaf_tid,
+                            qp,
+                            lookahead_cplx: slot.lookahead_cplx,
+                            cutree_qp_off: ct,
+                        });
+                        self.ready_head = (self.ready_head + 1) % MAX_GOP_BUF;
+                        self.ready_cnt -= 1;
+                    }
+                    let mut ready_frames =
+                        self.core.encode_fpp_wave(&wave_inputs, self.la_queue.bw)?;
+                    drop(wave_inputs);
+                    let mut it = ready_frames.drain(..);
+                    let first = it.next().expect("non-empty FPP wave");
+                    for rf in it {
+                        self.fpp_cache.push_back(rf);
+                    }
+                    let stat = self.core.commit_fpp_frame(first, out_buf, on_patch)?;
+                    return Ok(Some(stat));
+                }
+            }
         }
 
         let slot = &self.ready_q[self.ready_head];
@@ -9332,7 +13459,7 @@ impl Avs3Encoder {
         let ct = if slot.cutree_qp_off.is_empty() {
             None
         } else {
-            Some(slot.cutree_qp_off.as_slice())
+            Some(&slot.cutree_qp_off)
         };
 
         let stat = self.core.encode_frame(
@@ -9341,6 +13468,7 @@ impl Avs3Encoder {
             doi,
             slot.poi,
             slot.temporal_id,
+            slot.leaf_tid,
             qp,
             slot.lookahead_cplx,
             ct,
@@ -9372,7 +13500,11 @@ impl Avs3Encoder {
         }
         let max_output_poi =
             self.core.last_coded_doi - (self.core.sqh.output_reorder_delay as i32);
-        dpb_pop_output(&mut self.core.dpb, max_output_poi, force_all)
+        dpb_pop_output(
+            Arc::get_mut(&mut self.core.dpb).expect("unique dpb"),
+            max_output_poi,
+            force_all,
+        )
     }
 }
 
@@ -9547,6 +13679,7 @@ mod tests {
         cfg.low_delay = true;
         cfg.num_hmvp_cand = 8;
         apply_preset_to_cfg(&mut cfg, Preset::Veryfast, Tune::Default);
+        cfg.lookahead = 0;
         cfg.intra_period = 8;
         cfg.patch_cols = 2;
         cfg.patch_rows = 2;
@@ -9646,6 +13779,7 @@ mod tests {
         cfg_pl.width = 64;
         cfg_pl.height = 64;
         apply_preset_to_cfg(&mut cfg_pl, Preset::Placebo, Tune::Default);
+        cfg_pl.lookahead = 0;
         cfg_pl.intra_period = 1;
         cfg_pl.threads = 1;
         let mut enc_pl = Avs3Encoder::new(&cfg_pl).expect("create placebo enc");
@@ -9690,6 +13824,7 @@ mod tests {
         cfg_no_ibc.intra_period = 1;
         cfg_no_ibc.threads = 1;
         apply_preset_to_cfg(&mut cfg_no_ibc, Preset::Fast, Tune::Default);
+        cfg_no_ibc.lookahead = 0;
         cfg_no_ibc.intra_period = 1;
         cfg_no_ibc.ibc_enable = false;
 
@@ -10638,5 +14773,840 @@ mod tests {
         let (bs_sp2, rec_sp2) = run_isc(2, true, true, true, false, Preset::ZlUltrafast, Tune::ZerolatencyScc);
         assert_eq!(bs_sp1, bs_sp2, "M8 Wave 3 single-pass ISC MT vs ST bitstream mismatch");
         assert_eq!(rec_sp1, rec_sp2, "M8 Wave 3 single-pass ISC MT vs ST recon mismatch");
+    }
+
+    #[test]
+    fn test_p0_bit_exact_tscpm_sbt_and_stage3_cabac_replay() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+
+        let make_tex_pic = |w: usize, h: usize, t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(w, h, 128, 8, false);
+            for y in 0..h {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..w {
+                    let sx = (x + t * 3) as i32;
+                    let sy = (y + t * 2) as i32;
+                    row[x] = ((36 + ((sx * 5 + sy * 7 + ((sx ^ sy) & 31)) & 159) + (t as i32) * 8)
+                        .clamp(0, 255)) as Pel;
+                }
+            }
+            for y in 0..(h >> 1) {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..(w >> 1) {
+                        u[x] = ((90 + ((x * 3 + y * 5 + t * 4) & 63)) as i32).clamp(0, 255) as Pel;
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..(w >> 1) {
+                        v[x] = ((166 - ((x * 5 + y * 3 + t * 3) & 63)) as i32).clamp(0, 255) as Pel;
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic_pad_border(&mut pic);
+            pic
+        };
+
+        /* 1. P0-2: PrecomputedIntraLuma (TSCPM + RDOQ + IST + CUDQP) == fresh encode_and_commit_cu */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Medium, Tune::Default);
+            cfg.qp = 26;
+            cfg.tscpm_enable = true;
+            cfg.ist_enable = true;
+            cfg.cudqp_enable = true;
+            cfg.rdoq_enable = true;
+            let sqh = sqh_init(&cfg).unwrap();
+            let dpb = dpb_init(sqh.max_dpb_size);
+            let ph = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, cfg.qp);
+            let pht = patch_hdr_init(&sqh, &ph, 0);
+            let orig = make_tex_pic(128, 128, 0);
+            let params = PresetParams::from_preset(cfg.preset, cfg.tune);
+            let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, PicType::I);
+            let fw = FrameWork {
+                sqh: &sqh,
+                dpb: &dpb,
+                ph: &ph,
+                pht: &pht,
+                orig_pic: &orig,
+                patch_id: 0,
+                lambda_sse,
+                lambda_sad: lambda_sse.sqrt(),
+                params,
+                rdoq_enable: true,
+                rdoq_mode: RdoqMode::Full,
+                is_placebo: false,
+                pir_force_intra: false,
+                pir_max_ref_x: None,
+                rc_lcu_qp_off: 0,
+                cutree_qp_map: None,
+                cutree_bw: 0,
+                lcu_x0: 0,
+                lcu_y0: 0,
+            };
+
+            for ist_flag in 0u8..2u8 {
+                let mut rec_a = Avs3Pic::new(128, 128, 128, 8, true);
+                rec_a.patch_id.fill(u16::MAX);
+                let mut rec_b = rec_a.clone();
+                let mut ae_a = MaecEncoder::new_rdo(PicType::I);
+                let mut ae_b = MaecEncoder::new_rdo(PicType::I);
+                let mut st_a = TreeState::default();
+                st_a.last_luma_cu_qp = pht.patch_qp as i32;
+                let mut st_b = st_a.clone();
+                let mut sc_a = EncScratch::new();
+                let mut sc_b = EncScratch::new();
+
+                let mut cand = CuInfo::default();
+                cand.x = 0;
+                cand.y = 0;
+                cand.w = 16;
+                cand.h = 16;
+                cand.depth = 3;
+                cand.tree_comp = TreeComp::LumaChroma;
+                cand.cons_pred = ConsPred::None;
+                cand.pred_mode = PredMode::Intra;
+                cand.luma_mode = INTRA_PLANE;
+                cand.chroma_mode = CHROMA_TSCPM;
+                cand.mpm = derive_mpm(&rec_a, 0, 0, 0);
+                cand.ist_tu_flag = ist_flag;
+                cand.qp_delta = 1;
+
+                let sse_a = encode_and_commit_cu(&fw, &mut ae_a, &mut st_a, &mut sc_a, &mut rec_a, &cand, &[]);
+
+                // Precompute luma exactly as search_intra_cu does for TSCPM
+                let mut cand_b = cand;
+                derive_cu_qps(&fw, &st_b, &rec_b, &mut cand_b);
+                let lref = get_luma_ref(&rec_b, 0, 0, 16, 16, 0);
+                let orig_y = &orig.y_buf[orig.y_offset(0, 0)..];
+                pred_luma_with_ref(&lref, cand_b.luma_mode, sqh.mipf_enable_flag != 0, &mut sc_b.pred_y[..256], 16);
+                sub_block(orig_y, orig.stride_y, &sc_b.pred_y[..256], 16, &mut sc_b.res_in[..256], 16, 16, 16);
+                let tr_type = if ist_flag != 0 { TrType::Dst7 } else { TrType::Dct2 };
+                let parity = if ist_flag != 0 { ParityReq::IstDst7 } else { ParityReq::IstDct2 };
+                let nnz_y = tq_block_parity(
+                    &sc_b.res_in[..256], 16, &mut sc_b.coeff_y[..256], &mut sc_b.res_rec[..256], 16,
+                    &mut sc_b.fwd_coeff, &mut sc_b.dq_coeff, 16, 16, cand_b.qp_y, 8, true, tr_type, tr_type,
+                    parity, Some((&ae_b, calc_lambda_sse(cand_b.qp_y, PicType::I), true)),
+                );
+                if nnz_y > 0 {
+                    recon_block(&sc_b.pred_y[..256], 16, &sc_b.res_rec[..256], 16, &mut sc_b.rec_y[..256], 16, 16, 16, 8);
+                } else {
+                    sc_b.rec_y[..256].copy_from_slice(&sc_b.pred_y[..256]);
+                }
+                write_y_block(&mut rec_b, 0, 0, 16, 16, &sc_b.rec_y[..256], 16);
+                let sse_b = encode_and_commit_cu_ext(
+                    &fw, &mut ae_b, &mut st_b, &mut sc_b, &mut rec_b, &cand_b, &[],
+                    Some(PrecomputedIntraLuma { nnz_y, luma_ref: &lref }), None,
+                );
+
+                assert_eq!(sse_a, sse_b, "P0-2 TSCPM SSE mismatch ist={ist_flag}");
+                assert_eq!(ae_a.bits_q8(), ae_b.bits_q8(), "P0-2 TSCPM bits mismatch ist={ist_flag}");
+                assert_eq!(rec_a.y_buf, rec_b.y_buf, "P0-2 TSCPM Y recon mismatch ist={ist_flag}");
+                assert_eq!(rec_a.u_buf, rec_b.u_buf, "P0-2 TSCPM U recon mismatch ist={ist_flag}");
+                assert_eq!(rec_a.v_buf, rec_b.v_buf, "P0-2 TSCPM V recon mismatch ist={ist_flag}");
+            }
+        }
+
+        /* 2. P0-3: eval_inter_luma_tq_only == full eval_inter_cand for Inter-IST & all 8 SBT modes */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Medium, Tune::Default);
+            cfg.qp = 24;
+            cfg.ist_enable = true;
+            cfg.sbt_enable = true;
+            cfg.bgc_enable = true;
+            cfg.bio_enable = true;
+            cfg.obmc_enable = true;
+            cfg.cudqp_enable = true;
+            cfg.rdoq_enable = true;
+            cfg.low_delay = false;
+            let sqh = sqh_init(&cfg).unwrap();
+            let mut dpb = dpb_init(sqh.max_dpb_size);
+            let mut ref0 = make_tex_pic(128, 128, 0);
+            ref0.in_use = true;
+            ref0.poi = 0;
+            let mut ref1 = make_tex_pic(128, 128, 4);
+            ref1.in_use = true;
+            ref1.poi = 4;
+            dpb.slots[0] = Some(ref0);
+            dpb.slots[1] = Some(ref1);
+            dpb.ref_list[0][0] = Some(0);
+            dpb.ref_list[1][0] = Some(1);
+            dpb.num_ref_active = [1, 1];
+
+            let mut ph = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 2, cfg.qp);
+            ph.num_ref_active = [1, 1];
+            let pht = patch_hdr_init(&sqh, &ph, 0);
+            let orig = make_tex_pic(128, 128, 2);
+            let params = PresetParams::from_preset(cfg.preset, cfg.tune);
+            let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, PicType::B);
+            let fw = FrameWork {
+                sqh: &sqh,
+                dpb: &dpb,
+                ph: &ph,
+                pht: &pht,
+                orig_pic: &orig,
+                patch_id: 0,
+                lambda_sse,
+                lambda_sad: lambda_sse.sqrt(),
+                params,
+                rdoq_enable: true,
+                rdoq_mode: RdoqMode::Full,
+                is_placebo: false,
+                pir_force_intra: false,
+                pir_max_ref_x: None,
+                rc_lcu_qp_off: 0,
+                cutree_qp_map: None,
+                cutree_bw: 0,
+                lcu_x0: 0,
+                lcu_y0: 0,
+            };
+
+            let mut rec_base = Avs3Pic::new(128, 128, 128, 8, true);
+            rec_base.poi = 2;
+            rec_base.patch_id.fill(u16::MAX);
+            let mut ae = MaecEncoder::new_rdo(PicType::B);
+            let ae_mark = ae.rdo_checkpoint();
+            let mut st = TreeState::default();
+            st.last_luma_cu_qp = pht.patch_qp as i32;
+            let st_saved = st.clone();
+            let mut sc = EncScratch::new();
+
+            let mut base_cu = CuInfo::default();
+            base_cu.x = 16;
+            base_cu.y = 16;
+            base_cu.w = 16;
+            base_cu.h = 16;
+            base_cu.depth = 3;
+            base_cu.tree_comp = TreeComp::LumaChroma;
+            base_cu.cons_pred = ConsPred::None;
+            base_cu.pred_mode = PredMode::Inter;
+            base_cu.inter_dir = InterDir::Bi;
+            base_cu.ref_idx = [0, 0];
+            base_cu.mv = [Mv::new(4, -4), Mv::new(-4, 4)];
+            base_cu.bgc_flag = 1;
+            base_cu.bgc_idx = 1;
+            base_cu.qp_delta = -1;
+
+            let _ = eval_inter_cand(&fw, &mut ae, &ae_mark, &mut st, &st_saved, &mut sc, &mut rec_base, &base_cu);
+            ae.rdo_rollback(ae_mark);
+            assert_ne!(sc.last_cu.cbf[0], 0, "base Inter CU must have non-zero luma CBF");
+            snapshot_sbt_base(&mut sc, 16, 16, true);
+            let orig_y = &orig.y_buf[orig.y_offset(16, 16)..];
+            sub_block(orig_y, orig.stride_y, &sc.sbt_base.pred_y[..256], 16, &mut sc.res_in[..256], 16, 16, 16);
+
+            let mut trials = vec![(1u8, 0u8)]; // Inter-IST
+            for quad in 0u8..2u8 {
+                for dir in 0u8..2u8 {
+                    for pos in 0u8..2u8 {
+                        trials.push((0u8, sbt_info_pack(quad, dir, pos)));
+                    }
+                }
+            }
+            for (ist, sinfo) in trials {
+                let mut rec_fast = rec_base.clone();
+                let mut rec_full = rec_base.clone();
+                let mut ae_fast = MaecEncoder::new_rdo(PicType::B);
+                let mut ae_full = MaecEncoder::new_rdo(PicType::B);
+                let mf = ae_fast.rdo_checkpoint();
+                let mu = ae_full.rdo_checkpoint();
+                let mut st_fast = st_saved.clone();
+                let mut st_full = st_saved.clone();
+                let mut sc_full = EncScratch::new();
+
+                let (c_fast, d_fast) = eval_inter_luma_tq_only(
+                    &fw, &mut ae_fast, &mf, &mut st_fast, &st_saved, &mut sc, &mut rec_fast, ist, sinfo,
+                );
+                let mut cand = base_cu;
+                cand.ist_tu_flag = ist;
+                cand.sbt_info = sinfo;
+                let (c_full, d_full) = eval_inter_cand(
+                    &fw, &mut ae_full, &mu, &mut st_full, &st_saved, &mut sc_full, &mut rec_full, &cand,
+                );
+                ae_fast.rdo_commit(mf);
+                ae_full.rdo_commit(mu);
+                assert_eq!(d_fast, d_full, "P0-3 SBT/IST SSE mismatch ist={ist} sbt={sinfo}");
+                assert_eq!(ae_fast.bits_q8(), ae_full.bits_q8(), "P0-3 SBT/IST bits mismatch ist={ist} sbt={sinfo}");
+                assert_eq!(c_fast.to_bits(), c_full.to_bits(), "P0-3 SBT/IST cost mismatch ist={ist} sbt={sinfo}");
+                assert_eq!(rec_fast.y_buf, rec_full.y_buf, "P0-3 SBT/IST Y recon mismatch ist={ist} sbt={sinfo}");
+                assert_eq!(rec_fast.u_buf, rec_full.u_buf, "P0-3 SBT/IST U recon mismatch ist={ist} sbt={sinfo}");
+                assert_eq!(rec_fast.v_buf, rec_full.v_buf, "P0-3 SBT/IST V recon mismatch ist={ist} sbt={sinfo}");
+                assert_eq!(rec_fast.coded_flag, rec_full.coded_flag);
+                assert_eq!(rec_fast.pred_mode, rec_full.pred_mode);
+            }
+        }
+
+        /* 3. P0-4: CABAC-only Stage-3 replay == full Stage-3 replay_tree_node (0B exact, 2-patch, ESAO+CCSAO+EALF+CUDQP+SBT+IST+IBC+ISC) */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Scc);
+            cfg.qp = 28;
+            cfg.low_delay = true;
+            cfg.esao_enable = true;
+            cfg.ccsao_enable = true;
+            cfg.alf_enable = true;
+            cfg.ealf_enable = true;
+            cfg.cudqp_enable = true;
+            cfg.ist_enable = true;
+            cfg.sbt_enable = true;
+            cfg.ibc_enable = true;
+            cfg.isc_enable = true;
+            cfg.rdoq_enable = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            let sqh = sqh_init(&cfg).unwrap();
+            let dpb = dpb_init(sqh.max_dpb_size);
+            let mut ph = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, cfg.qp);
+            let orig = make_tex_pic(256, 128, 0);
+            let params = PresetParams::from_preset(cfg.preset, cfg.tune);
+            let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, PicType::I);
+            let lambda_sad = lambda_sse.sqrt();
+            let rc = RateControl::new_with_crf(&sqh, 0, None, 0, 0, 32, false, false, false, cfg.qp);
+
+            let num_patches = sqh.num_patch_cols * sqh.num_patch_rows;
+            let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
+                .map(|p| patch_hdr_init(&sqh, &ph, p))
+                .collect();
+            let mut rec_pic = Avs3Pic::new(256, 128, 128, 8, true);
+            rec_pic.patch_id.fill(u16::MAX);
+            let mut plans: Vec<PatchPlanBuf> = (0..num_patches).map(|_| PatchPlanBuf::default()).collect();
+            let mut bs_tmp = Bitstream::with_capacity(16384);
+            let mut ae_real = MaecEncoder::new(PicType::I, 16384);
+            let mut ae_rdo = MaecEncoder::new_rdo(PicType::I);
+            let mut state = TreeState::default();
+            let mut arena = PlanArena::new();
+            let mut scratch = EncScratch::new();
+
+            for p in 0..num_patches {
+                encode_single_patch(
+                    &sqh, &dpb, &ph, &patch_hdrs[p], &orig, p as u16, lambda_sse, lambda_sad,
+                    params, RdoqMode::Full, false, None, &rc, None, 0, &mut bs_tmp, &mut ae_real,
+                    &mut ae_rdo, &mut state, &mut arena, &mut scratch, &mut rec_pic,
+                    Some(&mut plans[p]),
+                );
+            }
+            deblock_pic(&mut rec_pic, &sqh, &ph, Some(&dpb));
+            let dbf_snap = rec_pic.clone();
+            esao_encode_picture(&orig, &mut rec_pic, &sqh, &mut ph, lambda_sse);
+            ccsao_encode_picture(&orig, &dbf_snap, &mut rec_pic, &sqh, &mut ph, lambda_sse);
+            alf_encode_picture(&orig, &mut rec_pic, &sqh, &mut ph, lambda_sse);
+
+            let mut rp_fast = Avs3Pic::new(256, 128, 128, 8, true);
+            rp_fast.patch_id.fill(u16::MAX);
+            let mut rp_full = Avs3Pic::new(256, 128, 128, 8, true);
+            rp_full.patch_id.fill(u16::MAX);
+            let mut bs_fast = Bitstream::with_capacity(16384);
+            let mut bs_full = Bitstream::with_capacity(16384);
+
+            for p in 0..num_patches {
+                bs_fast.reset();
+                replay_single_patch_with_lf(
+                    &sqh, &ph, &patch_hdrs[p], p as u16, &plans[p],
+                    &mut bs_fast, &mut ae_real, &mut state, &mut rp_fast,
+                );
+
+                // Reference full Stage-3 replay via replay_tree_node (recomputing MC/Intra/TQ/RDOQ)
+                bs_full.reset();
+                write_patch_hdr(&mut bs_full, &sqh, &ph, &patch_hdrs[p]);
+                ae_real.reset(ph.pic_type);
+                state.next_cu_id = (p as u32) << 20;
+                state.last_luma_cu_qp = patch_hdrs[p].patch_qp as i32;
+                let mut prev_dq = 0i32;
+                let pht = &patch_hdrs[p];
+                let fw = FrameWork {
+                    sqh: &sqh, dpb: &dpb, ph: &ph, pht, orig_pic: &orig, patch_id: p as u16,
+                    lambda_sse, lambda_sad, params, rdoq_enable: true, rdoq_mode: RdoqMode::Full,
+                    is_placebo: false, pir_force_intra: false, pir_max_ref_x: None,
+                    rc_lcu_qp_off: 0, cutree_qp_map: None, cutree_bw: 0, lcu_x0: 0, lcu_y0: 0,
+                };
+                // Relocate ISC offsets inside a local PlanRec copy for reference replay_tree_node
+                let mut ref_recs = plans[p].recs.clone();
+                let mut ci = 0usize;
+                for rec in &mut ref_recs {
+                    if !rec.is_split {
+                        if rec.cu.pred_mode == PredMode::Isc {
+                            rec.cu.isc_parts_start = plans[p].cu_logs[ci].cu.isc_parts_start;
+                            rec.cu.isc_parts_len = plans[p].cu_logs[ci].cu.isc_parts_len;
+                        }
+                        ci += 1;
+                    }
+                }
+                let total_lcus = pht.lcu_w * pht.lcu_h;
+                let mut lcu_done = 0usize;
+                for ly in pht.lcu_y..(pht.lcu_y + pht.lcu_h) {
+                    state.hmvp.reset(sqh.num_of_hmvp_cand as usize);
+                    state.intra_hmvp.reset(sqh.num_of_intra_hmvp_cand as usize);
+                    for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
+                        let (rec_start, _) = plans[p].lcu_ranges[lcu_done];
+                        lcu_done += 1;
+                        let lcu_idx = ly * sqh.pic_width_in_lcu + lx;
+                        cabac_encode_lcu_hdr(&mut ae_real, &sqh, &ph, Some(pht), 0, Some(&mut prev_dq), None, None, None);
+                        cabac_encode_lcu_loop_filter_flags(&mut ae_real, &sqh, &ph, lcu_idx);
+                        let mut cursor = rec_start;
+                        replay_tree_node(
+                            &fw, &mut ae_real, &mut state, &mut scratch, &mut rp_full,
+                            lx * sqh.lcu_size, ly * sqh.lcu_size, sqh.lcu_size, sqh.lcu_size,
+                            0, true, TreeComp::LumaChroma, ConsPred::None,
+                            &ref_recs, &plans[p].isc_parts, &mut cursor, None,
+                        );
+                        cabac_encode_lcu_end(&mut ae_real, lcu_done == total_lcus);
+                    }
+                }
+                ae_real.finish(&mut bs_full);
+                write_patch_end(&mut bs_full);
+
+                assert_eq!(
+                    bs_fast.as_slice(),
+                    bs_full.as_slice(),
+                    "P0-4 Stage-3 CABAC-only replay != full replay_tree_node on patch {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_p1_rdoq_modes_cu_cache_and_preset_ladder_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_rab_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 128, 8, false);
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let sx = (x + t * 3) as i32;
+                    let sy = (y + t * 2) as i32;
+                    row[x] = ((40 + ((sx * 5 + sy * 3 + ((sx ^ sy) & 31)) & 159) + (t as i32) * 6)
+                        .clamp(0, 255)) as Pel;
+                }
+            }
+            for y in 0..64 {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..128 {
+                        u[x] = (96 + ((x + y + t * 2) & 47)) as Pel;
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..128 {
+                        v[x] = (156 - ((x + y + t) & 47)) as Pel;
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_rab = |preset: Preset, rdoq_en: bool, threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, preset, Tune::Default);
+            cfg.qp = 28;
+            cfg.intra_period = 16;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.lookahead = 0;
+            cfg.rdoq_enable = rdoq_en;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create p1 enc");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..5 {
+                let p = make_rab_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        /* 1. Medium (RdoqMode::WinnerOnly + LcuSubCuCache + tree_prune_level=2): ST==MT & SIMD==scalar 0B exact */
+        let (med_off, _) = run_rab(Preset::Medium, false, 1, true);
+        let (med_t1, med_rec1) = run_rab(Preset::Medium, true, 1, true);
+        let (med_t2, med_rec2) = run_rab(Preset::Medium, true, 2, true);
+        let (med_s0, med_recs) = run_rab(Preset::Medium, true, 1, false);
+        assert_ne!(med_off, med_t1, "Medium WinnerOnly RDOQ must modify bitstream vs --rdoq 0");
+        assert_eq!(med_t1, med_t2, "P1 Medium MT vs ST bitstream mismatch");
+        assert_eq!(med_rec1, med_rec2, "P1 Medium MT vs ST recon mismatch");
+        assert_eq!(med_t1, med_s0, "P1 Medium SIMD vs scalar bitstream mismatch");
+        assert_eq!(med_rec1, med_recs, "P1 Medium SIMD vs scalar recon mismatch");
+
+        /* 2. Slow (RdoqMode::Top2 + LcuSubCuCache + tree_prune_level=2): ST==MT & SIMD==scalar 0B exact */
+        let (slow_t1, slow_rec1) = run_rab(Preset::Slow, true, 1, true);
+        let (slow_t2, slow_rec2) = run_rab(Preset::Slow, true, 2, true);
+        let (slow_s0, slow_recs) = run_rab(Preset::Slow, true, 1, false);
+        assert_ne!(slow_t1, med_t1, "Slow (Top2+EALF+min4) should differ from Medium");
+        assert_eq!(slow_t1, slow_t2, "P1 Slow MT vs ST bitstream mismatch");
+        assert_eq!(slow_rec1, slow_rec2, "P1 Slow MT vs ST recon mismatch");
+        assert_eq!(slow_t1, slow_s0, "P1 Slow SIMD vs scalar bitstream mismatch");
+        assert_eq!(slow_rec1, slow_recs, "P1 Slow SIMD vs scalar recon mismatch");
+
+        /* 3. Fast smoke of Superfast, ZlSuperfast, ZlVeryfast, ZlMedium */
+        for (preset, tune) in [
+            (Preset::Superfast, Tune::Default),
+            (Preset::ZlSuperfast, Tune::Zerolatency),
+            (Preset::ZlVeryfast, Tune::Zerolatency),
+            (Preset::ZlMedium, Tune::Zerolatency),
+        ] {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            apply_preset_to_cfg(&mut cfg, preset, tune);
+            cfg.lookahead = 0;
+            cfg.low_delay = true;
+            cfg.gop_size = 1;
+            cfg.intra_period = 8;
+            cfg.threads = 1;
+            let mut enc = Avs3Encoder::new(&cfg).expect("create preset smoke enc");
+            let mut out = Vec::new();
+            for t in 0..2 {
+                let p = make_pattern_pic(128, 128, 8, t * 3);
+                let mut p_in = p;
+                p_in.poi = t as i32;
+                let st = enc.encode(Some(&p_in), &mut out).unwrap().unwrap();
+                assert!(st.has_pkt && !out.is_empty());
+                let _ = enc.pop_recon(false).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_p2_rab_fpp_gop4_and_gop8_1x1_and_2x2_bit_exact() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_fpp_case(
+            w: usize,
+            h: usize,
+            lcu_size: usize,
+            bd: i32,
+            gop_size: i32,
+            intra_period: i32,
+            n_frames: usize,
+            patch_cols: usize,
+            patch_rows: usize,
+            max_dpb: usize,
+            crf: Option<f32>,
+            lookahead: usize,
+            with_lf: bool,
+            preset: Preset,
+            threads: usize,
+        ) -> (Vec<u8>, Vec<Vec<u8>>, Vec<(i32, i32, i32, PicType)>, Vec<Pel>) {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = w;
+            cfg.height = h;
+            cfg.lcu_size = lcu_size;
+            cfg.bit_depth = bd;
+            cfg.sample_precision = bd;
+            cfg.profile_id = if bd == 10 {
+                AVS3_PROFILE_HIGH_10
+            } else {
+                AVS3_PROFILE_HIGH_8
+            };
+            apply_preset_to_cfg(&mut cfg, preset, Tune::Default);
+            cfg.qp = 32;
+            cfg.crf = crf;
+            cfg.lookahead = lookahead;
+            cfg.cutree = lookahead > 0;
+            cfg.cudqp_enable = lookahead > 0;
+            cfg.low_delay = false;
+            cfg.gop_size = gop_size;
+            cfg.intra_period = intra_period;
+            cfg.patch_cols = patch_cols;
+            cfg.patch_rows = patch_rows;
+            cfg.max_dpb_size = max_dpb;
+            cfg.threads = threads;
+            cfg.dbf_enable = true;
+            cfg.emit_md5 = true;
+            cfg.esao_enable = with_lf;
+            cfg.ccsao_enable = with_lf;
+            cfg.alf_enable = with_lf;
+            cfg.ealf_enable = with_lf;
+            cfg.smvd_enable = true;
+            cfg.bgc_enable = true;
+            cfg.bio_enable = true;
+            cfg.dmvr_enable = true;
+            cfg.obmc_enable = true;
+            cfg.awp_enable = true;
+            cfg.affine_enable = true;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create FPP encoder");
+            let mut out = Vec::new();
+            let mut bs = Vec::new();
+            let mut patches = Vec::new();
+            let mut stats = Vec::new();
+            let mut recons = Vec::new();
+            let mut rec_pois = Vec::new();
+
+            let mut collect_rec = |e: &mut Avs3Encoder, force: bool| {
+                while let Some(rec) = e.pop_recon(force) {
+                    rec_pois.push(rec.poi);
+                    for y in 0..rec.height {
+                        recons.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        recons.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        recons.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            };
+
+            for f in 0..n_frames {
+                let mut pic = make_pattern_pic(w, h, bd, f * 5 + 1);
+                pic.poi = f as i32;
+                if let Some(st) = enc
+                    .encode_with_patch_cb(Some(&pic), &mut out, |_pidx, pbytes| {
+                        patches.push(pbytes.to_vec());
+                    })
+                    .expect("encode frame")
+                {
+                    assert!(st.has_pkt);
+                    bs.extend_from_slice(&out);
+                    stats.push((st.doi, st.poi, st.qp, st.pic_type));
+                }
+                collect_rec(&mut enc, false);
+            }
+            loop {
+                match enc
+                    .encode_with_patch_cb(None, &mut out, |_pidx, pbytes| {
+                        patches.push(pbytes.to_vec());
+                    })
+                    .expect("flush frame")
+                {
+                    Some(st) if st.has_pkt => {
+                        bs.extend_from_slice(&out);
+                        stats.push((st.doi, st.poi, st.qp, st.pic_type));
+                    }
+                    _ => break,
+                }
+                collect_rec(&mut enc, false);
+            }
+            collect_rec(&mut enc, true);
+
+            assert_eq!(stats.len(), n_frames, "exact encoded packet count");
+            let expected_pois: Vec<i32> = (0..n_frames as i32).collect();
+            assert_eq!(rec_pois, expected_pois, "strict ascending display order recon POIs");
+            (bs, patches, stats, recons)
+        }
+
+        /* Case 1: RA-B GOP-4, 1x1 patch (pure 2-way leaf FPP), 8-bit, full HP tools + ESAO/CCSAO/EALF */
+        let (bs1, p1, st1, rec1) =
+            run_fpp_case(128, 128, 64, 8, 4, 16, 11, 1, 1, 0, None, 0, true, Preset::Veryfast, 1);
+        let (bs4, p4, st4, rec4) =
+            run_fpp_case(128, 128, 64, 8, 4, 16, 11, 1, 1, 0, None, 0, true, Preset::Veryfast, 4);
+        assert_eq!(st1, st4, "GOP-4 1x1 FPP stats mismatch");
+        assert_eq!(p1, p4, "GOP-4 1x1 FPP on_patch mismatch");
+        assert_eq!(bs1, bs4, "GOP-4 1x1 FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(rec1, rec4, "GOP-4 1x1 FPP 4T vs 1T recon mismatch");
+
+        /* Case 2: RA-B GOP-8 level-order (Wave 2 {B2,B6} + Wave 3 {B1,B3,B5,B7}), 1x1 patch, 8-bit, CRF+LA+Cutree */
+        let (bs1, p1, st1, rec1) = run_fpp_case(
+            128, 128, 64, 8, 8, 32, 18, 1, 1, 0, Some(28.0), 8, false, Preset::Fast, 1,
+        );
+        let (bs4, p4, st4, rec4) = run_fpp_case(
+            128, 128, 64, 8, 8, 32, 18, 1, 1, 0, Some(28.0), 8, false, Preset::Fast, 4,
+        );
+        assert_eq!(st1, st4, "GOP-8 1x1 CRF+LA FPP stats mismatch");
+        assert_eq!(p1, p4, "GOP-8 1x1 CRF+LA FPP on_patch mismatch");
+        assert_eq!(bs1, bs4, "GOP-8 1x1 CRF+LA FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(rec1, rec4, "GOP-8 1x1 CRF+LA FPP 4T vs 1T recon mismatch");
+
+        /* Case 3: RA-B GOP-8 level-order, 2x2 patches + ESAO/CCSAO/EALF + 10-bit (4T & 8T vs 1T) */
+        let (bs1, p1, st1, rec1) = run_fpp_case(
+            256, 256, 64, 10, 8, 32, 10, 2, 2, 0, None, 0, true, Preset::Superfast, 1,
+        );
+        let (bs4, p4, st4, rec4) = run_fpp_case(
+            256, 256, 64, 10, 8, 32, 10, 2, 2, 0, None, 0, true, Preset::Superfast, 4,
+        );
+        let (bs8, p8, st8, rec8) = run_fpp_case(
+            256, 256, 64, 10, 8, 32, 10, 2, 2, 0, None, 0, true, Preset::Superfast, 8,
+        );
+        assert_eq!(st1, st4);
+        assert_eq!(st1, st8);
+        assert_eq!(p1, p4);
+        assert_eq!(p1, p8);
+        assert_eq!(bs1, bs4, "GOP-8 2x2 10-bit LF FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(bs1, bs8, "GOP-8 2x2 10-bit LF FPP 8T vs 1T bitstream mismatch");
+        assert_eq!(rec1, rec4, "GOP-8 2x2 10-bit LF FPP 4T vs 1T recon mismatch");
+        assert_eq!(rec1, rec8, "GOP-8 2x2 10-bit LF FPP 8T vs 1T recon mismatch");
+
+        /* Case 4: Tight max_dpb_size=6 GOP-8 fallback + mid-wave intra_period=10 */
+        let (bs1, _, st1, rec1) = run_fpp_case(
+            128, 128, 64, 8, 8, 10, 17, 1, 1, 6, None, 0, false, Preset::Ultrafast, 1,
+        );
+        let (bs4, _, st4, rec4) = run_fpp_case(
+            128, 128, 64, 8, 8, 10, 17, 1, 1, 6, None, 0, false, Preset::Ultrafast, 4,
+        );
+        assert_eq!(st1, st4, "Tight-DPB GOP-8 mid-wave I stats mismatch");
+        assert_eq!(bs1, bs4, "Tight-DPB GOP-8 mid-wave I 4T vs 1T bitstream mismatch");
+        assert_eq!(rec1, rec4, "Tight-DPB GOP-8 mid-wave I 4T vs 1T recon mismatch");
+    }
+
+    #[test]
+    fn test_p2_persistent_pool_dbf_and_lf_multiframe_0b_exact() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+
+        for (bd, patch_cols, patch_rows, cplf) in [(8, 2, 2, false), (10, 1, 1, true)] {
+            let run = |threads: usize| -> (Vec<u8>, Vec<Pel>) {
+                let mut cfg = Avs3Cfg::default();
+                cfg.width = 256;
+                cfg.height = 256;
+                cfg.lcu_size = 64;
+                cfg.bit_depth = bd;
+                cfg.sample_precision = bd;
+                cfg.profile_id = if bd == 10 {
+                    AVS3_PROFILE_HIGH_10
+                } else {
+                    AVS3_PROFILE_HIGH_8
+                };
+                apply_preset_to_cfg(&mut cfg, Preset::Veryfast, Tune::Default);
+                cfg.qp = 30;
+                cfg.low_delay = true;
+                cfg.gop_size = 1;
+                cfg.intra_period = 16;
+                cfg.lookahead = 0;
+                cfg.patch_cols = patch_cols;
+                cfg.patch_rows = patch_rows;
+                cfg.cross_patch_lf = cplf;
+                cfg.dbf_enable = true;
+                cfg.esao_enable = true;
+                cfg.ccsao_enable = true;
+                cfg.alf_enable = true;
+                cfg.ealf_enable = true;
+                cfg.emit_md5 = true;
+                cfg.threads = threads;
+
+                let mut enc = Avs3Encoder::new(&cfg).expect("create pool DBF/LF encoder");
+                let mut out = Vec::new();
+                let mut bs = Vec::new();
+                let mut rec_all = Vec::new();
+                for f in 0..4 {
+                    let mut p = make_pattern_pic(256, 256, bd, f * 9);
+                    p.poi = f as i32;
+                    let st = enc.encode(Some(&p), &mut out).unwrap().unwrap();
+                    assert!(st.has_pkt);
+                    bs.extend_from_slice(&out);
+                    let rec = enc.pop_recon(false).unwrap();
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+                (bs, rec_all)
+            };
+
+            let (bs1, r1) = run(1);
+            let (bs4, r4) = run(4);
+            let (bs8, r8) = run(8);
+            assert_eq!(bs1, bs4, "Persistent pool DBF+LF 4T vs 1T bitstream mismatch (bd={bd})");
+            assert_eq!(r1, r4, "Persistent pool DBF+LF 4T vs 1T recon mismatch (bd={bd})");
+            assert_eq!(bs1, bs8, "Persistent pool DBF+LF 8T vs 1T bitstream mismatch (bd={bd})");
+            assert_eq!(r1, r8, "Persistent pool DBF+LF 8T vs 1T recon mismatch (bd={bd})");
+        }
+    }
+
+    #[test]
+    fn test_p2_preset_curve_mtt_depth_and_maec_undo_parity() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+
+        /* Verify mtt_max_depth monotonic ladder and 0B ST == MT across key rebalanced presets */
+        let ladder = [
+            (Preset::Ultrafast, 0u8),
+            (Preset::Superfast, 0u8),
+            (Preset::Veryfast, 1u8),
+            (Preset::Fast, 1u8),
+            (Preset::Medium, 2u8),
+            (Preset::Slow, 2u8),
+            (Preset::Veryslow, 3u8),
+            (Preset::Placebo, 6u8),
+        ];
+        for (preset, expected_mtt) in ladder {
+            let p = PresetParams::from_preset(preset, Tune::Default);
+            assert_eq!(p.mtt_max_depth, expected_mtt, "mtt_max_depth mismatch for {preset:?}");
+        }
+
+        for preset in [Preset::Ultrafast, Preset::Veryfast, Preset::Medium, Preset::Slow] {
+            let run = |threads: usize| -> Vec<u8> {
+                let mut cfg = Avs3Cfg::default();
+                cfg.width = 128;
+                cfg.height = 128;
+                cfg.lcu_size = 64;
+                apply_preset_to_cfg(&mut cfg, preset, Tune::Default);
+                cfg.qp = 32;
+                cfg.lookahead = 0;
+                cfg.low_delay = false;
+                cfg.gop_size = 4;
+                cfg.intra_period = 16;
+                cfg.patch_cols = 1;
+                cfg.patch_rows = 1;
+                cfg.threads = threads;
+                let mut enc = Avs3Encoder::new(&cfg).expect("create preset enc");
+                let mut out = Vec::new();
+                let mut bs = Vec::new();
+                for f in 0..5 {
+                    let mut p = make_pattern_pic(128, 128, 8, f * 7);
+                    p.poi = f as i32;
+                    if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                        assert!(st.has_pkt);
+                        bs.extend_from_slice(&out);
+                    }
+                    while enc.pop_recon(false).is_some() {}
+                }
+                while let Some(st) = enc.encode(None, &mut out).unwrap() {
+                    assert!(st.has_pkt);
+                    bs.extend_from_slice(&out);
+                    while enc.pop_recon(false).is_some() {}
+                }
+                while enc.pop_recon(true).is_some() {}
+                bs
+            };
+            let b1 = run(1);
+            let b4 = run(4);
+            assert!(!b1.is_empty());
+            assert_eq!(b1, b4, "Preset {preset:?} 1x1 FPP 4T vs 1T bitstream mismatch");
+        }
     }
 }

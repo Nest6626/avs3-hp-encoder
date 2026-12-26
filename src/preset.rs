@@ -37,6 +37,32 @@ impl Tune {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RdoqMode {
+    #[default]
+    Off,
+    WinnerOnly,
+    Top2,
+    Full,
+}
+
+impl RdoqMode {
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WinnerOnly => "winner",
+            Self::Top2 => "top2",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeSubpel {
     None,
     Half4,
@@ -160,6 +186,7 @@ impl Preset {
 #[derive(Debug, Clone, Copy)]
 pub struct PresetParams {
     pub max_rdo_depth: i32,
+    pub mtt_max_depth: u8,
     pub allow_bt: bool,
     pub allow_eqt: bool,
     pub max_eqt_size: usize,
@@ -196,6 +223,17 @@ pub struct PresetParams {
     pub hierarchical_me: bool,
     pub default_lookahead: usize,
     pub rdoq_enable: bool,
+    pub rdoq_mode: RdoqMode,
+    pub tree_prune_level: u8,
+    pub cu_cache_enable: bool,
+    pub skip_screen_k: usize,
+    pub awp_step: usize,
+    pub awp_rdo_k: usize,
+    pub affine_search_level: u8,
+    pub affine_amvr_modes: usize,
+    pub bgc_screen_only: bool,
+    pub sbt_modes_mask: u8,
+    pub isc_rdo_level: u8,
     pub smvd_enable: bool,
     pub esao_enable: bool,
     pub alf_enable: bool,
@@ -210,6 +248,19 @@ pub struct PresetParams {
 }
 
 impl PresetParams {
+    /// Resolve effective `RdoqMode` combining preset default with CLI `--rdoq 0|1` override.
+    #[inline]
+    pub const fn resolve_rdoq_mode(self, rdoq_enable: bool) -> RdoqMode {
+        if !rdoq_enable {
+            RdoqMode::Off
+        } else {
+            match self.rdoq_mode {
+                RdoqMode::Off => RdoqMode::WinnerOnly,
+                mode => mode,
+            }
+        }
+    }
+
     pub fn from_preset(preset: Preset, tune: Tune) -> Self {
         let resolved = preset.with_tune(tune);
         let is_zl = resolved.is_zerolatency();
@@ -218,7 +269,8 @@ impl PresetParams {
 
         let mut p = match base {
             Preset::Ultrafast => Self {
-                max_rdo_depth: 2,
+                max_rdo_depth: 3,
+                mtt_max_depth: 0,
                 allow_bt: false,
                 allow_eqt: false,
                 max_eqt_size: 32,
@@ -228,7 +280,7 @@ impl PresetParams {
                 fast_rmd_bits: true,
                 skip_top_k: 2,
                 skip_early_exit_scale: 0.35,
-                intra_in_inter_thresh: 1.15,
+                intra_in_inter_thresh: 4.0,
                 max_refs_l0: 1,
                 max_refs_l1: 1,
                 me_search_range: 16,
@@ -236,7 +288,7 @@ impl PresetParams {
                 bi_refine_iters: 0,
                 try_ist_top_k: 0,
                 try_sbt: false,
-                default_dbf: false,
+                default_dbf: true,
                 default_tscpm: false,
                 default_ist: false,
                 default_sbt: false,
@@ -253,8 +305,19 @@ impl PresetParams {
                 ibc_rdo_top_k: 1,
                 single_pass_commit: true,
                 hierarchical_me: false,
-                default_lookahead: 8,
+                default_lookahead: 0,
                 rdoq_enable: false,
+                rdoq_mode: RdoqMode::Off,
+                tree_prune_level: 4,
+                cu_cache_enable: false,
+                skip_screen_k: 2,
+                awp_step: 4,
+                awp_rdo_k: 1,
+                affine_search_level: 0,
+                affine_amvr_modes: 1,
+                bgc_screen_only: true,
+                sbt_modes_mask: 1,
+                isc_rdo_level: 0,
                 smvd_enable: false,
                 esao_enable: false,
                 alf_enable: false,
@@ -269,16 +332,17 @@ impl PresetParams {
             },
             Preset::Superfast => Self {
                 max_rdo_depth: 3,
-                allow_bt: true,
+                mtt_max_depth: 0,
+                allow_bt: false,
                 allow_eqt: false,
                 max_eqt_size: 32,
                 min_cu_size_rdo: 16,
                 intra_rmd_modes: 9,
-                intra_rdo_top_k: 2,
+                intra_rdo_top_k: 1,
                 fast_rmd_bits: true,
                 skip_top_k: 3,
                 skip_early_exit_scale: 0.25,
-                intra_in_inter_thresh: 1.25,
+                intra_in_inter_thresh: 3.0,
                 max_refs_l0: 1,
                 max_refs_l1: 1,
                 me_search_range: 16,
@@ -287,24 +351,35 @@ impl PresetParams {
                 try_ist_top_k: 0,
                 try_sbt: false,
                 default_dbf: true,
-                default_tscpm: false,
+                default_tscpm: true,
                 default_ist: false,
                 default_sbt: false,
                 default_cudqp: false,
                 auto_patch_for_mt: true,
                 is_zerolatency: is_zl,
-                default_amvr: false,
-                default_umve: false,
+                default_amvr: true,
+                default_umve: true,
                 default_ibc: false,
                 default_isc: false,
                 amvr_max_modes: 2,
-                umve_max_steps: 3,
+                umve_max_steps: 2,
                 ibc_search_range: 48,
                 ibc_rdo_top_k: 1,
                 single_pass_commit: false,
                 hierarchical_me: false,
-                default_lookahead: 8,
+                default_lookahead: 0,
                 rdoq_enable: false,
+                rdoq_mode: RdoqMode::Off,
+                tree_prune_level: 3,
+                cu_cache_enable: true,
+                skip_screen_k: 2,
+                awp_step: 4,
+                awp_rdo_k: 1,
+                affine_search_level: 0,
+                affine_amvr_modes: 1,
+                bgc_screen_only: true,
+                sbt_modes_mask: 1,
+                isc_rdo_level: 0,
                 smvd_enable: false,
                 esao_enable: false,
                 alf_enable: false,
@@ -318,7 +393,8 @@ impl PresetParams {
                 obmc_enable: false,
             },
             Preset::Veryfast => Self {
-                max_rdo_depth: 3,
+                max_rdo_depth: 4,
+                mtt_max_depth: 1,
                 allow_bt: true,
                 allow_eqt: false,
                 max_eqt_size: 32,
@@ -328,7 +404,7 @@ impl PresetParams {
                 fast_rmd_bits: true,
                 skip_top_k: 4,
                 skip_early_exit_scale: 0.15,
-                intra_in_inter_thresh: 1.35,
+                intra_in_inter_thresh: 2.0,
                 max_refs_l0: 1,
                 max_refs_l1: 1,
                 me_search_range: 24,
@@ -348,15 +424,26 @@ impl PresetParams {
                 default_ibc: false,
                 default_isc: false,
                 amvr_max_modes: 3,
-                umve_max_steps: 4,
+                umve_max_steps: 3,
                 ibc_search_range: 64,
                 ibc_rdo_top_k: 1,
                 single_pass_commit: false,
                 hierarchical_me: false,
                 default_lookahead: 8,
                 rdoq_enable: false,
-                smvd_enable: false,
-                esao_enable: false,
+                rdoq_mode: RdoqMode::Off,
+                tree_prune_level: 3,
+                cu_cache_enable: true,
+                skip_screen_k: 3,
+                awp_step: 4,
+                awp_rdo_k: 1,
+                affine_search_level: 0,
+                affine_amvr_modes: 1,
+                bgc_screen_only: true,
+                sbt_modes_mask: 1,
+                isc_rdo_level: 0,
+                smvd_enable: true,
+                esao_enable: true,
                 alf_enable: false,
                 ealf_enable: false,
                 awp_enable: false,
@@ -369,23 +456,24 @@ impl PresetParams {
             },
             Preset::Fast => Self {
                 max_rdo_depth: 4,
+                mtt_max_depth: 1,
                 allow_bt: true,
                 allow_eqt: false,
                 max_eqt_size: 32,
                 min_cu_size_rdo: 8,
                 intra_rmd_modes: 17,
-                intra_rdo_top_k: 3,
+                intra_rdo_top_k: 2,
                 fast_rmd_bits: true,
-                skip_top_k: 5,
+                skip_top_k: 4,
                 skip_early_exit_scale: 0.08,
                 intra_in_inter_thresh: 1.5,
                 max_refs_l0: 2,
                 max_refs_l1: 1,
-                me_search_range: 24,
+                me_search_range: 32,
                 me_subpel: MeSubpel::Qpel4,
                 bi_refine_iters: 1,
                 try_ist_top_k: 1,
-                try_sbt: true,
+                try_sbt: false,
                 default_dbf: true,
                 default_tscpm: true,
                 default_ist: false,
@@ -403,42 +491,54 @@ impl PresetParams {
                 ibc_rdo_top_k: 1,
                 single_pass_commit: false,
                 hierarchical_me: true,
-                default_lookahead: 8,
+                default_lookahead: 12,
                 rdoq_enable: false,
+                rdoq_mode: RdoqMode::Off,
+                tree_prune_level: 3,
+                cu_cache_enable: true,
+                skip_screen_k: 3,
+                awp_step: 4,
+                awp_rdo_k: 1,
+                affine_search_level: 0,
+                affine_amvr_modes: 1,
+                bgc_screen_only: true,
+                sbt_modes_mask: 1,
+                isc_rdo_level: 0,
                 smvd_enable: true,
-                esao_enable: false,
-                alf_enable: false,
+                esao_enable: true,
+                alf_enable: true,
                 ealf_enable: false,
                 awp_enable: false,
                 affine_enable: false,
-                ccsao_enable: false,
+                ccsao_enable: true,
                 bgc_enable: false,
                 bio_enable: false,
                 dmvr_enable: false,
-                obmc_enable: false,
+                obmc_enable: true,
             },
             Preset::Medium => Self {
                 max_rdo_depth: 5,
+                mtt_max_depth: 2,
                 allow_bt: true,
-                allow_eqt: true,
+                allow_eqt: false,
                 max_eqt_size: 32,
                 min_cu_size_rdo: 8,
-                intra_rmd_modes: 33,
-                intra_rdo_top_k: 4,
+                intra_rmd_modes: 25,
+                intra_rdo_top_k: 3,
                 fast_rmd_bits: true,
-                skip_top_k: 8,
+                skip_top_k: 6,
                 skip_early_exit_scale: 0.0,
-                intra_in_inter_thresh: 0.0,
+                intra_in_inter_thresh: 1.0,
                 max_refs_l0: 2,
                 max_refs_l1: 2,
-                me_search_range: 32,
+                me_search_range: 40,
                 me_subpel: MeSubpel::Qpel4,
                 bi_refine_iters: 1,
-                try_ist_top_k: 2,
-                try_sbt: true,
+                try_ist_top_k: 1,
+                try_sbt: false,
                 default_dbf: true,
                 default_tscpm: true,
-                default_ist: false,
+                default_ist: true,
                 default_sbt: false,
                 default_cudqp: false,
                 auto_patch_for_mt: true,
@@ -455,36 +555,48 @@ impl PresetParams {
                 hierarchical_me: true,
                 default_lookahead: 16,
                 rdoq_enable: true,
+                rdoq_mode: RdoqMode::WinnerOnly,
+                tree_prune_level: 2,
+                cu_cache_enable: true,
+                skip_screen_k: 4,
+                awp_step: 4,
+                awp_rdo_k: 1,
+                affine_search_level: 0,
+                affine_amvr_modes: 1,
+                bgc_screen_only: true,
+                sbt_modes_mask: 1,
+                isc_rdo_level: 0,
                 smvd_enable: true,
                 esao_enable: true,
                 alf_enable: true,
                 ealf_enable: false,
                 awp_enable: false,
-                affine_enable: false,
-                ccsao_enable: false,
-                bgc_enable: false,
-                bio_enable: false,
+                affine_enable: true,
+                ccsao_enable: true,
+                bgc_enable: true,
+                bio_enable: true,
                 dmvr_enable: false,
-                obmc_enable: false,
+                obmc_enable: true,
             },
             Preset::Slow => Self {
-                max_rdo_depth: 6,
+                max_rdo_depth: 5,
+                mtt_max_depth: 2,
                 allow_bt: true,
                 allow_eqt: true,
-                max_eqt_size: 64,
+                max_eqt_size: 32,
                 min_cu_size_rdo: 4,
                 intra_rmd_modes: 33,
-                intra_rdo_top_k: 5,
+                intra_rdo_top_k: 4,
                 fast_rmd_bits: false,
-                skip_top_k: 12,
+                skip_top_k: 8,
                 skip_early_exit_scale: 0.0,
-                intra_in_inter_thresh: 0.0,
+                intra_in_inter_thresh: 0.5,
                 max_refs_l0: 3,
                 max_refs_l1: 2,
                 me_search_range: 48,
                 me_subpel: MeSubpel::Qpel8,
                 bi_refine_iters: 2,
-                try_ist_top_k: 3,
+                try_ist_top_k: 2,
                 try_sbt: true,
                 default_dbf: true,
                 default_tscpm: true,
@@ -498,13 +610,24 @@ impl PresetParams {
                 default_ibc: false,
                 default_isc: false,
                 amvr_max_modes: 5,
-                umve_max_steps: 8,
+                umve_max_steps: 5,
                 ibc_search_range: 128,
                 ibc_rdo_top_k: 2,
                 single_pass_commit: false,
                 hierarchical_me: true,
-                default_lookahead: 16,
+                default_lookahead: 24,
                 rdoq_enable: true,
+                rdoq_mode: RdoqMode::WinnerOnly,
+                tree_prune_level: 2,
+                cu_cache_enable: true,
+                skip_screen_k: 5,
+                awp_step: 4,
+                awp_rdo_k: 1,
+                affine_search_level: 1,
+                affine_amvr_modes: 1,
+                bgc_screen_only: true,
+                sbt_modes_mask: 1,
+                isc_rdo_level: 0,
                 smvd_enable: true,
                 esao_enable: true,
                 alf_enable: true,
@@ -519,19 +642,20 @@ impl PresetParams {
             },
             Preset::Veryslow => Self {
                 max_rdo_depth: 6,
+                mtt_max_depth: 3,
                 allow_bt: true,
                 allow_eqt: true,
                 max_eqt_size: 64,
                 min_cu_size_rdo: 4,
-                intra_rmd_modes: 65,
-                intra_rdo_top_k: 6,
+                intra_rmd_modes: 49,
+                intra_rdo_top_k: 5,
                 fast_rmd_bits: false,
-                skip_top_k: 16,
+                skip_top_k: 12,
                 skip_early_exit_scale: 0.0,
-                intra_in_inter_thresh: 0.0,
+                intra_in_inter_thresh: 0.25,
                 max_refs_l0: 4,
                 max_refs_l1: 2,
-                me_search_range: 56,
+                me_search_range: 64,
                 me_subpel: MeSubpel::Qpel8,
                 bi_refine_iters: 3,
                 try_ist_top_k: 4,
@@ -553,8 +677,19 @@ impl PresetParams {
                 ibc_rdo_top_k: 2,
                 single_pass_commit: false,
                 hierarchical_me: true,
-                default_lookahead: 16,
+                default_lookahead: 32,
                 rdoq_enable: true,
+                rdoq_mode: RdoqMode::Top2,
+                tree_prune_level: 1,
+                cu_cache_enable: true,
+                skip_screen_k: 6,
+                awp_step: 2,
+                awp_rdo_k: 1,
+                affine_search_level: 1,
+                affine_amvr_modes: 2,
+                bgc_screen_only: true,
+                sbt_modes_mask: 3,
+                isc_rdo_level: 0,
                 smvd_enable: true,
                 esao_enable: true,
                 alf_enable: true,
@@ -569,6 +704,7 @@ impl PresetParams {
             },
             Preset::Placebo => Self {
                 max_rdo_depth: 6,
+                mtt_max_depth: 6,
                 allow_bt: true,
                 allow_eqt: true,
                 max_eqt_size: 64,
@@ -580,8 +716,8 @@ impl PresetParams {
                 skip_early_exit_scale: 0.0,
                 intra_in_inter_thresh: 0.0,
                 max_refs_l0: 4,
-                max_refs_l1: 2,
-                me_search_range: 64,
+                max_refs_l1: 4,
+                me_search_range: 96,
                 me_subpel: MeSubpel::Qpel8,
                 bi_refine_iters: 4,
                 try_ist_top_k: 8,
@@ -600,11 +736,22 @@ impl PresetParams {
                 amvr_max_modes: 5,
                 umve_max_steps: 8,
                 ibc_search_range: 128,
-                ibc_rdo_top_k: 2,
+                ibc_rdo_top_k: 4,
                 single_pass_commit: false,
                 hierarchical_me: true,
-                default_lookahead: 16,
+                default_lookahead: 40,
                 rdoq_enable: true,
+                rdoq_mode: RdoqMode::Full,
+                tree_prune_level: 0,
+                cu_cache_enable: false,
+                skip_screen_k: 0,
+                awp_step: 1,
+                awp_rdo_k: 2,
+                affine_search_level: 2,
+                affine_amvr_modes: 3,
+                bgc_screen_only: false,
+                sbt_modes_mask: 3,
+                isc_rdo_level: 0,
                 smvd_enable: true,
                 esao_enable: true,
                 alf_enable: true,
@@ -620,7 +767,8 @@ impl PresetParams {
             _ => unreachable!(),
         };
 
-        /* Zerolatency specialization: tighter sub-frame latency & P-only refs */
+        /* Zerolatency specialization: P-only refs, 0 lookahead, B-only tools off;
+         * keep zl-ultrafast/zl-superfast single-pass DBF-only, unlock P-valid M7/M8 tools on zl-veryfast+. */
         if is_zl {
             p.max_refs_l1 = 0;
             p.bi_refine_iters = 0;
@@ -628,19 +776,20 @@ impl PresetParams {
             p.auto_patch_for_mt = true;
             p.default_lookahead = 0;
             p.smvd_enable = false;
-            p.esao_enable = false;
-            p.alf_enable = false;
-            p.ealf_enable = false;
-            p.awp_enable = false;
-            p.affine_enable = false;
-            p.ccsao_enable = false;
             p.bgc_enable = false;
             p.bio_enable = false;
             p.dmvr_enable = false;
-            p.obmc_enable = false;
-            if matches!(base, Preset::Ultrafast | Preset::Superfast | Preset::Veryfast | Preset::Fast) {
-                p.max_refs_l0 = 1;
-            } else if matches!(base, Preset::Medium) {
+            if matches!(base, Preset::Ultrafast | Preset::Superfast) {
+                p.esao_enable = false;
+                p.ccsao_enable = false;
+                p.alf_enable = false;
+                p.ealf_enable = false;
+                p.single_pass_commit = true;
+            }
+            if matches!(
+                base,
+                Preset::Ultrafast | Preset::Superfast | Preset::Veryfast | Preset::Fast | Preset::Medium
+            ) {
                 p.max_refs_l0 = 1;
             } else {
                 p.max_refs_l0 = 2;
@@ -652,6 +801,15 @@ impl PresetParams {
             p.default_isc = true;
             p.default_amvr = true;
             p.default_umve = true;
+            p.isc_rdo_level = if matches!(base, Preset::Slow | Preset::Veryslow | Preset::Placebo) {
+                2
+            } else {
+                1
+            };
+            if matches!(base, Preset::Fast | Preset::Medium) {
+                p.awp_enable = false;
+                p.dmvr_enable = false;
+            }
         }
 
         p
@@ -718,16 +876,18 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
         cfg.low_delay = true;
         cfg.gop_size = 1;
         cfg.smvd_enable = false;
-        cfg.esao_enable = false;
-        cfg.alf_enable = false;
-        cfg.ealf_enable = false;
-        cfg.awp_enable = false;
-        cfg.affine_enable = false;
-        cfg.ccsao_enable = false;
         cfg.bgc_enable = false;
         cfg.bio_enable = false;
         cfg.dmvr_enable = false;
-        cfg.obmc_enable = false;
+        if matches!(
+            resolved.base_level(),
+            Preset::Ultrafast | Preset::Superfast
+        ) {
+            cfg.esao_enable = false;
+            cfg.ccsao_enable = false;
+            cfg.alf_enable = false;
+            cfg.ealf_enable = false;
+        }
         cfg.max_dpb_size = match resolved.base_level() {
             Preset::Slow | Preset::Veryslow | Preset::Placebo => 3,
             _ => 2,
@@ -823,17 +983,130 @@ mod tests {
 
         let uf = PresetParams::from_preset(Preset::Ultrafast, Tune::Default);
         assert!(uf.single_pass_commit);
+        assert!(uf.default_dbf);
         assert!(!uf.hierarchical_me);
-        assert_eq!(uf.default_lookahead, 8);
-        assert!(!PresetParams::from_preset(Preset::Superfast, Tune::Default).single_pass_commit);
-        assert!(!PresetParams::from_preset(Preset::Veryfast, Tune::Default).hierarchical_me);
-        assert!(PresetParams::from_preset(Preset::Fast, Tune::Default).hierarchical_me);
-        assert_eq!(
-            PresetParams::from_preset(Preset::Medium, Tune::Default).default_lookahead,
-            16
-        );
+        assert_eq!(uf.max_rdo_depth, 3);
+        assert_eq!(uf.mtt_max_depth, 0);
+        assert_eq!(uf.default_lookahead, 0);
+        assert_eq!(uf.tree_prune_level, 4);
+        assert!(!uf.cu_cache_enable);
+        assert_eq!(uf.rdoq_mode, RdoqMode::Off);
+
+        let sf = PresetParams::from_preset(Preset::Superfast, Tune::Default);
+        assert!(!sf.single_pass_commit);
+        assert!(!sf.allow_bt && !sf.allow_eqt);
+        assert_eq!(sf.max_rdo_depth, 3);
+        assert_eq!(sf.mtt_max_depth, 0);
+        assert_eq!(sf.min_cu_size_rdo, 16);
+        assert_eq!(sf.intra_rdo_top_k, 1);
+        assert!(sf.cu_cache_enable);
+        assert!(sf.default_dbf && sf.default_tscpm);
+        assert_eq!(sf.tree_prune_level, 3);
+        assert_eq!(sf.rdoq_mode, RdoqMode::Off);
+
+        let vf = PresetParams::from_preset(Preset::Veryfast, Tune::Default);
+        assert!(!vf.hierarchical_me);
+        assert!(vf.cu_cache_enable);
+        assert_eq!(vf.mtt_max_depth, 1);
+        assert_eq!(vf.tree_prune_level, 3);
+        assert_eq!(vf.rdoq_mode, RdoqMode::Off);
+        assert!(vf.esao_enable && vf.smvd_enable);
+        assert!(!vf.obmc_enable && !vf.alf_enable && !vf.ccsao_enable);
+
+        let fast = PresetParams::from_preset(Preset::Fast, Tune::Default);
+        assert!(fast.hierarchical_me);
+        assert!(fast.cu_cache_enable);
+        assert_eq!(fast.mtt_max_depth, 1);
+        assert_eq!(fast.tree_prune_level, 3);
+        assert_eq!(fast.rdoq_mode, RdoqMode::Off);
+        assert!(!fast.rdoq_enable);
+        assert!(fast.smvd_enable && fast.esao_enable && fast.ccsao_enable && fast.alf_enable && fast.obmc_enable);
+        assert!(!fast.bio_enable && !fast.bgc_enable && !fast.affine_enable && !fast.dmvr_enable && !fast.awp_enable);
+
+        let med = PresetParams::from_preset(Preset::Medium, Tune::Default);
+        assert_eq!(med.default_lookahead, 16);
+        assert_eq!(med.max_rdo_depth, 5);
+        assert_eq!(med.mtt_max_depth, 2);
+        assert!(!med.allow_eqt);
+        assert_eq!(med.min_cu_size_rdo, 8);
+        assert_eq!(med.intra_rmd_modes, 25);
+        assert_eq!(med.intra_rdo_top_k, 3);
+        assert_eq!(med.skip_top_k, 6);
+        assert_eq!(med.tree_prune_level, 2);
+        assert!(med.cu_cache_enable);
+        assert_eq!(med.rdoq_mode, RdoqMode::WinnerOnly);
+        assert_eq!(med.skip_screen_k, 4);
+        assert_eq!(med.affine_search_level, 0);
+        assert!(med.rdoq_enable && med.smvd_enable && med.esao_enable && med.ccsao_enable);
+        assert!(med.alf_enable && !med.ealf_enable && !med.awp_enable && med.affine_enable);
+        assert!(med.bgc_enable && med.bgc_screen_only && med.bio_enable && !med.dmvr_enable && med.obmc_enable);
+        assert!(med.default_ist && !med.default_sbt && !med.try_sbt);
+
+        let slow = PresetParams::from_preset(Preset::Slow, Tune::Default);
+        assert_eq!(slow.max_rdo_depth, 5);
+        assert_eq!(slow.mtt_max_depth, 2);
+        assert!(slow.allow_eqt);
+        assert_eq!(slow.max_eqt_size, 32);
+        assert_eq!(slow.min_cu_size_rdo, 4);
+        assert_eq!(slow.rdoq_mode, RdoqMode::WinnerOnly);
+        assert_eq!(slow.skip_screen_k, 5);
+        assert_eq!(slow.awp_step, 4);
+        assert_eq!(slow.awp_rdo_k, 1);
+        assert_eq!(slow.affine_search_level, 1);
+        assert_eq!(slow.affine_amvr_modes, 1);
+        assert_eq!(slow.sbt_modes_mask, 1);
+        assert!(slow.ealf_enable && slow.ccsao_enable && slow.dmvr_enable && slow.awp_enable && slow.bgc_screen_only);
+
+        let vs = PresetParams::from_preset(Preset::Veryslow, Tune::Default);
+        assert_eq!(vs.max_rdo_depth, 6);
+        assert_eq!(vs.mtt_max_depth, 3);
+        assert_eq!(vs.max_eqt_size, 64);
+        assert_eq!(vs.intra_rmd_modes, 49);
+        assert_eq!(vs.tree_prune_level, 1);
+        assert!(vs.cu_cache_enable);
+        assert_eq!(vs.rdoq_mode, RdoqMode::Top2);
+        assert_eq!(vs.skip_screen_k, 6);
+        assert_eq!(vs.awp_step, 2);
+        assert_eq!(vs.awp_rdo_k, 1);
+        assert_eq!(vs.affine_search_level, 1);
+        assert_eq!(vs.affine_amvr_modes, 2);
+        assert!(vs.bgc_screen_only);
+        assert_eq!(vs.sbt_modes_mask, 3);
+        assert!(vs.default_cudqp);
+
+        assert_eq!(pl.mtt_max_depth, 6);
+        assert_eq!(pl.tree_prune_level, 0);
+        assert!(!pl.cu_cache_enable);
+        assert_eq!(pl.rdoq_mode, RdoqMode::Full);
+        assert_eq!(pl.skip_screen_k, 0);
+        assert_eq!(pl.awp_step, 1);
+        assert_eq!(pl.awp_rdo_k, 2);
+        assert_eq!(pl.affine_search_level, 2);
+        assert_eq!(pl.affine_amvr_modes, 3);
+        assert!(!pl.bgc_screen_only);
+        assert_eq!(pl.sbt_modes_mask, 3);
+        assert_eq!(pl.ibc_rdo_top_k, 4);
+        assert_eq!(pl.me_search_range, 96);
+        assert_eq!(pl.default_lookahead, 40);
+
+        // CLI --rdoq override resolver check
+        assert_eq!(vf.resolve_rdoq_mode(false), RdoqMode::Off);
+        assert_eq!(vf.resolve_rdoq_mode(true), RdoqMode::WinnerOnly);
+        assert_eq!(slow.resolve_rdoq_mode(true), RdoqMode::WinnerOnly);
+        assert_eq!(vs.resolve_rdoq_mode(true), RdoqMode::Top2);
+        assert_eq!(vs.resolve_rdoq_mode(false), RdoqMode::Off);
+        assert_eq!(pl.resolve_rdoq_mode(true), RdoqMode::Full);
+
+        // Zerolatency invariants: zl-uf/sf stay single-pass DBF-only; zl-vf+ unlock P-valid tools
+        let zl_uf = PresetParams::from_preset(Preset::ZlUltrafast, Tune::Default);
+        assert!(zl_uf.single_pass_commit && !zl_uf.esao_enable && !zl_uf.alf_enable);
+        let zl_sf = PresetParams::from_preset(Preset::ZlSuperfast, Tune::Default);
+        assert!(zl_sf.single_pass_commit && !zl_sf.esao_enable && !zl_sf.alf_enable);
         let zl_med = PresetParams::from_preset(Preset::ZlMedium, Tune::Default);
         assert_eq!(zl_med.default_lookahead, 0);
+        assert!(zl_med.esao_enable && zl_med.ccsao_enable && zl_med.alf_enable);
+        assert!(!zl_med.awp_enable && zl_med.affine_enable);
+        assert!(!zl_med.smvd_enable && !zl_med.bgc_enable && !zl_med.bio_enable && !zl_med.dmvr_enable);
 
         let mut cfg_zl_reset = Avs3Cfg::default();
         cfg_zl_reset.lookahead = 16;
@@ -842,40 +1115,12 @@ mod tests {
         assert_eq!(cfg_zl_reset.lookahead, 0);
         assert!(!cfg_zl_reset.cutree);
         assert!(!cfg_zl_reset.smvd_enable);
-        assert!(cfg_zl_reset.rdoq_enable);
-
-        assert!(!PresetParams::from_preset(Preset::Fast, Tune::Default).rdoq_enable);
-        assert!(PresetParams::from_preset(Preset::Fast, Tune::Default).smvd_enable);
-        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).rdoq_enable);
-        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).smvd_enable);
-        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).esao_enable);
-        assert!(PresetParams::from_preset(Preset::Medium, Tune::Default).alf_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).ealf_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).ealf_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).awp_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).affine_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).awp_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).affine_enable);
-        assert!(!cfg_zl_reset.esao_enable);
-        assert!(!cfg_zl_reset.alf_enable);
-        assert!(!cfg_zl_reset.ealf_enable);
-        assert!(!cfg_zl_reset.awp_enable);
-        assert!(!cfg_zl_reset.affine_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).ccsao_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).bgc_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).ccsao_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).bgc_enable);
-        assert!(!cfg_zl_reset.ccsao_enable);
         assert!(!cfg_zl_reset.bgc_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).bio_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).dmvr_enable);
-        assert!(!PresetParams::from_preset(Preset::Medium, Tune::Default).obmc_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).bio_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).dmvr_enable);
-        assert!(PresetParams::from_preset(Preset::Slow, Tune::Default).obmc_enable);
         assert!(!cfg_zl_reset.bio_enable);
         assert!(!cfg_zl_reset.dmvr_enable);
-        assert!(!cfg_zl_reset.obmc_enable);
+        assert!(cfg_zl_reset.rdoq_enable);
+        assert!(cfg_zl_reset.esao_enable && cfg_zl_reset.ccsao_enable && cfg_zl_reset.alf_enable);
+        assert!(!cfg_zl_reset.awp_enable && cfg_zl_reset.affine_enable);
         assert!(!cfg_zl_reset.isc_enable);
 
         let mut cfg_scc = Avs3Cfg::default();
@@ -883,5 +1128,18 @@ mod tests {
         assert!(cfg_scc.ibc_enable);
         assert!(cfg_scc.isc_enable);
         assert_eq!(cfg_scc.num_intra_hmvp_cand, AVS3_MAX_INTRA_HMVP_CAND);
+        assert!(!cfg_scc.awp_enable && !cfg_scc.dmvr_enable);
+        assert_eq!(
+            PresetParams::from_preset(Preset::Medium, Tune::Scc).isc_rdo_level,
+            1
+        );
+        assert_eq!(
+            PresetParams::from_preset(Preset::Slow, Tune::Scc).isc_rdo_level,
+            2
+        );
+        assert_eq!(
+            PresetParams::from_preset(Preset::Fast, Tune::Scc).isc_rdo_level,
+            1
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! (T/AI 109.2-2021, profiles 0x30 8-bit and 0x32 10-bit).
 
 use crate::preset::{Preset, Tune};
+use crate::simd::AlignedVec;
 
 /* =========================================================================
  * Normative Constants (T/AI 109.2-2021 High Profile 0x30 / 0x32)
@@ -79,11 +80,11 @@ pub const fn align_up(v: usize, a: usize) -> usize {
 
 #[inline]
 pub const fn avs3_log2(x: usize) -> usize {
-    let mut n = 0usize;
-    while (1usize << (n + 1)) <= x {
-        n += 1;
+    if x <= 1 {
+        0
+    } else {
+        (usize::BITS - 1 - x.leading_zeros()) as usize
     }
-    n
 }
 
 #[inline]
@@ -926,11 +927,11 @@ pub struct Avs3Pic {
     pub bit_depth: i32,    // 8 or 10
 
     /* Pixel Planes (top-left (0,0) is at y_origin / c_origin inside *_buf) */
-    pub y_buf: Vec<Pel>,
-    pub y_buf_u8: Vec<u8>,       // 8-bit shadow luma plane for AVX2 vpsadbw SAD (empty if >8b)
+    pub y_buf: AlignedVec<Pel>,
+    pub y_buf_u8: AlignedVec<u8>, // 8-bit shadow luma plane for AVX2 vpsadbw SAD (empty if >8b)
     pub y_u8_valid: bool,
-    pub u_buf: Vec<Pel>,
-    pub v_buf: Vec<Pel>,
+    pub u_buf: AlignedVec<Pel>,
+    pub v_buf: AlignedVec<Pel>,
     pub y_origin: usize,
     pub c_origin: usize,
 
@@ -987,8 +988,8 @@ impl Avs3Pic {
         let pad_h_c = pad_h_y >> 1;
         let margin_y = AVS3_PIC_MARGIN;
         let margin_c = AVS3_PIC_MARGIN >> 1;
-        let stride_y = pad_w_y + 2 * margin_y;
-        let stride_c = pad_w_c + 2 * margin_c;
+        let stride_y = align_up(pad_w_y + 2 * margin_y, 64);
+        let stride_c = align_up(pad_w_c + 2 * margin_c, 32);
 
         let y_elems = stride_y * (pad_h_y + 2 * margin_y);
         let c_elems = stride_c * (pad_h_c + 2 * margin_c);
@@ -1015,15 +1016,15 @@ impl Avs3Pic {
             margin_y,
             margin_c,
             bit_depth,
-            y_buf: vec![0; y_elems],
+            y_buf: AlignedVec::zeroed(y_elems),
             y_buf_u8: if bit_depth == 8 {
-                vec![0u8; y_elems]
+                AlignedVec::zeroed(y_elems)
             } else {
-                Vec::new()
+                AlignedVec::new()
             },
             y_u8_valid: false,
-            u_buf: vec![0; c_elems],
-            v_buf: vec![0; c_elems],
+            u_buf: AlignedVec::zeroed(c_elems),
+            v_buf: AlignedVec::zeroed(c_elems),
             y_origin,
             c_origin,
             doi: 0,
@@ -1092,9 +1093,7 @@ impl Avs3Pic {
             if self.y_buf_u8.len() != self.y_buf.len() {
                 self.y_buf_u8.resize(self.y_buf.len(), 0);
             }
-            for (dst, &src) in self.y_buf_u8.iter_mut().zip(self.y_buf.iter()) {
-                *dst = src as u8;
-            }
+            crate::simd::pack_u16_to_u8(&self.y_buf, &mut self.y_buf_u8);
             self.y_u8_valid = true;
         } else {
             self.y_u8_valid = false;
@@ -1395,4 +1394,76 @@ pub struct EncStat {
     pub doi: i32,
     pub poi: i32,
     pub qp: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_avs3_log2_leading_zeros() {
+        let ref_log2 = |x: usize| -> usize {
+            let mut n = 0usize;
+            while (1usize << (n + 1)) <= x {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(avs3_log2(0), 0);
+        assert_eq!(avs3_log2(1), 0);
+        for x in 0..=4096usize {
+            assert_eq!(avs3_log2(x), ref_log2(x), "mismatch at x={x}");
+        }
+        for shift in 1..usize::BITS {
+            let p = 1usize << shift;
+            assert_eq!(avs3_log2(p - 1), (shift - 1) as usize);
+            assert_eq!(avs3_log2(p), shift as usize);
+            if shift + 1 < usize::BITS {
+                assert_eq!(avs3_log2(p + 1), shift as usize);
+            }
+        }
+        assert_eq!(avs3_log2(usize::MAX), (usize::BITS - 1) as usize);
+    }
+
+    #[test]
+    fn test_avs3_pic_aligned_64b() {
+        use crate::simd::SIMD_ALIGN;
+        for &bit_depth in &[8, 10] {
+            for &lcu_size in &[32usize, 64, 128] {
+                for &(w, h) in &[(136usize, 136usize), (160, 128), (192, 144), (256, 128)] {
+                    let pic = Avs3Pic::new(w, h, lcu_size, bit_depth, false);
+                    assert_eq!(pic.stride_y % 64, 0);
+                    assert_eq!(pic.stride_c % 32, 0);
+                    assert_eq!(pic.y_buf.as_ptr() as usize % SIMD_ALIGN, 0);
+                    assert_eq!(pic.u_buf.as_ptr() as usize % SIMD_ALIGN, 0);
+                    assert_eq!(pic.v_buf.as_ptr() as usize % SIMD_ALIGN, 0);
+                    assert_eq!(pic.y_buf_u8.as_ptr() as usize % SIMD_ALIGN, 0);
+                    for y in 0..pic.height as isize {
+                        assert_eq!(pic.y_row(y).as_ptr() as usize % SIMD_ALIGN, 0);
+                        if bit_depth == 8 {
+                            let off = pic.y_offset(0, y);
+                            assert_eq!(pic.y_buf_u8[off..].as_ptr() as usize % SIMD_ALIGN, 0);
+                        }
+                    }
+                    for cy in 0..(pic.height / 2) as isize {
+                        assert_eq!(pic.u_row(cy).as_ptr() as usize % SIMD_ALIGN, 0);
+                        assert_eq!(pic.v_row(cy).as_ptr() as usize % SIMD_ALIGN, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sync_y_u8_pack_exact() {
+        let mut pic = Avs3Pic::new(136, 136, 64, 8, false);
+        for (i, p) in pic.y_buf.iter_mut().enumerate() {
+            *p = ((i * 73 + 17) & 0x03FF) as Pel;
+        }
+        pic.sync_y_u8();
+        assert!(pic.has_y_u8());
+        for (i, (&src, &dst)) in pic.y_buf.iter().zip(pic.y_buf_u8.iter()).enumerate() {
+            assert_eq!(dst, src as u8, "mismatch at {i}");
+        }
+    }
 }

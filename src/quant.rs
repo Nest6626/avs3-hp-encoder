@@ -7,7 +7,7 @@ use crate::simd::{
     sub_block_i16,
 };
 use crate::srcc::{
-    est_eg0_cost_q8, est_scan_region_cost_q8, init_scan_order_pub, srcc_gtx_ctx, srcc_sig_ctx,
+    est_eg0_cost_q8, est_scan_region_cost_q8, get_scan_order_yx, SrccRegionThresholds,
 };
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{avs3_log2, Coeff, Pel, Res};
@@ -101,7 +101,7 @@ pub fn quant_block(
  * ========================================================================= */
 
 /// Measure exact `delta_D + lambda * R` (relative to all-zero block `qcoeff == 0`)
-/// over `(0..=sr_x, 0..=sr_y)` using read-only MAEC context costs.
+/// over `(0..=sr_x, 0..=sr_y)` using TU-cached read-only MAEC context costs.
 #[allow(clippy::too_many_arguments)]
 fn rdoq_eval_block_rd(
     fwd_coeff: &[i32],
@@ -115,12 +115,20 @@ fn rdoq_eval_block_rd(
     step_fwd: f64,
     lambda_per_q8: f64,
     ae: &MaecEncoder,
+    sig_costs: &mut [(u32, u32); 17],
+    cached_sig_base: &mut usize,
+    gtx_costs: &[(u32, u32); 17],
 ) -> (f64, u32) {
-    let mut scan_order = [0u16; 1024];
-    let scan_area = init_scan_order_pub(&mut scan_order, sr_x + 1, sr_y + 1, w);
+    let scan = get_scan_order_yx(sr_x + 1, sr_y + 1);
+    let scan_area = scan.len();
     let last_scan_pos = scan_area - 1;
     let last_set = last_scan_pos >> 4;
     let log2_w = avs3_log2(w);
+    let reg = SrccRegionThresholds::new(sr_x, sr_y, is_chroma, srcc_is_intra);
+    if reg.sig_base != *cached_sig_base {
+        ae.fill_ctx_pair_costs_q8(reg.sig_ctx_base(), &mut sig_costs[..reg.sig_len]);
+        *cached_sig_base = reg.sig_base;
+    }
 
     let mut bits_q8 = est_scan_region_cost_q8(ae, sr_x, w, is_chroma, CTX_SCAN_REGION_X)
         + est_scan_region_cost_q8(ae, sr_y, h, is_chroma, CTX_SCAN_REGION_Y);
@@ -129,8 +137,9 @@ fn rdoq_eval_block_rd(
     let mut is_last_x = false;
     let mut is_last_y = false;
     let mut first_nz_coded = false;
-    let mut pre5_gt0 = [0u8; 5];
-    let mut pre5_gtx = [0u8; 5];
+    let mut pre5_gt0_mask = 0u32;
+    let mut pre5_gt1_mask = 0u32;
+    let mut pre5_gt2_mask = 0u32;
 
     for set_idx in (0..=last_set).rev() {
         let set_pos = set_idx << 4;
@@ -139,18 +148,20 @@ fn rdoq_eval_block_rd(
         } else {
             15
         };
-        let mut set_nz = 0usize;
+        let mut set_nz_mask = 0u32;
 
         for n in (0..=n_start).rev() {
-            let blkpos = scan_order[set_pos + n] as usize;
-            let px = blkpos & (w - 1);
-            let py = blkpos >> log2_w;
-            let sig = if qcoeff[blkpos] != 0 { 1u8 } else { 0u8 };
+            let code = scan[set_pos + n];
+            let px = (code & 31) as usize;
+            let py = (code >> 5) as usize;
+            let blkpos = (py << log2_w) | px;
+            let sig = if qcoeff[blkpos] != 0 { 1u32 } else { 0u32 };
 
             if !((px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x)) {
-                let num_gt0 = (pre5_gt0[0] + pre5_gt0[1] + pre5_gt0[2] + pre5_gt0[3] + pre5_gt0[4]) as usize;
-                let ctx_sig = srcc_sig_ctx(scan_area, px, py, sr_x, sr_y, is_chroma, srcc_is_intra, num_gt0);
-                bits_q8 += ae.est_bin_cost_q8(sig as u32, ctx_sig);
+                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                let rel = reg.sig_ctx_rel(px, py, num_gt0);
+                let (c0, c1) = sig_costs[rel];
+                bits_q8 += if sig != 0 { c1 } else { c0 };
             }
             if sig != 0 {
                 if px == sr_x {
@@ -159,70 +170,43 @@ fn rdoq_eval_block_rd(
                 if py == sr_y {
                     is_last_y = true;
                 }
-                set_nz += 1;
+                set_nz_mask |= 1u32 << n;
             }
-            pre5_gt0.copy_within(0..4, 1);
-            pre5_gt0[0] = sig;
+            pre5_gt0_mask = ((pre5_gt0_mask << 1) | sig) & 0x1F;
         }
 
-        if set_nz == 0 {
-            continue;
-        }
-
-        for n in (0..=n_start).rev() {
-            let blkpos = scan_order[set_pos + n] as usize;
-            let qv = qcoeff[blkpos] as i32;
-            if qv == 0 {
-                continue;
-            }
-            let abs_q = qv.unsigned_abs();
+        while set_nz_mask != 0 {
+            let n = 31 - set_nz_mask.leading_zeros() as usize;
+            set_nz_mask &= !(1u32 << n);
+            let code = scan[set_pos + n];
+            let px = (code & 31) as usize;
+            let py = (code >> 5) as usize;
+            let blkpos = (py << log2_w) | px;
+            let abs_q = (qcoeff[blkpos] as i32).unsigned_abs();
             let abs_c = (fwd_coeff[blkpos] as i64).unsigned_abs() as f64;
-            let px = blkpos & (w - 1);
-            let py = blkpos >> log2_w;
 
             let err_q = abs_c - (abs_q as f64) * step_fwd;
             delta_d += (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
 
-            let mut num_gt1 = 0usize;
-            let mut num_gt2 = 0usize;
-            for &v in &pre5_gtx {
-                if v > 1 {
-                    num_gt1 += 1;
-                }
-                if v > 2 {
-                    num_gt2 += 1;
-                }
-            }
-            let (ctx_gt1, ctx_gt2) = srcc_gtx_ctx(
-                is_chroma,
-                srcc_is_intra,
-                first_nz_coded,
-                px,
-                py,
-                sr_x,
-                sr_y,
-                num_gt1,
-                num_gt2,
-            );
+            let num_gt1 = pre5_gt1_mask.count_ones() as usize;
+            let num_gt2 = pre5_gt2_mask.count_ones() as usize;
+            let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
             first_nz_coded = true;
 
-            let (gt1_c0, gt1_c1) = ae.est_bin_pair_cost_q8(ctx_gt1);
-            let clamped_abs = if abs_q > 1 {
-                let (gt2_c0, gt2_c1) = ae.est_bin_pair_cost_q8(ctx_gt2);
+            let (gt1_c0, gt1_c1) = gtx_costs[rel_gt1];
+            if abs_q > 1 {
+                let (gt2_c0, gt2_c1) = gtx_costs[rel_gt2];
                 if abs_q > 2 {
                     bits_q8 += gt1_c1 + gt2_c1 + est_eg0_cost_q8(abs_q - 3);
-                    3u8
                 } else {
                     bits_q8 += gt1_c1 + gt2_c0;
-                    2u8
                 }
             } else {
                 bits_q8 += gt1_c0;
-                1u8
-            };
+            }
             bits_q8 += 256; // 1 bypass sign bit
-            pre5_gtx.copy_within(0..4, 1);
-            pre5_gtx[0] = clamped_abs;
+            pre5_gt1_mask = ((pre5_gt1_mask << 1) | u32::from(abs_q > 1)) & 0x1F;
+            pre5_gt2_mask = ((pre5_gt2_mask << 1) | u32::from(abs_q > 2)) & 0x1F;
         }
     }
 
@@ -293,17 +277,27 @@ pub fn quant_block_rdoq(
     let mut sr_x = sr_x_cand as usize;
     let mut sr_y = sr_y_cand as usize;
     let log2_w = avs3_log2(w);
-    let mut scan_order = [0u16; 1024];
-    let scan_area = init_scan_order_pub(&mut scan_order, sr_x + 1, sr_y + 1, w);
+    let scan = get_scan_order_yx(sr_x + 1, sr_y + 1);
+    let scan_area = scan.len();
     let last_scan_pos = scan_area - 1;
     let last_set = last_scan_pos >> 4;
+    let reg = SrccRegionThresholds::new(sr_x, sr_y, is_chroma, srcc_is_intra);
+
+    let mut sig_costs = [(0u32, 0u32); 17];
+    let mut gtx_costs = [(0u32, 0u32); 17];
+    ae.fill_ctx_pair_costs_q8(reg.sig_ctx_base(), &mut sig_costs[..reg.sig_len]);
+    let mut cached_sig_base = reg.sig_base;
+    ae.fill_ctx_pair_costs_q8(reg.gtx_ctx_base(), &mut gtx_costs[..reg.gtx_len]);
 
     let mut is_last_x = false;
     let mut is_last_y = false;
     let mut first_nz_coded = false;
-    let mut pre5_gt0 = [0u8; 5];
-    let mut pre5_gtx = [0u8; 5];
+    let mut pre5_gt0_mask = 0u32;
+    let mut pre5_gt1_mask = 0u32;
+    let mut pre5_gt2_mask = 0u32;
     let mut nnz = 0usize;
+    let mut new_sr_x = 0usize;
+    let mut new_sr_y = 0usize;
 
     for set_idx in (0..=last_set).rev() {
         let set_pos = set_idx << 4;
@@ -314,9 +308,10 @@ pub fn quant_block_rdoq(
         };
 
         for n in (0..=n_start).rev() {
-            let blkpos = scan_order[set_pos + n] as usize;
-            let px = blkpos & (w - 1);
-            let py = blkpos >> log2_w;
+            let code = scan[set_pos + n];
+            let px = (code & 31) as usize;
+            let py = (code >> 5) as usize;
+            let blkpos = (py << log2_w) | px;
             let raw = fwd_coeff[blkpos];
             let abs_c = (raw as i64).unsigned_abs() as f64;
             let uf = abs_c * inv_step;
@@ -326,19 +321,8 @@ pub fn quant_block_rdoq(
             let (sig_c0, sig_c1) = if inferred_sig {
                 (0u32, 0u32)
             } else {
-                let num_gt0 =
-                    (pre5_gt0[0] + pre5_gt0[1] + pre5_gt0[2] + pre5_gt0[3] + pre5_gt0[4]) as usize;
-                let ctx_sig = srcc_sig_ctx(
-                    scan_area,
-                    px,
-                    py,
-                    sr_x,
-                    sr_y,
-                    is_chroma,
-                    srcc_is_intra,
-                    num_gt0,
-                );
-                ae.est_bin_pair_cost_q8(ctx_sig)
+                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                sig_costs[reg.sig_ctx_rel(px, py, num_gt0)]
             };
 
             let cost_zero = lambda_per_q8 * (sig_c0 as f64); // relative to D(0)
@@ -346,29 +330,11 @@ pub fn quant_block_rdoq(
             let mut best_cost = cost_zero;
 
             if uf > 0.5 {
-                let mut num_gt1 = 0usize;
-                let mut num_gt2 = 0usize;
-                for &v in &pre5_gtx {
-                    if v > 1 {
-                        num_gt1 += 1;
-                    }
-                    if v > 2 {
-                        num_gt2 += 1;
-                    }
-                }
-                let (ctx_gt1, ctx_gt2) = srcc_gtx_ctx(
-                    is_chroma,
-                    srcc_is_intra,
-                    first_nz_coded,
-                    px,
-                    py,
-                    sr_x,
-                    sr_y,
-                    num_gt1,
-                    num_gt2,
-                );
-                let (gt1_c0, gt1_c1) = ae.est_bin_pair_cost_q8(ctx_gt1);
-                let (gt2_c0, gt2_c1) = ae.est_bin_pair_cost_q8(ctx_gt2);
+                let num_gt1 = pre5_gt1_mask.count_ones() as usize;
+                let num_gt2 = pre5_gt2_mask.count_ones() as usize;
+                let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
+                let (gt1_c0, gt1_c1) = gtx_costs[rel_gt1];
+                let (gt2_c0, gt2_c1) = gtx_costs[rel_gt2];
 
                 let lev_lo = (uf.floor() as u32).max(1).min(32767);
                 let lev_hi = (lev_lo + 1).min(32767);
@@ -391,7 +357,7 @@ pub fn quant_block_rdoq(
                 }
             }
 
-            let sig = if best_lev > 0 { 1u8 } else { 0u8 };
+            let sig = if best_lev > 0 { 1u32 } else { 0u32 };
             if sig != 0 {
                 qcoeff[blkpos] = if raw < 0 {
                     -(best_lev as i32) as Coeff
@@ -399,6 +365,12 @@ pub fn quant_block_rdoq(
                     best_lev as Coeff
                 };
                 nnz += 1;
+                if px > new_sr_x {
+                    new_sr_x = px;
+                }
+                if py > new_sr_y {
+                    new_sr_y = py;
+                }
                 if px == sr_x {
                     is_last_x = true;
                 }
@@ -406,12 +378,10 @@ pub fn quant_block_rdoq(
                     is_last_y = true;
                 }
                 first_nz_coded = true;
-                let clamped = best_lev.min(3) as u8;
-                pre5_gtx.copy_within(0..4, 1);
-                pre5_gtx[0] = clamped;
+                pre5_gt1_mask = ((pre5_gt1_mask << 1) | u32::from(best_lev > 1)) & 0x1F;
+                pre5_gt2_mask = ((pre5_gt2_mask << 1) | u32::from(best_lev > 2)) & 0x1F;
             }
-            pre5_gt0.copy_within(0..4, 1);
-            pre5_gt0[0] = sig;
+            pre5_gt0_mask = ((pre5_gt0_mask << 1) | sig) & 0x1F;
         }
     }
 
@@ -419,7 +389,10 @@ pub fn quant_block_rdoq(
         return 0;
     }
 
-    /* Step 3: Recompute exact (sr_x, sr_y) bounding box of surviving coeffs */
+    /* Step 3: Exact (sr_x, sr_y) bounding box already tracked in Step 2 */
+    sr_x = new_sr_x;
+    sr_y = new_sr_y;
+
     let recompute_sr = |qc: &[Coeff], xlim: usize, ylim: usize| -> Option<(usize, usize)> {
         let mut mx = -1isize;
         let mut my = -1isize;
@@ -439,13 +412,6 @@ pub fn quant_block_rdoq(
         }
     };
 
-    if let Some((nx, ny)) = recompute_sr(qcoeff, sr_x, sr_y) {
-        sr_x = nx;
-        sr_y = ny;
-    } else {
-        return 0;
-    }
-
     /* Step 4: Border (sr_x / sr_y) RD pruning — dropping weak outer col/row saves scan_region bits */
     let (mut best_j, _) = rdoq_eval_block_rd(
         fwd_coeff,
@@ -459,6 +425,9 @@ pub fn quant_block_rdoq(
         step_fwd,
         lambda_per_q8,
         ae,
+        &mut sig_costs,
+        &mut cached_sig_base,
+        &gtx_costs,
     );
 
     loop {
@@ -482,6 +451,9 @@ pub fn quant_block_rdoq(
                     step_fwd,
                     lambda_per_q8,
                     ae,
+                    &mut sig_costs,
+                    &mut cached_sig_base,
+                    &gtx_costs,
                 );
                 if j_cand < best_j {
                     best_j = j_cand;
@@ -518,6 +490,9 @@ pub fn quant_block_rdoq(
                     step_fwd,
                     lambda_per_q8,
                     ae,
+                    &mut sig_costs,
+                    &mut cached_sig_base,
+                    &gtx_costs,
                 );
                 if j_cand < best_j {
                     best_j = j_cand;

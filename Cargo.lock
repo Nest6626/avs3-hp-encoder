@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "avs3-hp-encoder"
-version = "0.1.0"
+version = "0.2.0"

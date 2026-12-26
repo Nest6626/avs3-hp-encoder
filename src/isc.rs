@@ -6,6 +6,7 @@
 //! - Deterministic hash-accelerated encoder string matcher (`isc_os_search_cu_into` / `isc_os_search_cu`).
 
 use crate::ibc::IntraHmvpTable;
+use crate::simd::{crc32c_4pel_u16, crc32c_u32};
 use crate::types::{
     Avs3PatchHdr, Avs3Pic, Avs3Sqh, IscPart, Mv, Pel, AVS3_MAX_INTRA_HMVP_CAND,
 };
@@ -882,13 +883,7 @@ impl IscSearchScratch {
 
     #[inline]
     fn hash_exact(p0: Pel, p1: Pel, p2: Pel, p3: Pel) -> usize {
-        let mut h = (p0 as u32)
-            .wrapping_mul(0x9E37_79B1)
-            ^ (p1 as u32).wrapping_mul(0x85EB_CA77)
-            ^ (p2 as u32).wrapping_mul(0xC2B2_AE3D)
-            ^ (p3 as u32).wrapping_mul(0x27D4_EB2F);
-        h ^= h >> 15;
-        (h as usize) & (ISC_EXACT_HASH_SIZE - 1)
+        (crc32c_4pel_u16(p0, p1, p2, p3) as usize) & (ISC_EXACT_HASH_SIZE - 1)
     }
 
     #[inline]
@@ -897,8 +892,7 @@ impl IscSearchScratch {
             | (((p1 as u32 >> shift) & 0x3F) << 6)
             | (((p2 as u32 >> shift) & 0x3F) << 12)
             | (((p3 as u32 >> shift) & 0x3F) << 18);
-        let h = k.wrapping_mul(0x9E37_79B1);
-        ((h >> (32 - ISC_COARSE_HASH_BITS)) as usize) & (ISC_COARSE_HASH_SIZE - 1)
+        (crc32c_u32(0, k) as usize) & (ISC_COARSE_HASH_SIZE - 1)
     }
 
     #[inline]

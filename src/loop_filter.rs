@@ -4,20 +4,17 @@
 //! solvers strictly matching T/AI 109.2—2021 Sections 7.1.9, 7.2.8–7.2.9,
 //! 9.11.2, and 9.12.1–9.12.5.
 
+use crate::simd::{
+    alf_collect_lcu_stats, alf_eval_lcu_sse, alf_filter_unit, ccsao_eval_lcu_sse,
+    ccsao_filter_unit, esao_chroma_eval_lcu_sse, esao_chroma_filter_unit, esao_luma_eval_lcu_sse,
+    esao_luma_filter_unit,
+};
 use crate::tables::AVS3_ESAO_TABLE_UV;
 use crate::types::{Avs3Pic, Avs3PicHdr, Avs3Sqh, Pel};
 
 /* =========================================================================
  * Normative Tables (T/AI 109.2—2021)
  * ========================================================================= */
-
-/// Table 127: ALF 9-tap (7x7 cross + 3x3 square) symmetric coordinate offsets.
-const ALF_HOR: [isize; 8] = [0, 0, 1, 0, 1, 3, 2, 1];
-const ALF_VER: [isize; 8] = [3, 2, 1, 1, -1, 0, 0, 0];
-
-/// Table 128: EALF 15-tap (7x7 cross + 5x5 square) symmetric coordinate offsets.
-const EALF_HOR: [isize; 14] = [0, 2, 1, 0, 1, 2, 2, 1, 0, 1, 2, 3, 2, 1];
-const EALF_VER: [isize; 14] = [3, 2, 2, 2, -2, -2, 1, 1, 1, -1, -1, 0, 0, 0];
 
 /// Section 9.12.4: regionTable[16] for ALF (`EalfEnableFlag == 0`).
 const ALF_REGION_TABLE: [usize; 16] = [
@@ -51,11 +48,6 @@ const EALF_REGION_TABLE: [[usize; 64]; 4] = [
 /* =========================================================================
  * Common Helpers (Plane Snapshots, Patch Geometry, Rate Estimation)
  * ========================================================================= */
-
-#[inline]
-fn clip_pel(v: i32, max_pel: i32) -> Pel {
-    v.clamp(0, max_pel) as Pel
-}
 
 #[inline]
 fn ue_bits(v: u32) -> f64 {
@@ -306,7 +298,6 @@ pub fn esao_filter_picture(rec: &mut Avs3Pic, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
         return;
     }
 
-    let max_pel = (1i32 << rec.bit_depth) - 1;
     let bd = rec.bit_depth;
     let w_y = rec.coded_w;
     let h_y = rec.coded_h;
@@ -344,16 +335,21 @@ pub fn esao_filter_picture(rec: &mut Avs3Pic, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
                     continue;
                 }
 
-                for y in y0..y1 {
-                    let row_off = rec.y_offset(0, y as isize);
-                    for x in x0..x1 {
-                        let c = esao_luma_class(&snap, w_y, x, y, param, luma_type, bd);
-                        let off = i32::from(coeffs[c]);
-                        if off != 0 {
-                            rec.y_buf[row_off + x] = clip_pel(snap[y * w_y + x] + off, max_pel);
-                        }
-                    }
-                }
+                esao_luma_filter_unit(
+                    &snap,
+                    &mut rec.y_buf,
+                    rec.stride_y,
+                    rec.margin_y,
+                    w_y,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    param,
+                    luma_type,
+                    coeffs,
+                    bd,
+                );
             }
         }
         rec.y_u8_valid = false;
@@ -419,21 +415,27 @@ pub fn esao_filter_picture(rec: &mut Avs3Pic, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
                         continue;
                     }
 
-                    for y in cy0..cy1 {
-                        let row_off = (y + margin_c) * stride_c + margin_c;
-                        for x in cx0..cx1 {
-                            let p = i32::from(buf_ref[row_off + x]);
-                            let c = ((p as usize) * tab_val) >> bd;
-                            let off = if !band_mode || (c >= start_b && c < start_b + band_n) {
-                                i32::from(coeffs[c])
-                            } else {
-                                0
-                            };
-                            if off != 0 {
-                                buf_ref[row_off + x] = clip_pel(p + off, max_pel);
-                            }
+                    let mut eff_coeffs = [0i8; 272];
+                    if band_mode {
+                        let end_b = (start_b + band_n).min(tab_val.min(272));
+                        if start_b < end_b {
+                            eff_coeffs[start_b..end_b].copy_from_slice(&coeffs[start_b..end_b]);
                         }
+                    } else {
+                        eff_coeffs = *coeffs;
                     }
+                    esao_chroma_filter_unit(
+                        buf_ref,
+                        stride_c,
+                        margin_c,
+                        cx0,
+                        cx1,
+                        cy0,
+                        cy1,
+                        tab_val,
+                        &eff_coeffs,
+                        bd,
+                    );
                 }
             }
         }
@@ -487,25 +489,14 @@ fn eval_esao_luma_lcu_sse(
     coeffs: &[i8; 272],
     bit_depth: i32,
 ) -> (i64, i64) {
-    let max_pel = (1i32 << bit_depth) - 1;
-    let mut sse_before = 0i64;
-    let mut sse_after = 0i64;
     let ex1 = x1.min(vis_w);
     let ey1 = y1.min(vis_h);
-    for y in y0..ey1 {
-        let row = y * w_y;
-        for x in x0..ex1 {
-            let p = snap[row + x];
-            let o = orig[row + x];
-            let c = esao_luma_class(snap, w_y, x, y, param, luma_type, bit_depth);
-            let p_filt = (p + i32::from(coeffs[c])).clamp(0, max_pel);
-            let db = o - p;
-            let da = o - p_filt;
-            sse_before += i64::from(db * db);
-            sse_after += i64::from(da * da);
-        }
+    if x0 >= ex1 || y0 >= ey1 {
+        return (0, 0);
     }
-    (sse_before, sse_after)
+    esao_luma_eval_lcu_sse(
+        orig, snap, w_y, x0, ex1, y0, ey1, param, luma_type, coeffs, bit_depth,
+    )
 }
 
 fn solve_esao_luma_set_from_lcus(
@@ -912,30 +903,23 @@ fn eval_esao_chroma_lcu_sse(
     coeffs: &[i8; 272],
     bit_depth: i32,
 ) -> (i64, i64) {
-    let max_pel = (1i32 << bit_depth) - 1;
-    let mut sb = 0i64;
-    let mut sa = 0i64;
     let ex1 = cx1.min(vis_cw);
     let ey1 = cy1.min(vis_ch);
-    for y in cy0..ey1 {
-        let row = y * w_c;
-        for x in cx0..ex1 {
-            let p = rec[row + x];
-            let o = orig[row + x];
-            let c = ((p as usize) * tab_val) >> bit_depth;
-            let off = if !band_mode || (c >= start_b && c < start_b + band_n) {
-                i32::from(coeffs[c])
-            } else {
-                0
-            };
-            let pf = (p + off).clamp(0, max_pel);
-            let db = o - p;
-            let da = o - pf;
-            sb += i64::from(db * db);
-            sa += i64::from(da * da);
-        }
+    if cx0 >= ex1 || cy0 >= ey1 {
+        return (0, 0);
     }
-    (sb, sa)
+    let mut eff_coeffs = [0i8; 272];
+    if band_mode {
+        let end_b = (start_b + band_n).min(tab_val.min(272));
+        if start_b < end_b {
+            eff_coeffs[start_b..end_b].copy_from_slice(&coeffs[start_b..end_b]);
+        }
+    } else {
+        eff_coeffs = *coeffs;
+    }
+    esao_chroma_eval_lcu_sse(
+        orig, rec, w_c, cx0, ex1, cy0, ey1, tab_val, &eff_coeffs, bit_depth,
+    )
 }
 
 fn encode_esao_chroma_comp(
@@ -1367,34 +1351,6 @@ fn alf_coded_center_bounds(is_ealf: bool, shift: u32) -> (i32, i32) {
     }
 }
 
-/// Section 9.12.5 a), b), c) neighbor coordinate lookup inside/outside ALF unit E2 & pic/patch domain.
-#[inline]
-fn alf_sample_clamped(
-    snap: &[i32],
-    plane_w: usize,
-    nx: isize,
-    ny: isize,
-    unit: (usize, usize, usize, usize),
-    dom: (usize, usize, usize, usize),
-) -> i32 {
-    let (u_x0, u_x1, u_y0, u_y1) = unit;
-    let (d_x0, d_x1, d_y0, d_y1) = dom;
-    let out_dom = nx < d_x0 as isize
-        || nx >= d_x1 as isize
-        || ny < d_y0 as isize
-        || ny >= d_y1 as isize;
-    let out_vert = ny < u_y0 as isize || ny >= u_y1 as isize;
-    let (fx, fy) = if out_dom || out_vert {
-        (
-            nx.clamp(u_x0 as isize, (u_x1 - 1) as isize) as usize,
-            ny.clamp(u_y0 as isize, (u_y1 - 1) as isize) as usize,
-        )
-    } else {
-        (nx as usize, ny as usize)
-    };
-    snap[fy * plane_w + fx]
-}
-
 #[allow(clippy::too_many_arguments)]
 fn filter_alf_unit_plane(
     snap: &[i32],
@@ -1413,40 +1369,9 @@ fn filter_alf_unit_plane(
     if u_x0 >= u_x1 || u_y0 >= u_y1 {
         return;
     }
-    let taps = if is_ealf { 14usize } else { 8usize };
-    let center_c = alf_reconstruct_center(coeffs, taps, shift);
-    let offset = 1i32 << (shift - 1);
-    let hor = if is_ealf {
-        &EALF_HOR[..]
-    } else {
-        &ALF_HOR[..]
-    };
-    let ver = if is_ealf {
-        &EALF_VER[..]
-    } else {
-        &ALF_VER[..]
-    };
-
-    for y in u_y0..u_y1 {
-        let dst_row = (y + margin) * stride + margin;
-        let yi = y as isize;
-        for x in u_x0..u_x1 {
-            let xi = x as isize;
-            let mut acc = center_c * snap[y * plane_w + x];
-            for j in 0..taps {
-                let c = i32::from(coeffs[j]);
-                if c != 0 {
-                    let s_m =
-                        alf_sample_clamped(snap, plane_w, xi - hor[j], yi - ver[j], unit, dom);
-                    let s_p =
-                        alf_sample_clamped(snap, plane_w, xi + hor[j], yi + ver[j], unit, dom);
-                    acc += c * (s_m + s_p);
-                }
-            }
-            let out = (acc + offset) >> shift;
-            dst_buf[dst_row + x] = clip_pel(out, max_pel);
-        }
-    }
+    alf_filter_unit(
+        snap, dst_buf, stride, margin, plane_w, unit, dom, coeffs, is_ealf, shift, max_pel,
+    );
 }
 
 /// Apply normative ALF or EALF filtering in-place to `rec` according to `sqh` and `ph`.
@@ -1609,44 +1534,27 @@ fn collect_alf_lcu_stats(
         return stats;
     }
 
-    let hor = if is_ealf {
-        &EALF_HOR[..]
-    } else {
-        &ALF_HOR[..]
-    };
-    let ver = if is_ealf {
-        &EALF_VER[..]
-    } else {
-        &ALF_VER[..]
-    };
-
-    let mut phi = [0.0f64; 14];
-    for y in u_y0..ey1 {
-        let yi = y as isize;
-        let row = y * plane_w;
-        for x in u_x0..ex1 {
-            let xi = x as isize;
-            let p = snap[row + x];
-            let err = f64::from(orig[row + x] - p);
-            let two_p = 2 * p;
-            for j in 0..taps {
-                let s_m = alf_sample_clamped(snap, plane_w, xi - hor[j], yi - ver[j], unit, dom);
-                let s_p = alf_sample_clamped(snap, plane_w, xi + hor[j], yi + ver[j], unit, dom);
-                phi[j] = f64::from(s_m + s_p - two_p);
-            }
-            stats.count += 1;
-            for i in 0..taps {
-                let pi = phi[i];
-                stats.b[i] += err * pi;
-                for j in i..taps {
-                    stats.a[i][j] += pi * phi[j];
-                }
-            }
-        }
-    }
+    let mut a_i64 = [[0i64; 14]; 14];
+    let mut b_i64 = [0i64; 14];
+    let mut cnt = 0u64;
+    alf_collect_lcu_stats(
+        orig,
+        snap,
+        plane_w,
+        ex1,
+        ey1,
+        unit,
+        dom,
+        is_ealf,
+        &mut a_i64,
+        &mut b_i64,
+        &mut cnt,
+    );
+    stats.count = cnt;
     for i in 0..taps {
-        for j in 0..i {
-            stats.a[i][j] = stats.a[j][i];
+        stats.b[i] = b_i64[i] as f64;
+        for j in 0..taps {
+            stats.a[i][j] = a_i64[i][j] as f64;
         }
     }
     stats
@@ -1886,48 +1794,9 @@ fn eval_alf_lcu_sse(
         return (0, 0);
     }
 
-    let taps = if is_ealf { 14usize } else { 8usize };
-    let center_c = alf_reconstruct_center(coeffs, taps, shift);
-    let offset = 1i32 << (shift - 1);
-    let hor = if is_ealf {
-        &EALF_HOR[..]
-    } else {
-        &ALF_HOR[..]
-    };
-    let ver = if is_ealf {
-        &EALF_VER[..]
-    } else {
-        &ALF_VER[..]
-    };
-
-    let mut sb = 0i64;
-    let mut sa = 0i64;
-    for y in u_y0..ey1 {
-        let yi = y as isize;
-        let row = y * plane_w;
-        for x in u_x0..ex1 {
-            let xi = x as isize;
-            let p = snap[row + x];
-            let o = orig[row + x];
-            let mut acc = center_c * p;
-            for j in 0..taps {
-                let c = i32::from(coeffs[j]);
-                if c != 0 {
-                    let s_m =
-                        alf_sample_clamped(snap, plane_w, xi - hor[j], yi - ver[j], unit, dom);
-                    let s_p =
-                        alf_sample_clamped(snap, plane_w, xi + hor[j], yi + ver[j], unit, dom);
-                    acc += c * (s_m + s_p);
-                }
-            }
-            let pf = ((acc + offset) >> shift).clamp(0, max_pel);
-            let db = o - p;
-            let da = o - pf;
-            sb += i64::from(db * db);
-            sa += i64::from(da * da);
-        }
-    }
-    (sb, sa)
+    alf_eval_lcu_sse(
+        orig, snap, plane_w, ex1, ey1, unit, dom, coeffs, is_ealf, shift, max_pel,
+    )
 }
 
 #[derive(Clone)]
@@ -2581,7 +2450,6 @@ pub fn ccsao_filter_picture(dbf_ref: &Avs3Pic, rec: &mut Avs3Pic, sqh: &Avs3Sqh,
     }
 
     let bd = rec.bit_depth;
-    let max_pel = (1i32 << bd) - 1;
     let lcu_cols = sqh.pic_width_in_lcu.max(1);
     let lcu_rows = sqh.pic_height_in_lcu.max(1);
     let lcu_h_c = sqh.lcu_size.max(32) >> 1;
@@ -2636,58 +2504,59 @@ pub fn ccsao_filter_picture(dbf_ref: &Avs3Pic, rec: &mut Avs3Pic, sqh: &Avs3Sqh,
                     let luma_bands = usize::from(ph.ccsao.luma_band_minus1[cidx][set_idx].min(15)) + 1;
                     let chroma_bands =
                         usize::from(ph.ccsao.chroma_band_minus1[cidx][set_idx].min(1)) + 1;
-                    for y_c in y0..y1 {
-                        let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bottom_lcu);
-                        let dst_row = (y_c + margin_c) * stride_c + margin_c;
-                        for x_c in x0..x1 {
-                            let cls = ccsao_band_class(
-                                &dbf_y,
-                                w_y,
-                                &dbf_c,
-                                w_c,
-                                x_c,
-                                y_c,
-                                line_idx,
-                                cand_idx,
-                                luma_bands,
-                                chroma_bands,
-                                bd,
-                            );
-                            let off = i32::from(offsets[cls]);
-                            if off != 0 {
-                                dst_buf[dst_row + x_c] =
-                                    clip_pel(i32::from(dst_buf[dst_row + x_c]) + off, max_pel);
-                            }
-                        }
-                    }
+                    ccsao_filter_unit(
+                        &dbf_y,
+                        w_y,
+                        &dbf_c,
+                        w_c,
+                        dst_buf,
+                        stride_c,
+                        margin_c,
+                        x0,
+                        x1,
+                        y0,
+                        y1,
+                        is_bottom_lcu,
+                        lcu_h_c,
+                        0,
+                        cand_idx,
+                        luma_bands,
+                        chroma_bands,
+                        luma_bands * chroma_bands,
+                        offsets,
+                        bd,
+                    );
                 } else {
                     let edge_type = usize::from(ph.ccsao.edge_type[cidx][set_idx].min(3));
                     let edge_band_idx = usize::from(ph.ccsao.edge_band_idx[cidx][set_idx].min(3));
                     let edge_thr_idx = usize::from(ph.ccsao.edge_thr_idx[cidx][set_idx].min(7));
-                    for y_c in y0..y1 {
-                        let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bottom_lcu);
-                        let dst_row = (y_c + margin_c) * stride_c + margin_c;
-                        for x_c in x0..x1 {
-                            let cls = ccsao_edge_class(
-                                &dbf_y,
-                                w_y,
-                                &dbf_c,
-                                w_c,
-                                x_c,
-                                y_c,
-                                line_idx,
-                                edge_type,
-                                edge_band_idx,
-                                edge_thr_idx,
-                                bd,
-                            );
-                            let off = i32::from(offsets[cls]);
-                            if off != 0 {
-                                dst_buf[dst_row + x_c] =
-                                    clip_pel(i32::from(dst_buf[dst_row + x_c]) + off, max_pel);
-                            }
-                        }
-                    }
+                    let band_num = if edge_band_idx <= 1 {
+                        edge_band_idx + 1
+                    } else {
+                        edge_band_idx - 1
+                    };
+                    ccsao_filter_unit(
+                        &dbf_y,
+                        w_y,
+                        &dbf_c,
+                        w_c,
+                        dst_buf,
+                        stride_c,
+                        margin_c,
+                        x0,
+                        x1,
+                        y0,
+                        y1,
+                        is_bottom_lcu,
+                        lcu_h_c,
+                        1,
+                        edge_type,
+                        edge_band_idx,
+                        edge_thr_idx,
+                        band_num * 16,
+                        offsets,
+                        bd,
+                    );
                 }
             }
         }
@@ -2724,55 +2593,46 @@ fn eval_ccsao_lcu_sse(
     cand: &CcsaoCand,
     bit_depth: i32,
 ) -> (i64, i64) {
-    let max_pel = (1i32 << bit_depth) - 1;
     let (x0, x1, y0, y1) = unit;
     let ex1 = x1.min(vis_cw);
     let ey1 = y1.min(vis_ch);
-    let mut sb = 0i64;
-    let mut sa = 0i64;
-    for y_c in y0..ey1 {
-        let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bottom_lcu);
-        let row = y_c * w_c;
-        for x_c in x0..ex1 {
-            let p = rec_c[row + x_c];
-            let o = orig_c[row + x_c];
-            let cls = if cand.mode == 0 {
-                ccsao_band_class(
-                    dbf_y,
-                    w_y,
-                    dbf_c,
-                    w_c,
-                    x_c,
-                    y_c,
-                    line_idx,
-                    usize::from(cand.cand_idx),
-                    usize::from(cand.luma_band_m1) + 1,
-                    usize::from(cand.chroma_band_m1) + 1,
-                    bit_depth,
-                )
-            } else {
-                ccsao_edge_class(
-                    dbf_y,
-                    w_y,
-                    dbf_c,
-                    w_c,
-                    x_c,
-                    y_c,
-                    line_idx,
-                    usize::from(cand.edge_type),
-                    usize::from(cand.edge_band_idx),
-                    usize::from(cand.edge_thr_idx),
-                    bit_depth,
-                )
-            };
-            let pf = (p + i32::from(cand.offsets[cls])).clamp(0, max_pel);
-            let db = o - p;
-            let da = o - pf;
-            sb += i64::from(db * db);
-            sa += i64::from(da * da);
-        }
+    if x0 >= ex1 || y0 >= ey1 {
+        return (0, 0);
     }
-    (sb, sa)
+    let (p0, p1, p2) = if cand.mode == 0 {
+        (
+            usize::from(cand.cand_idx),
+            usize::from(cand.luma_band_m1) + 1,
+            usize::from(cand.chroma_band_m1) + 1,
+        )
+    } else {
+        (
+            usize::from(cand.edge_type),
+            usize::from(cand.edge_band_idx),
+            usize::from(cand.edge_thr_idx),
+        )
+    };
+    ccsao_eval_lcu_sse(
+        orig_c,
+        rec_c,
+        dbf_y,
+        w_y,
+        dbf_c,
+        w_c,
+        x0,
+        ex1,
+        y0,
+        ey1,
+        is_bottom_lcu,
+        lcu_h_c,
+        cand.mode,
+        p0,
+        p1,
+        p2,
+        cand.class_num,
+        &cand.offsets,
+        bit_depth,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3241,6 +3101,2119 @@ pub fn ccsao_encode_picture(
     encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lambda_sse);
 
     ccsao_filter_picture(dbf_ref, rec, sqh, ph);
+}
+
+/* =========================================================================
+ * Parallel Row-Band Deterministic Loop Filters (P2-2, Zero `unsafe`, `'static` Pool-Ready)
+ * ========================================================================= */
+
+/// Persistent-pool dispatch signature (`'static` `Arc` closure, zero `std::thread::scope`, zero `unsafe`).
+pub type LfParFor<'a> =
+    &'a dyn Fn(usize, std::sync::Arc<dyn Fn(usize) + Send + Sync + 'static>);
+
+/// Run `f(i)` for every `i in 0..n` via `'static` `par_for` and return results strictly ordered `0..n`.
+fn par_collect_rows<T: Send + 'static>(
+    n: usize,
+    par_for: LfParFor<'_>,
+    f: impl Fn(usize) -> T + Send + Sync + 'static,
+) -> Vec<T> {
+    if n <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let slots: std::sync::Arc<Vec<std::sync::Mutex<Option<T>>>> = std::sync::Arc::new(
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect(),
+    );
+    let slots_w = std::sync::Arc::clone(&slots);
+    let job: std::sync::Arc<dyn Fn(usize) + Send + Sync + 'static> =
+        std::sync::Arc::new(move |i: usize| {
+            let val = f(i);
+            *slots_w[i].lock().expect("lf row slot poisoned") = Some(val);
+        });
+    par_for(n, job);
+    let slots = std::sync::Arc::try_unwrap(slots)
+        .unwrap_or_else(|_| panic!("lf par_for retained Arc reference after return"));
+    slots
+        .into_iter()
+        .map(|s| {
+            s.into_inner()
+                .expect("lf row slot poisoned")
+                .expect("lf row slot missing")
+        })
+        .collect()
+}
+
+/// Deterministic row-band parallel ESAO filter (`0B` identical to `esao_filter_picture`).
+pub fn esao_filter_picture_par(
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    if !ph.esao.pic_enable[0] && !ph.esao.pic_enable[1] && !ph.esao.pic_enable[2] {
+        return;
+    }
+
+    let bd = rec.bit_depth;
+    let w_y = rec.coded_w;
+    let h_y = rec.coded_h;
+    let lcu = sqh.lcu_size.max(32);
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+
+    if ph.esao.pic_enable[0] && w_y > 0 && h_y > 0 {
+        let snap = Arc::new(snapshot_plane(&rec.y_buf, rec.stride_y, rec.margin_y, w_y, h_y));
+        let lcu_ctrl = ph.esao.lcu_ctrl[0];
+        let set_num = if lcu_ctrl {
+            usize::from(ph.esao.set_num[0].clamp(1, 2))
+        } else {
+            1
+        };
+        let mut lcu_jobs: Vec<Option<((usize, usize, usize, usize), usize, u8, usize)>> =
+            Vec::with_capacity(lcu_rows * lcu_cols);
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if lcu_ctrl && ph.esao.lcu_enable[0].get(lcu_idx).copied().unwrap_or(1) == 0 {
+                    lcu_jobs.push(None);
+                    continue;
+                }
+                let set_idx = if lcu_ctrl && set_num > 1 {
+                    (ph.esao.lcu_set_idx[0].get(lcu_idx).copied().unwrap_or(0) as usize)
+                        .min(set_num - 1)
+                } else {
+                    0
+                };
+                let param = usize::from(ph.esao.luma_param_minus1[set_idx].min(15)) + 1;
+                let luma_type = ph.esao.luma_type[set_idx] & 1;
+                let unit = esao_luma_unit(rec, sqh, lc, lr);
+                if unit.0 >= unit.1 || unit.2 >= unit.3 {
+                    lcu_jobs.push(None);
+                } else {
+                    lcu_jobs.push(Some((unit, param, luma_type, set_idx)));
+                }
+            }
+        }
+        let lcu_jobs = Arc::new(lcu_jobs);
+        let coeffs_pair = Arc::new(ph.esao.coeff[0]);
+
+        let row_outputs = par_collect_rows(lcu_rows, par_for, move |lr| {
+            let band_y0 = (lr * lcu).min(h_y);
+            let band_y1 = ((lr + 1) * lcu).min(h_y);
+            let snap_y0 = band_y0.saturating_sub(1);
+            let snap_y1 = (band_y1 + 1).min(h_y);
+            let snap_band = &snap[snap_y0 * w_y..snap_y1 * w_y];
+            let mut band_dst = vec![0 as Pel; (snap_y1 - snap_y0) * w_y];
+            let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+            for lc in 0..lcu_cols {
+                let Some(((x0, x1, y0, y1), param, luma_type, set_idx)) =
+                    lcu_jobs[lr * lcu_cols + lc]
+                else {
+                    continue;
+                };
+                esao_luma_filter_unit(
+                    snap_band,
+                    &mut band_dst,
+                    w_y,
+                    0,
+                    w_y,
+                    x0,
+                    x1,
+                    y0 - snap_y0,
+                    y1 - snap_y0,
+                    param,
+                    luma_type,
+                    &coeffs_pair[set_idx],
+                    bd,
+                );
+                rects.push((x0, x1, y0, y1));
+            }
+            (snap_y0, band_dst, rects)
+        });
+
+        let stride_y = rec.stride_y;
+        let margin_y = rec.margin_y;
+        for (snap_y0, band_dst, rects) in row_outputs {
+            for (x0, x1, y0, y1) in rects {
+                for y in y0..y1 {
+                    let src_off = (y - snap_y0) * w_y + x0;
+                    let dst_off = (margin_y + y) * stride_y + margin_y + x0;
+                    rec.y_buf[dst_off..dst_off + (x1 - x0)]
+                        .copy_from_slice(&band_dst[src_off..src_off + (x1 - x0)]);
+                }
+            }
+        }
+        rec.y_u8_valid = false;
+    }
+
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    if w_c > 0 && h_c > 0 {
+        let lcu_h_c = lcu >> 1;
+        for comp in 1..=2 {
+            if !ph.esao.pic_enable[comp] {
+                continue;
+            }
+            let cidx = comp - 1;
+            let lcu_ctrl = ph.esao.lcu_ctrl[comp];
+            let set_num = if lcu_ctrl {
+                usize::from(ph.esao.set_num[comp].clamp(1, 2))
+            } else {
+                1
+            };
+            let stride_c = rec.stride_c;
+            let margin_c = rec.margin_c;
+            let mut lcu_jobs: Vec<Option<((usize, usize, usize, usize), usize, [i8; 272])>> =
+                Vec::with_capacity(lcu_rows * lcu_cols);
+            for lr in 0..lcu_rows {
+                for lc in 0..lcu_cols {
+                    let lcu_idx = lr * lcu_cols + lc;
+                    if lcu_ctrl
+                        && ph.esao.lcu_enable[comp].get(lcu_idx).copied().unwrap_or(1) == 0
+                    {
+                        lcu_jobs.push(None);
+                        continue;
+                    }
+                    let set_idx = if lcu_ctrl && set_num > 1 {
+                        (ph.esao.lcu_set_idx[comp].get(lcu_idx).copied().unwrap_or(0) as usize)
+                            .min(set_num - 1)
+                    } else {
+                        0
+                    };
+                    let param_idx = usize::from(ph.esao.chroma_param_idx[cidx][set_idx].min(95));
+                    let tab_val = AVS3_ESAO_TABLE_UV[param_idx];
+                    let band_mode = ph.esao.chroma_band_mode[cidx][set_idx];
+                    let start_b = if band_mode {
+                        usize::from(ph.esao.chroma_start_band[cidx][set_idx])
+                    } else {
+                        0
+                    };
+                    let band_n = if band_mode {
+                        usize::from(ph.esao.chroma_band_num[cidx][set_idx])
+                    } else {
+                        tab_val
+                    };
+                    let coeffs = &ph.esao.coeff[comp][set_idx];
+                    let cx0 = (lc * lcu) >> 1;
+                    let cy0 = (lr * lcu) >> 1;
+                    let cx1 = ((lc * lcu + lcu).min(w_y)) >> 1;
+                    let cy1 = ((lr * lcu + lcu).min(h_y)) >> 1;
+                    if cx0 >= cx1 || cy0 >= cy1 {
+                        lcu_jobs.push(None);
+                        continue;
+                    }
+                    let mut eff_coeffs = [0i8; 272];
+                    if band_mode {
+                        let end_b = (start_b + band_n).min(tab_val.min(272));
+                        if start_b < end_b {
+                            eff_coeffs[start_b..end_b].copy_from_slice(&coeffs[start_b..end_b]);
+                        }
+                    } else {
+                        eff_coeffs = *coeffs;
+                    }
+                    lcu_jobs.push(Some(((cx0, cx1, cy0, cy1), tab_val, eff_coeffs)));
+                }
+            }
+            let src_plane: &[Pel] = if comp == 1 { &rec.u_buf } else { &rec.v_buf };
+            let mut row_bands: Vec<Vec<Pel>> = Vec::with_capacity(lcu_rows);
+            for lr in 0..lcu_rows {
+                let cy_base = (lr * lcu_h_c).min(h_c);
+                let cy_end = ((lr + 1) * lcu_h_c).min(h_c);
+                let mut band = vec![0 as Pel; (cy_end - cy_base) * w_c];
+                for y in cy_base..cy_end {
+                    let src_off = (margin_c + y) * stride_c + margin_c;
+                    let dst_off = (y - cy_base) * w_c;
+                    band[dst_off..dst_off + w_c]
+                        .copy_from_slice(&src_plane[src_off..src_off + w_c]);
+                }
+                row_bands.push(band);
+            }
+            let row_slots: Arc<Vec<std::sync::Mutex<Option<Vec<Pel>>>>> = Arc::new(
+                row_bands
+                    .into_iter()
+                    .map(|b| std::sync::Mutex::new(Some(b)))
+                    .collect(),
+            );
+            let lcu_jobs = Arc::new(lcu_jobs);
+
+            let row_outputs = par_collect_rows(lcu_rows, par_for, move |lr| {
+                let cy_base = (lr * lcu_h_c).min(h_c);
+                let mut band_dst = row_slots[lr]
+                    .lock()
+                    .expect("esao chroma band poisoned")
+                    .take()
+                    .expect("esao chroma band missing");
+                let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+                for lc in 0..lcu_cols {
+                    let Some(((cx0, cx1, cy0, cy1), tab_val, ref eff_coeffs)) =
+                        lcu_jobs[lr * lcu_cols + lc]
+                    else {
+                        continue;
+                    };
+                    esao_chroma_filter_unit(
+                        &mut band_dst,
+                        w_c,
+                        0,
+                        cx0,
+                        cx1,
+                        cy0 - cy_base,
+                        cy1 - cy_base,
+                        tab_val,
+                        eff_coeffs,
+                        bd,
+                    );
+                    rects.push((cx0, cx1, cy0, cy1));
+                }
+                (cy_base, band_dst, rects)
+            });
+
+            let dst_plane: &mut [Pel] = if comp == 1 {
+                &mut rec.u_buf
+            } else {
+                &mut rec.v_buf
+            };
+            for (cy_base, band_dst, rects) in row_outputs {
+                for (cx0, cx1, cy0, cy1) in rects {
+                    for y in cy0..cy1 {
+                        let src_off = (y - cy_base) * w_c + cx0;
+                        let dst_off = (margin_c + y) * stride_c + margin_c + cx0;
+                        dst_plane[dst_off..dst_off + (cx1 - cx0)]
+                            .copy_from_slice(&band_dst[src_off..src_off + (cx1 - cx0)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn encode_esao_luma_par(
+    orig_pic: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    let w_y = rec_pic.coded_w;
+    let h_y = rec_pic.coded_h;
+    let vis_w = orig_pic.width.min(w_y);
+    let vis_h = orig_pic.height.min(h_y);
+    let bd = rec_pic.bit_depth;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let num_lcus = lcu_cols * lcu_rows;
+
+    ph.esao.pic_enable[0] = false;
+    ph.esao.lcu_ctrl[0] = false;
+    ph.esao.set_num[0] = 1;
+    ph.esao.lcu_enable[0] = vec![0u8; num_lcus];
+    ph.esao.lcu_set_idx[0] = vec![0u8; num_lcus];
+    if w_y == 0 || h_y == 0 || vis_w == 0 || vis_h == 0 {
+        return;
+    }
+
+    let snap = Arc::new(snapshot_plane(&rec_pic.y_buf, rec_pic.stride_y, rec_pic.margin_y, w_y, h_y));
+    let orig = Arc::new(snapshot_plane(&orig_pic.y_buf, orig_pic.stride_y, orig_pic.margin_y, w_y, h_y));
+    let levels = 1usize << bd;
+
+    let mut lcu_units_vec = Vec::with_capacity(num_lcus);
+    for lr in 0..lcu_rows {
+        for lc in 0..lcu_cols {
+            lcu_units_vec.push(esao_luma_unit(rec_pic, sqh, lc, lr));
+        }
+    }
+    let lcu_units = Arc::new(lcu_units_vec);
+
+    let row_hists = {
+        let orig_c = Arc::clone(&orig);
+        let snap_c = Arc::clone(&snap);
+        let units_c = Arc::clone(&lcu_units);
+        par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut r_sum0 = vec![0i64; levels * 17];
+            let mut r_cnt0 = vec![0u32; levels * 17];
+            let mut r_sum1 = vec![0i64; levels * 9];
+            let mut r_cnt1 = vec![0u32; levels * 9];
+            let mut r_means = vec![0.0f64; lcu_cols];
+            for lc in 0..lcu_cols {
+                let (x0, x1, y0, y1) = units_c[lr * lcu_cols + lc];
+                let ex1 = x1.min(vis_w);
+                let ey1 = y1.min(vis_h);
+                let mut lcu_err_acc = 0i64;
+                let mut lcu_px = 0usize;
+                for y in y0..ey1 {
+                    let row = y * w_y;
+                    for x in x0..ex1 {
+                        let p = snap_c[row + x];
+                        let err = i64::from(orig_c[row + x] - p);
+                        let (c1_0, c1_1) = esao_luma_c1_pair(&snap_c, w_y, x, y);
+                        let pu = p as usize;
+                        let idx0 = pu * 17 + c1_0;
+                        r_sum0[idx0] += err;
+                        r_cnt0[idx0] += 1;
+                        let idx1 = pu * 9 + c1_1;
+                        r_sum1[idx1] += err;
+                        r_cnt1[idx1] += 1;
+                        lcu_err_acc += err;
+                        lcu_px += 1;
+                    }
+                }
+                if lcu_px > 0 {
+                    r_means[lc] = (lcu_err_acc as f64) / (lcu_px as f64);
+                }
+            }
+            (r_sum0, r_cnt0, r_sum1, r_cnt1, r_means)
+        })
+    };
+
+    let mut sum0 = vec![0i64; levels * 17];
+    let mut cnt0 = vec![0u32; levels * 17];
+    let mut sum1 = vec![0i64; levels * 9];
+    let mut cnt1 = vec![0u32; levels * 9];
+    let mut lcu_mean_err = vec![0.0f64; num_lcus];
+    for (lr, (rs0, rc0, rs1, rc1, rm)) in row_hists.into_iter().enumerate() {
+        for i in 0..sum0.len() {
+            sum0[i] += rs0[i];
+            cnt0[i] += rc0[i];
+        }
+        for i in 0..sum1.len() {
+            sum1[i] += rs1[i];
+            cnt1[i] += rc1[i];
+        }
+        lcu_mean_err[lr * lcu_cols..(lr + 1) * lcu_cols].copy_from_slice(&rm);
+    }
+
+    let mut cands: Vec<(f64, u8, usize, [i8; 272])> = Vec::with_capacity(32);
+    for luma_type in 0u8..=1 {
+        let classes = if luma_type != 0 { 9usize } else { 17usize };
+        for param in 1usize..=16 {
+            let num_coeff = classes * param;
+            let mut b_sum = [0i64; 272];
+            let mut b_cnt = [0u32; 272];
+            for p in 0..levels {
+                let band = (p * param) >> bd;
+                let base_dst = band * classes;
+                let base_src = p * classes;
+                if luma_type == 0 {
+                    for c1 in 0..17 {
+                        b_sum[base_dst + c1] += sum0[base_src + c1];
+                        b_cnt[base_dst + c1] += cnt0[base_src + c1];
+                    }
+                } else {
+                    for c1 in 0..9 {
+                        b_sum[base_dst + c1] += sum1[base_src + c1];
+                        b_cnt[base_dst + c1] += cnt1[base_src + c1];
+                    }
+                }
+            }
+            let mut coeffs = [0i8; 272];
+            let mut rd_est = lambda_sse * 7.0;
+            let mut any_nz = false;
+            for c in 0..num_coeff {
+                let (off, j) = solve_esao_offset(b_sum[c], b_cnt[c], lambda_sse);
+                coeffs[c] = off;
+                rd_est += j;
+                if off != 0 {
+                    any_nz = true;
+                }
+            }
+            if any_nz {
+                cands.push((rd_est, luma_type, param, coeffs));
+            }
+        }
+    }
+
+    if cands.is_empty() {
+        return;
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let eval_all_rows = |param: usize, luma_type: u8, coeffs: [i8; 272]| -> Vec<(i64, i64)> {
+        let orig_c = Arc::clone(&orig);
+        let snap_c = Arc::clone(&snap);
+        let units_c = Arc::clone(&lcu_units);
+        let rows = par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut v = Vec::with_capacity(lcu_cols);
+            for lc in 0..lcu_cols {
+                let (x0, x1, y0, y1) = units_c[lr * lcu_cols + lc];
+                v.push(eval_esao_luma_lcu_sse(
+                    &orig_c, &snap_c, w_y, vis_w, vis_h, x0, x1, y0, y1, param, luma_type,
+                    &coeffs, bd,
+                ));
+            }
+            v
+        });
+        rows.into_iter().flatten().collect()
+    };
+
+    let mut best_gain_rd = 0.0f64;
+    let mut best_param_m1 = 0u8;
+    let mut best_luma_type = 0u8;
+    let mut best_lcu_ctrl = false;
+    let mut best_set_num = 1u8;
+    let mut best_coeffs = [[0i8; 272]; 2];
+    let mut best_lcu_en = vec![0u8; num_lcus];
+    let mut best_lcu_set = vec![0u8; num_lcus];
+    let mut best_luma_type2 = 0u8;
+    let mut best_param_m1_2 = 0u8;
+
+    let top_n = cands.len().min(2);
+    for &(_, luma_type, param, init_coeffs) in &cands[..top_n] {
+        let classes = if luma_type != 0 { 9usize } else { 17usize };
+        let num_coeff = classes * param;
+        let hdr_bits_1set: f64 = 5.0
+            + (0..num_coeff)
+                .map(|c| se_bits(i32::from(init_coeffs[c])))
+                .sum::<f64>();
+
+        let pairs = eval_all_rows(param, luma_type, init_coeffs);
+        let mut tot_delta_sse_all = 0i64;
+        for &(sb, sa) in &pairs {
+            tot_delta_sse_all += sa - sb;
+        }
+        let rd_no_ctrl = (tot_delta_sse_all as f64) + lambda_sse * (2.0 + hdr_bits_1set);
+        if rd_no_ctrl < best_gain_rd {
+            best_gain_rd = rd_no_ctrl;
+            best_param_m1 = (param - 1) as u8;
+            best_luma_type = luma_type;
+            best_lcu_ctrl = false;
+            best_set_num = 1;
+            best_coeffs[0] = init_coeffs;
+            best_lcu_en.fill(1);
+            best_lcu_set.fill(0);
+        }
+
+        let mask: Vec<bool> = pairs
+            .iter()
+            .map(|&(sb, sa)| ((sa - sb) as f64) + lambda_sse < 0.0)
+            .collect();
+        if mask.iter().any(|&m| m) && mask.iter().any(|&m| !m) {
+            let ref_coeffs = solve_esao_luma_set_from_lcus(
+                &orig, &snap, w_y, vis_w, vis_h, &lcu_units, &mask, param, luma_type, bd,
+                lambda_sse,
+            );
+            let ref_pairs = eval_all_rows(param, luma_type, ref_coeffs);
+            let mut tot_ds = 0i64;
+            let mut en_vec = vec![0u8; num_lcus];
+            for (idx, &(sb, sa)) in ref_pairs.iter().enumerate() {
+                if ((sa - sb) as f64) + lambda_sse < 0.0 {
+                    en_vec[idx] = 1;
+                    tot_ds += sa - sb;
+                }
+            }
+            if en_vec.iter().any(|&e| e != 0) {
+                let bits_ref: f64 = 3.0
+                    + 5.0
+                    + (0..num_coeff)
+                        .map(|c| se_bits(i32::from(ref_coeffs[c])))
+                        .sum::<f64>()
+                    + (num_lcus as f64);
+                let rd_ctrl1 = (tot_ds as f64) + lambda_sse * bits_ref;
+                if rd_ctrl1 < best_gain_rd {
+                    best_gain_rd = rd_ctrl1;
+                    best_param_m1 = (param - 1) as u8;
+                    best_luma_type = luma_type;
+                    best_lcu_ctrl = true;
+                    best_set_num = 1;
+                    best_coeffs[0] = ref_coeffs;
+                    best_lcu_en = en_vec;
+                    best_lcu_set.fill(0);
+                }
+            }
+        }
+    }
+
+    if num_lcus >= 4 {
+        let &(_, luma_type, param, _) = &cands[0];
+        let mut sorted_means = lcu_mean_err.clone();
+        sorted_means.sort_by(|a, b| a.total_cmp(b));
+        let med = sorted_means[num_lcus / 2];
+        let mut m0 = vec![false; num_lcus];
+        let mut m1 = vec![false; num_lcus];
+        for (idx, &m) in lcu_mean_err.iter().enumerate() {
+            if m < med {
+                m0[idx] = true;
+            } else {
+                m1[idx] = true;
+            }
+        }
+        if m0.iter().any(|&v| v) && m1.iter().any(|&v| v) {
+            let mut c0 = solve_esao_luma_set_from_lcus(
+                &orig, &snap, w_y, vis_w, vis_h, &lcu_units, &m0, param, luma_type, bd,
+                lambda_sse,
+            );
+            let mut c1 = solve_esao_luma_set_from_lcus(
+                &orig, &snap, w_y, vis_w, vis_h, &lcu_units, &m1, param, luma_type, bd,
+                lambda_sse,
+            );
+            let p0 = eval_all_rows(param, luma_type, c0);
+            let p1 = eval_all_rows(param, luma_type, c1);
+            m0.fill(false);
+            m1.fill(false);
+            for idx in 0..num_lcus {
+                let (sb, sa0) = p0[idx];
+                let (_, sa1) = p1[idx];
+                if sa0 <= sa1 && ((sa0 - sb) as f64) + 2.0 * lambda_sse < 0.0 {
+                    m0[idx] = true;
+                } else if ((sa1 - sb) as f64) + 2.0 * lambda_sse < 0.0 {
+                    m1[idx] = true;
+                }
+            }
+            if m0.iter().any(|&v| v) && m1.iter().any(|&v| v) {
+                c0 = solve_esao_luma_set_from_lcus(
+                    &orig, &snap, w_y, vis_w, vis_h, &lcu_units, &m0, param, luma_type, bd,
+                    lambda_sse,
+                );
+                c1 = solve_esao_luma_set_from_lcus(
+                    &orig, &snap, w_y, vis_w, vis_h, &lcu_units, &m1, param, luma_type, bd,
+                    lambda_sse,
+                );
+                let q0 = eval_all_rows(param, luma_type, c0);
+                let q1 = eval_all_rows(param, luma_type, c1);
+                let classes = if luma_type != 0 { 9usize } else { 17usize };
+                let num_coeff = classes * param;
+                let mut tot_ds = 0i64;
+                let mut en_cnt = 0usize;
+                let mut en_vec = vec![0u8; num_lcus];
+                let mut set_vec = vec![0u8; num_lcus];
+                for idx in 0..num_lcus {
+                    let (sb, sa0) = q0[idx];
+                    let (_, sa1) = q1[idx];
+                    let (best_sa, s_id) = if sa0 <= sa1 { (sa0, 0u8) } else { (sa1, 1u8) };
+                    let ds = best_sa - sb;
+                    if (ds as f64) + 2.0 * lambda_sse < 0.0 {
+                        en_vec[idx] = 1;
+                        set_vec[idx] = s_id;
+                        tot_ds += ds;
+                        en_cnt += 1;
+                    }
+                }
+                if en_cnt > 0 {
+                    let hdr_bits: f64 = 3.0
+                        + 10.0
+                        + (0..num_coeff)
+                            .map(|c| se_bits(i32::from(c0[c])) + se_bits(i32::from(c1[c])))
+                            .sum::<f64>()
+                        + (num_lcus as f64)
+                        + (en_cnt as f64);
+                    let rd_ctrl2 = (tot_ds as f64) + lambda_sse * hdr_bits;
+                    if rd_ctrl2 < best_gain_rd {
+                        best_gain_rd = rd_ctrl2;
+                        best_param_m1 = (param - 1) as u8;
+                        best_luma_type = luma_type;
+                        best_param_m1_2 = (param - 1) as u8;
+                        best_luma_type2 = luma_type;
+                        best_lcu_ctrl = true;
+                        best_set_num = 2;
+                        best_coeffs[0] = c0;
+                        best_coeffs[1] = c1;
+                        best_lcu_en = en_vec;
+                        best_lcu_set = set_vec;
+                    }
+                }
+            }
+        }
+    }
+
+    if best_gain_rd < 0.0 {
+        ph.esao.pic_enable[0] = true;
+        ph.esao.lcu_ctrl[0] = best_lcu_ctrl;
+        ph.esao.set_num[0] = best_set_num;
+        ph.esao.luma_param_minus1[0] = best_param_m1;
+        ph.esao.luma_type[0] = best_luma_type;
+        if best_set_num > 1 {
+            ph.esao.luma_param_minus1[1] = best_param_m1_2;
+            ph.esao.luma_type[1] = best_luma_type2;
+        }
+        ph.esao.coeff[0] = best_coeffs;
+        ph.esao.lcu_enable[0] = best_lcu_en;
+        ph.esao.lcu_set_idx[0] = best_lcu_set;
+    }
+}
+
+fn encode_esao_chroma_comp_par(
+    orig_pic: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    comp: usize,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    let cidx = comp - 1;
+    let w_y = rec_pic.coded_w;
+    let h_y = rec_pic.coded_h;
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    let vis_cw = (orig_pic.width >> 1).min(w_c);
+    let vis_ch = (orig_pic.height >> 1).min(h_c);
+    let bd = rec_pic.bit_depth;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let num_lcus = lcu_cols * lcu_rows;
+
+    ph.esao.pic_enable[comp] = false;
+    ph.esao.lcu_ctrl[comp] = false;
+    ph.esao.set_num[comp] = 1;
+    ph.esao.lcu_enable[comp] = vec![0u8; num_lcus];
+    ph.esao.lcu_set_idx[comp] = vec![0u8; num_lcus];
+    if w_c == 0 || h_c == 0 || vis_cw == 0 || vis_ch == 0 {
+        return;
+    }
+
+    let (orig_buf, rec_buf) = if comp == 1 {
+        (&orig_pic.u_buf, &rec_pic.u_buf)
+    } else {
+        (&orig_pic.v_buf, &rec_pic.v_buf)
+    };
+    let orig = Arc::new(snapshot_plane(orig_buf, orig_pic.stride_c, orig_pic.margin_c, w_c, h_c));
+    let rec = Arc::new(snapshot_plane(rec_buf, rec_pic.stride_c, rec_pic.margin_c, w_c, h_c));
+
+    let levels = 1usize << bd;
+    let mut sum_err = vec![0i64; levels];
+    let mut cnt = vec![0u32; levels];
+    for y in 0..vis_ch {
+        let row = y * w_c;
+        for x in 0..vis_cw {
+            let p = rec[row + x];
+            let pu = p as usize;
+            sum_err[pu] += i64::from(orig[row + x] - p);
+            cnt[pu] += 1;
+        }
+    }
+
+    let mut lcu_units_vec = Vec::with_capacity(num_lcus);
+    for lr in 0..lcu_rows {
+        for lc in 0..lcu_cols {
+            lcu_units_vec.push(esao_chroma_unit(rec_pic, sqh, lc, lr));
+        }
+    }
+    let lcu_units = Arc::new(lcu_units_vec);
+
+    let mut cands: Vec<(f64, usize, bool, usize, usize, [i8; 272])> = Vec::new();
+    for (param_idx, &tab_val) in AVS3_ESAO_TABLE_UV.iter().enumerate() {
+        let mut b_sum = [0i64; 272];
+        let mut b_cnt = [0u32; 272];
+        for p in 0..levels {
+            let c = (p * tab_val) >> bd;
+            b_sum[c] += sum_err[p];
+            b_cnt[c] += cnt[p];
+        }
+        let mut coeffs = [0i8; 272];
+        let mut d_sum = 0.0f64;
+        let mut first_nz = None;
+        let mut last_nz = 0usize;
+        for c in 0..tab_val {
+            let (off, _) = solve_esao_offset(b_sum[c], b_cnt[c], lambda_sse);
+            coeffs[c] = off;
+            if off != 0 {
+                if first_nz.is_none() {
+                    first_nz = Some(c);
+                }
+                last_nz = c;
+                let n = f64::from(b_cnt[c]);
+                let o = i32::from(off);
+                d_sum += (n * f64::from(o * o)) - 2.0 * f64::from(o) * (b_sum[c] as f64);
+            }
+        }
+        let Some(sb) = first_nz else {
+            continue;
+        };
+        let bn = last_nz - sb + 1;
+        let full_bits: f64 = (0..tab_val).map(|c| se_bits(i32::from(coeffs[c]))).sum();
+        let band_bits: f64 = ue_bits(sb as u32)
+            + ue_bits(bn as u32)
+            + (sb..(sb + bn)).map(|c| se_bits(i32::from(coeffs[c]))).sum::<f64>();
+        let (use_band, start_b, band_n, coeff_bits) = if band_bits < full_bits {
+            (true, sb, bn, band_bits)
+        } else {
+            (false, 0, tab_val, full_bits)
+        };
+        let rd_est = d_sum + lambda_sse * (10.0 + coeff_bits);
+        cands.push((rd_est, param_idx, use_band, start_b, band_n, coeffs));
+    }
+
+    if cands.is_empty() {
+        return;
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let eval_all_rows =
+        |tab_val: usize, band_mode: bool, start_b: usize, band_n: usize, coeffs: [i8; 272]| {
+            let orig_c = Arc::clone(&orig);
+            let rec_c = Arc::clone(&rec);
+            let units_c = Arc::clone(&lcu_units);
+            let rows = par_collect_rows(lcu_rows, par_for, move |lr| {
+                let mut v = Vec::with_capacity(lcu_cols);
+                for lc in 0..lcu_cols {
+                    let (cx0, cx1, cy0, cy1) = units_c[lr * lcu_cols + lc];
+                    v.push(eval_esao_chroma_lcu_sse(
+                        &orig_c, &rec_c, w_c, vis_cw, vis_ch, cx0, cx1, cy0, cy1, tab_val,
+                        band_mode, start_b, band_n, &coeffs, bd,
+                    ));
+                }
+                v
+            });
+            rows.into_iter().flatten().collect::<Vec<(i64, i64)>>()
+        };
+
+    let mut best_gain_rd = 0.0f64;
+    let mut best_idx = 0u8;
+    let mut best_band_mode = false;
+    let mut best_start_b = 0u16;
+    let mut best_band_n = 0u16;
+    let mut best_lcu_ctrl = false;
+    let mut best_coeffs = [0i8; 272];
+    let mut best_lcu_en = vec![0u8; num_lcus];
+
+    for &(_, param_idx, band_mode, start_b, band_n, init_coeffs) in &cands[..cands.len().min(2)]
+    {
+        let tab_val = AVS3_ESAO_TABLE_UV[param_idx];
+        let coeff_bits: f64 = if band_mode {
+            ue_bits(start_b as u32)
+                + ue_bits(band_n as u32)
+                + (start_b..(start_b + band_n))
+                    .map(|c| se_bits(i32::from(init_coeffs[c])))
+                    .sum::<f64>()
+        } else {
+            (0..tab_val)
+                .map(|c| se_bits(i32::from(init_coeffs[c])))
+                .sum()
+        };
+        let pairs = eval_all_rows(tab_val, band_mode, start_b, band_n, init_coeffs);
+        let mut tot_ds_all = 0i64;
+        for &(sb, sa) in &pairs {
+            tot_ds_all += sa - sb;
+        }
+        let rd_no_ctrl = (tot_ds_all as f64) + lambda_sse * (10.0 + coeff_bits);
+        if rd_no_ctrl < best_gain_rd {
+            best_gain_rd = rd_no_ctrl;
+            best_idx = param_idx as u8;
+            best_band_mode = band_mode;
+            best_start_b = start_b as u16;
+            best_band_n = band_n as u16;
+            best_lcu_ctrl = false;
+            best_coeffs = init_coeffs;
+            best_lcu_en.fill(1);
+        }
+
+        let mask: Vec<bool> = pairs
+            .iter()
+            .map(|&(sb, sa)| ((sa - sb) as f64) + lambda_sse < 0.0)
+            .collect();
+        if mask.iter().any(|&m| m) && mask.iter().any(|&m| !m) {
+            let mut b_sum = [0i64; 272];
+            let mut b_cnt = [0u32; 272];
+            for (idx, &(cx0, cx1, cy0, cy1)) in lcu_units.iter().enumerate() {
+                if !mask[idx] {
+                    continue;
+                }
+                let ex1 = cx1.min(vis_cw);
+                let ey1 = cy1.min(vis_ch);
+                for y in cy0..ey1 {
+                    let row = y * w_c;
+                    for x in cx0..ex1 {
+                        let p = rec[row + x];
+                        let c = ((p as usize) * tab_val) >> bd;
+                        b_sum[c] += i64::from(orig[row + x] - p);
+                        b_cnt[c] += 1;
+                    }
+                }
+            }
+            let mut ref_coeffs = [0i8; 272];
+            let mut first_nz = None;
+            let mut last_nz = 0usize;
+            for c in 0..tab_val {
+                let (off, _) = solve_esao_offset(b_sum[c], b_cnt[c], lambda_sse);
+                ref_coeffs[c] = off;
+                if off != 0 {
+                    if first_nz.is_none() {
+                        first_nz = Some(c);
+                    }
+                    last_nz = c;
+                }
+            }
+            if let Some(sb_nz) = first_nz {
+                let bn_nz = last_nz - sb_nz + 1;
+                let full_b: f64 = (0..tab_val).map(|c| se_bits(i32::from(ref_coeffs[c]))).sum();
+                let band_b: f64 = ue_bits(sb_nz as u32)
+                    + ue_bits(bn_nz as u32)
+                    + (sb_nz..(sb_nz + bn_nz))
+                        .map(|c| se_bits(i32::from(ref_coeffs[c])))
+                        .sum::<f64>();
+                let (ubm, usb, ubn, ucb) = if band_b < full_b {
+                    (true, sb_nz, bn_nz, band_b)
+                } else {
+                    (false, 0, tab_val, full_b)
+                };
+                if ubm {
+                    for c in 0..tab_val {
+                        if c < usb || c >= usb + ubn {
+                            ref_coeffs[c] = 0;
+                        }
+                    }
+                }
+                let ref_pairs = eval_all_rows(tab_val, ubm, usb, ubn, ref_coeffs);
+                let mut tot_ds = 0i64;
+                let mut en_vec = vec![0u8; num_lcus];
+                for (idx, &(sb, sa)) in ref_pairs.iter().enumerate() {
+                    if ((sa - sb) as f64) + lambda_sse < 0.0 {
+                        en_vec[idx] = 1;
+                        tot_ds += sa - sb;
+                    }
+                }
+                if en_vec.iter().any(|&e| e != 0) {
+                    let rd_ctrl =
+                        (tot_ds as f64) + lambda_sse * (11.0 + ucb + (num_lcus as f64));
+                    if rd_ctrl < best_gain_rd {
+                        best_gain_rd = rd_ctrl;
+                        best_idx = param_idx as u8;
+                        best_band_mode = ubm;
+                        best_start_b = usb as u16;
+                        best_band_n = ubn as u16;
+                        best_lcu_ctrl = true;
+                        best_coeffs = ref_coeffs;
+                        best_lcu_en = en_vec;
+                    }
+                }
+            }
+        }
+    }
+
+    if best_gain_rd < 0.0 {
+        ph.esao.pic_enable[comp] = true;
+        ph.esao.lcu_ctrl[comp] = best_lcu_ctrl;
+        ph.esao.set_num[comp] = 1;
+        ph.esao.chroma_param_idx[cidx][0] = best_idx;
+        ph.esao.chroma_band_mode[cidx][0] = best_band_mode;
+        ph.esao.chroma_start_band[cidx][0] = best_start_b;
+        ph.esao.chroma_band_num[cidx][0] = best_band_n;
+        ph.esao.coeff[comp][0] = best_coeffs;
+        ph.esao.lcu_enable[comp] = best_lcu_en;
+    }
+}
+
+/// Deterministic row-band parallel ESAO RD optimization + filtering (`0B` identical to `esao_encode_picture`).
+pub fn esao_encode_picture_par(
+    orig: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    let num_lcus = sqh.pic_width_in_lcu.max(1) * sqh.pic_height_in_lcu.max(1);
+    ph.esao = Default::default();
+    for c in 0..3 {
+        ph.esao.lcu_enable[c] = vec![0u8; num_lcus];
+        ph.esao.lcu_set_idx[c] = vec![0u8; num_lcus];
+    }
+    if sqh.esao_enable_flag == 0 {
+        return;
+    }
+
+    encode_esao_luma_par(orig, rec, sqh, ph, lambda_sse, par_for);
+    encode_esao_chroma_comp_par(orig, rec, sqh, ph, 1, lambda_sse, par_for);
+    encode_esao_chroma_comp_par(orig, rec, sqh, ph, 2, lambda_sse, par_for);
+
+    esao_filter_picture_par(rec, sqh, ph, par_for);
+}
+
+/// Deterministic row-band parallel ALF/EALF filter (`0B` identical to `alf_filter_picture`).
+pub fn alf_filter_picture_par(
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    let en0 = ph.alf.pic_enable[0] || ph.picture_alf_enable_flag[0] != 0;
+    let en1 = ph.alf.pic_enable[1] || ph.picture_alf_enable_flag[1] != 0;
+    let en2 = ph.alf.pic_enable[2] || ph.picture_alf_enable_flag[2] != 0;
+    if !en0 && !en1 && !en2 {
+        return;
+    }
+
+    let is_ealf = ph.alf.is_ealf || sqh.ealf_enable_flag != 0;
+    let max_pel = (1i32 << rec.bit_depth) - 1;
+    let w_y = rec.coded_w;
+    let h_y = rec.coded_h;
+    let lcu = sqh.lcu_size.max(32);
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+
+    if en0 && w_y > 0 && h_y > 0 {
+        let snap = Arc::new(snapshot_plane(&rec.y_buf, rec.stride_y, rec.margin_y, w_y, h_y));
+        let max_filters = if is_ealf { 64usize } else { 16usize };
+        let f_num = ph.alf.luma_filter_num.clamp(1, max_filters);
+        let idx_tab = alf_coeff_index_tab(is_ealf, f_num, &ph.alf.region_distance);
+
+        type AlfJob = ((usize, usize, usize, usize), (usize, usize, usize, usize), usize, u32);
+        let mut jobs: Vec<Option<AlfJob>> = Vec::with_capacity(lcu_rows * lcu_cols);
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if ph.alf.lcu_enable[0].get(lcu_idx).copied().unwrap_or(1) == 0 {
+                    jobs.push(None);
+                    continue;
+                }
+                let (unit, dom) = alf_unit(rec, sqh, lc, lr, false);
+                if unit.0 >= unit.1 || unit.2 >= unit.3 {
+                    jobs.push(None);
+                    continue;
+                }
+                let reg_id = alf_luma_region_id(sqh, rec, is_ealf, ph.alf.region_order_index, lc, lr);
+                let filt_idx = idx_tab[reg_id].min(f_num - 1);
+                let shift = if is_ealf {
+                    (6 + i32::from(ph.alf.luma_shift_minus6[filt_idx].clamp(-1, 1))) as u32
+                } else {
+                    6
+                };
+                jobs.push(Some((unit, dom, filt_idx, shift)));
+            }
+        }
+        let jobs = Arc::new(jobs);
+        let luma_coeff = Arc::new(ph.alf.luma_coeff);
+
+        let row_outputs = par_collect_rows(lcu_rows, par_for, move |lr| {
+            let band_y0 = (lr * lcu).min(h_y);
+            let band_y1 = ((lr + 1) * lcu).min(h_y);
+            // ALF luma units shift up by 4 rows (Section 9.12.3) plus 3-tap filter radius
+            let snap_y0 = band_y0.saturating_sub(7);
+            let snap_y1 = (band_y1 + 3).min(h_y);
+            let snap_h = snap_y1 - snap_y0;
+            let snap_band = &snap[snap_y0 * w_y..snap_y1 * w_y];
+            let mut band_dst = vec![0 as Pel; snap_h * w_y];
+            let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+            for lc in 0..lcu_cols {
+                let Some((unit, dom, filt_idx, shift)) = jobs[lr * lcu_cols + lc] else {
+                    continue;
+                };
+                let unit_rel = (unit.0, unit.1, unit.2 - snap_y0, unit.3 - snap_y0);
+                let dom_rel = (
+                    dom.0,
+                    dom.1,
+                    dom.2.saturating_sub(snap_y0),
+                    dom.3.saturating_sub(snap_y0).min(snap_h),
+                );
+                filter_alf_unit_plane(
+                    snap_band,
+                    &mut band_dst,
+                    w_y,
+                    0,
+                    w_y,
+                    unit_rel,
+                    dom_rel,
+                    &luma_coeff[filt_idx],
+                    is_ealf,
+                    shift,
+                    max_pel,
+                );
+                rects.push(unit);
+            }
+            (snap_y0, band_dst, rects)
+        });
+
+        let stride_y = rec.stride_y;
+        let margin_y = rec.margin_y;
+        for (snap_y0, band_dst, rects) in row_outputs {
+            for (u_x0, u_x1, u_y0, u_y1) in rects {
+                for y in u_y0..u_y1 {
+                    let src_off = (y - snap_y0) * w_y + u_x0;
+                    let dst_off = (margin_y + y) * stride_y + margin_y + u_x0;
+                    rec.y_buf[dst_off..dst_off + (u_x1 - u_x0)]
+                        .copy_from_slice(&band_dst[src_off..src_off + (u_x1 - u_x0)]);
+                }
+            }
+        }
+        rec.y_u8_valid = false;
+    }
+
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    if w_c > 0 && h_c > 0 {
+        let lcu_h_c = lcu >> 1;
+        for (comp, enabled) in [(1usize, en1), (2usize, en2)] {
+            if !enabled {
+                continue;
+            }
+            let cidx = comp - 1;
+            let shift = if is_ealf {
+                (6 + i32::from(ph.alf.chroma_shift_minus6[cidx].clamp(-1, 1))) as u32
+            } else {
+                6
+            };
+            let coeffs = ph.alf.chroma_coeff[cidx];
+            let snap = Arc::new(if comp == 1 {
+                snapshot_plane(&rec.u_buf, rec.stride_c, rec.margin_c, w_c, h_c)
+            } else {
+                snapshot_plane(&rec.v_buf, rec.stride_c, rec.margin_c, w_c, h_c)
+            });
+
+            type AlfCJob = ((usize, usize, usize, usize), (usize, usize, usize, usize));
+            let mut jobs: Vec<Option<AlfCJob>> = Vec::with_capacity(lcu_rows * lcu_cols);
+            for lr in 0..lcu_rows {
+                for lc in 0..lcu_cols {
+                    let lcu_idx = lr * lcu_cols + lc;
+                    if ph.alf.lcu_enable[comp].get(lcu_idx).copied().unwrap_or(1) == 0 {
+                        jobs.push(None);
+                        continue;
+                    }
+                    let (unit, dom) = alf_unit(rec, sqh, lc, lr, true);
+                    if unit.0 >= unit.1 || unit.2 >= unit.3 {
+                        jobs.push(None);
+                    } else {
+                        jobs.push(Some((unit, dom)));
+                    }
+                }
+            }
+            let jobs = Arc::new(jobs);
+
+            let row_outputs = par_collect_rows(lcu_rows, par_for, move |lr| {
+                let band_y0 = (lr * lcu_h_c).min(h_c);
+                let band_y1 = ((lr + 1) * lcu_h_c).min(h_c);
+                // ALF chroma units shift up by 2 rows (Section 9.12.3) plus 3-tap filter radius
+                let snap_y0 = band_y0.saturating_sub(5);
+                let snap_y1 = (band_y1 + 3).min(h_c);
+                let snap_h = snap_y1 - snap_y0;
+                let snap_band = &snap[snap_y0 * w_c..snap_y1 * w_c];
+                let mut band_dst = vec![0 as Pel; snap_h * w_c];
+                let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+                for lc in 0..lcu_cols {
+                    let Some((unit, dom)) = jobs[lr * lcu_cols + lc] else {
+                        continue;
+                    };
+                    let unit_rel = (unit.0, unit.1, unit.2 - snap_y0, unit.3 - snap_y0);
+                    let dom_rel = (
+                        dom.0,
+                        dom.1,
+                        dom.2.saturating_sub(snap_y0),
+                        dom.3.saturating_sub(snap_y0).min(snap_h),
+                    );
+                    filter_alf_unit_plane(
+                        snap_band,
+                        &mut band_dst,
+                        w_c,
+                        0,
+                        w_c,
+                        unit_rel,
+                        dom_rel,
+                        &coeffs,
+                        is_ealf,
+                        shift,
+                        max_pel,
+                    );
+                    rects.push(unit);
+                }
+                (snap_y0, band_dst, rects)
+            });
+
+            let stride_c = rec.stride_c;
+            let margin_c = rec.margin_c;
+            let dst_plane: &mut [Pel] = if comp == 1 {
+                &mut rec.u_buf
+            } else {
+                &mut rec.v_buf
+            };
+            for (snap_y0, band_dst, rects) in row_outputs {
+                for (u_x0, u_x1, u_y0, u_y1) in rects {
+                    for y in u_y0..u_y1 {
+                        let src_off = (y - snap_y0) * w_c + u_x0;
+                        let dst_off = (margin_c + y) * stride_c + margin_c + u_x0;
+                        dst_plane[dst_off..dst_off + (u_x1 - u_x0)]
+                            .copy_from_slice(&band_dst[src_off..src_off + (u_x1 - u_x0)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn encode_alf_luma_par(
+    orig_pic: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    is_ealf: bool,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    let w_y = rec_pic.coded_w;
+    let h_y = rec_pic.coded_h;
+    let vis_w = orig_pic.width.min(w_y);
+    let vis_h = orig_pic.height.min(h_y);
+    let max_pel = (1i32 << rec_pic.bit_depth) - 1;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let num_lcus = lcu_cols * lcu_rows;
+
+    ph.alf.pic_enable[0] = false;
+    ph.picture_alf_enable_flag[0] = 0;
+    ph.alf.lcu_enable[0] = vec![0u8; num_lcus];
+    if w_y == 0 || h_y == 0 || vis_w == 0 || vis_h == 0 {
+        return;
+    }
+
+    let snap = Arc::new(snapshot_plane(&rec_pic.y_buf, rec_pic.stride_y, rec_pic.margin_y, w_y, h_y));
+    let orig = Arc::new(snapshot_plane(&orig_pic.y_buf, orig_pic.stride_y, orig_pic.margin_y, w_y, h_y));
+
+    let mut lcu_units_vec = Vec::with_capacity(num_lcus);
+    let mut lcu_doms_vec = Vec::with_capacity(num_lcus);
+    for lr in 0..lcu_rows {
+        for lc in 0..lcu_cols {
+            let (unit, dom) = alf_unit(rec_pic, sqh, lc, lr, false);
+            lcu_units_vec.push(unit);
+            lcu_doms_vec.push(dom);
+        }
+    }
+    let lcu_units = Arc::new(lcu_units_vec);
+    let lcu_doms = Arc::new(lcu_doms_vec);
+
+    let row_stats = {
+        let orig_c = Arc::clone(&orig);
+        let snap_c = Arc::clone(&snap);
+        let units_c = Arc::clone(&lcu_units);
+        let doms_c = Arc::clone(&lcu_doms);
+        par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut v = Vec::with_capacity(lcu_cols);
+            for lc in 0..lcu_cols {
+                let idx = lr * lcu_cols + lc;
+                v.push(collect_alf_lcu_stats(
+                    &orig_c,
+                    &snap_c,
+                    w_y,
+                    vis_w,
+                    vis_h,
+                    units_c[idx],
+                    doms_c[idx],
+                    is_ealf,
+                ));
+            }
+            v
+        })
+    };
+    let lcu_stats: Vec<AlfStats> = row_stats.into_iter().flatten().collect();
+
+    let order_end = if is_ealf { 4u8 } else { 1u8 };
+    let mut best_plan: Option<AlfLumaPlan> = None;
+    for order in 0..order_end {
+        let plan = solve_alf_luma_order(&lcu_stats, sqh, rec_pic, is_ealf, order, lambda_sse);
+        if best_plan.as_ref().is_none_or(|b| plan.est_rd < b.est_rd) {
+            best_plan = Some(plan);
+        }
+    }
+    let Some(mut plan) = best_plan else {
+        return;
+    };
+    if !plan.est_rd.is_finite() {
+        return;
+    }
+
+    let max_filters = if is_ealf { 64usize } else { 16usize };
+    let taps = if is_ealf { 14usize } else { 8usize };
+
+    let eval_plan_exact = |p: &AlfLumaPlan| -> (Vec<u8>, f64) {
+        let idx_tab = alf_coeff_index_tab(is_ealf, p.f_num, &p.region_distance);
+        let mut lcu_fi_shift = Vec::with_capacity(num_lcus);
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, p.order, lc, lr);
+                let fi = idx_tab[reg_id].min(p.f_num - 1);
+                let shift = if is_ealf {
+                    (6 + i32::from(p.luma_shift_minus6[fi])) as u32
+                } else {
+                    6
+                };
+                lcu_fi_shift.push((fi, shift));
+            }
+        }
+        let lcu_fi_shift = Arc::new(lcu_fi_shift);
+        let luma_coeff = Arc::new(p.luma_coeff);
+        let orig_c = Arc::clone(&orig);
+        let snap_c = Arc::clone(&snap);
+        let units_c = Arc::clone(&lcu_units);
+        let doms_c = Arc::clone(&lcu_doms);
+        let rows = par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut v = Vec::with_capacity(lcu_cols);
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                let (fi, shift) = lcu_fi_shift[lcu_idx];
+                v.push(eval_alf_lcu_sse(
+                    &orig_c,
+                    &snap_c,
+                    w_y,
+                    vis_w,
+                    vis_h,
+                    units_c[lcu_idx],
+                    doms_c[lcu_idx],
+                    &luma_coeff[fi],
+                    is_ealf,
+                    shift,
+                    max_pel,
+                ));
+            }
+            v
+        });
+        let mut lcu_en = vec![0u8; num_lcus];
+        let mut tot_ds = 0i64;
+        for (lcu_idx, (sb, sa)) in rows.into_iter().flatten().enumerate() {
+            let ds = sa - sb;
+            if (ds as f64) + lambda_sse < 0.0 {
+                lcu_en[lcu_idx] = 1;
+                tot_ds += ds;
+            }
+        }
+        let mut hdr_bits =
+            3.0 + ue_bits((p.f_num - 1) as u32) + if is_ealf { 2.0 } else { 0.0 } + (num_lcus as f64);
+        for fi in 0..p.f_num {
+            if fi > 0 && p.f_num < max_filters {
+                hdr_bits += ue_bits(u32::from(p.region_distance[fi]));
+            }
+            for j in 0..=taps {
+                hdr_bits += se_bits(i32::from(p.luma_coeff[fi][j]));
+            }
+            if is_ealf {
+                hdr_bits += se_bits(i32::from(p.luma_shift_minus6[fi]));
+            }
+        }
+        (lcu_en, (tot_ds as f64) + lambda_sse * hdr_bits)
+    };
+
+    let (mut best_en, mut best_rd) = eval_plan_exact(&plan);
+
+    if best_en.iter().any(|&e| e == 0) && best_en.iter().any(|&e| e != 0) {
+        let idx_tab = alf_coeff_index_tab(is_ealf, plan.f_num, &plan.region_distance);
+        let mut filt_stats: Vec<AlfStats> = (0..plan.f_num).map(|_| AlfStats::new(taps)).collect();
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if best_en[lcu_idx] != 0 {
+                    let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, plan.order, lc, lr);
+                    let fi = idx_tab[reg_id].min(plan.f_num - 1);
+                    filt_stats[fi].add_assign(&lcu_stats[lcu_idx]);
+                }
+            }
+        }
+        let mut ref_plan = AlfLumaPlan {
+            f_num: plan.f_num,
+            order: plan.order,
+            region_distance: plan.region_distance,
+            luma_coeff: plan.luma_coeff,
+            luma_shift_minus6: plan.luma_shift_minus6,
+            est_rd: plan.est_rd,
+        };
+        for (fi, st) in filt_stats.iter().enumerate() {
+            if st.count > 0 {
+                let (c, sm6, _) = solve_alf_quant_filter(st, is_ealf, lambda_sse);
+                ref_plan.luma_coeff[fi] = c;
+                ref_plan.luma_shift_minus6[fi] = sm6;
+            }
+        }
+        let (ref_en, ref_rd) = eval_plan_exact(&ref_plan);
+        if ref_rd < best_rd {
+            best_rd = ref_rd;
+            best_en = ref_en;
+            plan = ref_plan;
+        }
+    }
+
+    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
+        ph.alf.pic_enable[0] = true;
+        ph.picture_alf_enable_flag[0] = 1;
+        ph.alf.luma_filter_num = plan.f_num;
+        ph.alf.region_order_index = plan.order;
+        ph.alf.region_distance = plan.region_distance;
+        ph.alf.luma_coeff = plan.luma_coeff;
+        ph.alf.luma_shift_minus6 = plan.luma_shift_minus6;
+        ph.alf.lcu_enable[0] = best_en;
+    }
+}
+
+fn encode_alf_chroma_comp_par(
+    orig_pic: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    comp: usize,
+    is_ealf: bool,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    let cidx = comp - 1;
+    let w_y = rec_pic.coded_w;
+    let h_y = rec_pic.coded_h;
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    let vis_cw = (orig_pic.width >> 1).min(w_c);
+    let vis_ch = (orig_pic.height >> 1).min(h_c);
+    let max_pel = (1i32 << rec_pic.bit_depth) - 1;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let num_lcus = lcu_cols * lcu_rows;
+
+    ph.alf.pic_enable[comp] = false;
+    ph.picture_alf_enable_flag[comp] = 0;
+    ph.alf.lcu_enable[comp] = vec![0u8; num_lcus];
+    if w_c == 0 || h_c == 0 || vis_cw == 0 || vis_ch == 0 {
+        return;
+    }
+
+    let (orig_buf, rec_buf) = if comp == 1 {
+        (&orig_pic.u_buf, &rec_pic.u_buf)
+    } else {
+        (&orig_pic.v_buf, &rec_pic.v_buf)
+    };
+    let orig = Arc::new(snapshot_plane(orig_buf, orig_pic.stride_c, orig_pic.margin_c, w_c, h_c));
+    let snap = Arc::new(snapshot_plane(rec_buf, rec_pic.stride_c, rec_pic.margin_c, w_c, h_c));
+
+    let taps = if is_ealf { 14usize } else { 8usize };
+    let mut lcu_units_vec = Vec::with_capacity(num_lcus);
+    let mut lcu_doms_vec = Vec::with_capacity(num_lcus);
+    for lr in 0..lcu_rows {
+        for lc in 0..lcu_cols {
+            let (unit, dom) = alf_unit(rec_pic, sqh, lc, lr, true);
+            lcu_units_vec.push(unit);
+            lcu_doms_vec.push(dom);
+        }
+    }
+    let lcu_units = Arc::new(lcu_units_vec);
+    let lcu_doms = Arc::new(lcu_doms_vec);
+
+    let row_stats = {
+        let orig_c = Arc::clone(&orig);
+        let snap_c = Arc::clone(&snap);
+        let units_c = Arc::clone(&lcu_units);
+        let doms_c = Arc::clone(&lcu_doms);
+        par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut v = Vec::with_capacity(lcu_cols);
+            for lc in 0..lcu_cols {
+                let idx = lr * lcu_cols + lc;
+                v.push(collect_alf_lcu_stats(
+                    &orig_c,
+                    &snap_c,
+                    w_c,
+                    vis_cw,
+                    vis_ch,
+                    units_c[idx],
+                    doms_c[idx],
+                    is_ealf,
+                ));
+            }
+            v
+        })
+    };
+    let lcu_stats: Vec<AlfStats> = row_stats.into_iter().flatten().collect();
+    let mut tot_stats = AlfStats::new(taps);
+    for st in &lcu_stats {
+        tot_stats.add_assign(st);
+    }
+
+    let (mut coeffs, mut shift_m6, _) = solve_alf_quant_filter(&tot_stats, is_ealf, lambda_sse);
+
+    let eval_chroma = |c: [i16; 15], sm6: i8| -> (Vec<u8>, f64) {
+        let shift = if is_ealf {
+            (6 + i32::from(sm6)) as u32
+        } else {
+            6
+        };
+        let orig_c = Arc::clone(&orig);
+        let snap_c = Arc::clone(&snap);
+        let units_c = Arc::clone(&lcu_units);
+        let doms_c = Arc::clone(&lcu_doms);
+        let rows = par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut v = Vec::with_capacity(lcu_cols);
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                v.push(eval_alf_lcu_sse(
+                    &orig_c,
+                    &snap_c,
+                    w_c,
+                    vis_cw,
+                    vis_ch,
+                    units_c[lcu_idx],
+                    doms_c[lcu_idx],
+                    &c,
+                    is_ealf,
+                    shift,
+                    max_pel,
+                ));
+            }
+            v
+        });
+        let mut lcu_en = vec![0u8; num_lcus];
+        let mut tot_ds = 0i64;
+        for (lcu_idx, (sb, sa)) in rows.into_iter().flatten().enumerate() {
+            let ds = sa - sb;
+            if (ds as f64) + lambda_sse < 0.0 {
+                lcu_en[lcu_idx] = 1;
+                tot_ds += ds;
+            }
+        }
+        let mut hdr_bits = (num_lcus as f64) + if is_ealf { se_bits(i32::from(sm6)) } else { 0.0 };
+        for j in 0..=taps {
+            hdr_bits += se_bits(i32::from(c[j]));
+        }
+        (lcu_en, (tot_ds as f64) + lambda_sse * hdr_bits)
+    };
+
+    let (mut best_en, mut best_rd) = eval_chroma(coeffs, shift_m6);
+
+    if best_en.iter().any(|&e| e == 0) && best_en.iter().any(|&e| e != 0) {
+        let mut ref_stats = AlfStats::new(taps);
+        for (idx, st) in lcu_stats.iter().enumerate() {
+            if best_en[idx] != 0 {
+                ref_stats.add_assign(st);
+            }
+        }
+        let (rc, rsm6, _) = solve_alf_quant_filter(&ref_stats, is_ealf, lambda_sse);
+        let (ren, rrd) = eval_chroma(rc, rsm6);
+        if rrd < best_rd {
+            best_rd = rrd;
+            best_en = ren;
+            coeffs = rc;
+            shift_m6 = rsm6;
+        }
+    }
+
+    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
+        ph.alf.pic_enable[comp] = true;
+        ph.picture_alf_enable_flag[comp] = 1;
+        ph.alf.chroma_coeff[cidx] = coeffs;
+        ph.alf.chroma_shift_minus6[cidx] = shift_m6;
+        ph.alf.lcu_enable[comp] = best_en;
+    }
+}
+
+/// Deterministic row-band parallel ALF/EALF Wiener optimization + filtering (`0B` identical to `alf_encode_picture`).
+pub fn alf_encode_picture_par(
+    orig: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    let num_lcus = sqh.pic_width_in_lcu.max(1) * sqh.pic_height_in_lcu.max(1);
+    let is_ealf = sqh.ealf_enable_flag != 0;
+    ph.alf = Default::default();
+    ph.alf.is_ealf = is_ealf;
+    ph.picture_alf_enable_flag = [0; 3];
+    for c in 0..3 {
+        ph.alf.lcu_enable[c] = vec![0u8; num_lcus];
+    }
+    if sqh.alf_enable_flag == 0 {
+        return;
+    }
+
+    encode_alf_luma_par(orig, rec, sqh, ph, is_ealf, lambda_sse, par_for);
+    encode_alf_chroma_comp_par(orig, rec, sqh, ph, 1, is_ealf, lambda_sse, par_for);
+    encode_alf_chroma_comp_par(orig, rec, sqh, ph, 2, is_ealf, lambda_sse, par_for);
+
+    alf_filter_picture_par(rec, sqh, ph, par_for);
+}
+
+#[derive(Clone)]
+struct CcsaoFilterJob {
+    unit: (usize, usize, usize, usize),
+    is_bottom_lcu: bool,
+    mode: u8,
+    p0: usize,
+    p1: usize,
+    p2: usize,
+    class_num: usize,
+    offsets: [i8; 32],
+}
+
+/// Deterministic `Cb`/`Cr`-parallel CCSAO filter (`0B` identical to `ccsao_filter_picture`).
+pub fn ccsao_filter_picture_par(
+    dbf_ref: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    if !ph.ccsao.pic_enable[0] && !ph.ccsao.pic_enable[1] {
+        return;
+    }
+    let w_y = rec.coded_w;
+    let h_y = rec.coded_h;
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    if w_c == 0 || h_c == 0 {
+        return;
+    }
+
+    let bd = rec.bit_depth;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let lcu_h_c = sqh.lcu_size.max(32) >> 1;
+    let dbf_y = Arc::new(snapshot_plane(&dbf_ref.y_buf, dbf_ref.stride_y, dbf_ref.margin_y, w_y, h_y));
+    let stride_c = rec.stride_c;
+    let margin_c = rec.margin_c;
+
+    let mut plane_inputs: Vec<Option<(Vec<i32>, crate::simd::AlignedVec<Pel>, Vec<CcsaoFilterJob>)>> =
+        Vec::with_capacity(2);
+    for cidx in 0..2 {
+        if !ph.ccsao.pic_enable[cidx] {
+            plane_inputs.push(None);
+            continue;
+        }
+        let (dbf_src, rec_src) = if cidx == 0 {
+            (&dbf_ref.u_buf, &rec.u_buf)
+        } else {
+            (&dbf_ref.v_buf, &rec.v_buf)
+        };
+        let dbf_c = snapshot_plane(dbf_src, dbf_ref.stride_c, dbf_ref.margin_c, w_c, h_c);
+        let out = rec_src.clone();
+        let lcu_ctrl = ph.ccsao.lcu_ctrl[cidx];
+        let set_num = if lcu_ctrl {
+            usize::from(ph.ccsao.set_num[cidx].clamp(1, 4))
+        } else {
+            1
+        };
+        let mut jobs = Vec::new();
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if lcu_ctrl && ph.ccsao.lcu_enable[cidx].get(lcu_idx).copied().unwrap_or(1) == 0 {
+                    continue;
+                }
+                let set_idx = if lcu_ctrl && set_num > 1 {
+                    (ph.ccsao.lcu_set_idx[cidx].get(lcu_idx).copied().unwrap_or(0) as usize)
+                        .min(set_num - 1)
+                } else {
+                    0
+                };
+                let (unit, is_bottom_lcu) = ccsao_chroma_unit(rec, sqh, lc, lr);
+                if unit.0 >= unit.1 || unit.2 >= unit.3 {
+                    continue;
+                }
+                let mode = ph.ccsao.mode[cidx][set_idx] & 1;
+                let offsets = ph.ccsao.offset[cidx][set_idx];
+                if mode == 0 {
+                    let cand_idx = usize::from(ph.ccsao.cand_idx[cidx][set_idx].min(8));
+                    let luma_bands =
+                        usize::from(ph.ccsao.luma_band_minus1[cidx][set_idx].min(15)) + 1;
+                    let chroma_bands =
+                        usize::from(ph.ccsao.chroma_band_minus1[cidx][set_idx].min(1)) + 1;
+                    jobs.push(CcsaoFilterJob {
+                        unit,
+                        is_bottom_lcu,
+                        mode: 0,
+                        p0: cand_idx,
+                        p1: luma_bands,
+                        p2: chroma_bands,
+                        class_num: luma_bands * chroma_bands,
+                        offsets,
+                    });
+                } else {
+                    let edge_type = usize::from(ph.ccsao.edge_type[cidx][set_idx].min(3));
+                    let edge_band_idx = usize::from(ph.ccsao.edge_band_idx[cidx][set_idx].min(3));
+                    let edge_thr_idx = usize::from(ph.ccsao.edge_thr_idx[cidx][set_idx].min(7));
+                    let band_num = if edge_band_idx <= 1 {
+                        edge_band_idx + 1
+                    } else {
+                        edge_band_idx - 1
+                    };
+                    jobs.push(CcsaoFilterJob {
+                        unit,
+                        is_bottom_lcu,
+                        mode: 1,
+                        p0: edge_type,
+                        p1: edge_band_idx,
+                        p2: edge_thr_idx,
+                        class_num: band_num * 16,
+                        offsets,
+                    });
+                }
+            }
+        }
+        plane_inputs.push(Some((dbf_c, out, jobs)));
+    }
+    let slots = Arc::new(
+        plane_inputs
+            .into_iter()
+            .map(std::sync::Mutex::new)
+            .collect::<Vec<_>>(),
+    );
+
+    let planes = par_collect_rows(2, par_for, move |cidx| {
+        let Some((dbf_c, mut out, jobs)) = slots[cidx].lock().expect("ccsao slot").take() else {
+            return None;
+        };
+        for j in &jobs {
+            let (x0, x1, y0, y1) = j.unit;
+            ccsao_filter_unit(
+                &dbf_y,
+                w_y,
+                &dbf_c,
+                w_c,
+                &mut out,
+                stride_c,
+                margin_c,
+                x0,
+                x1,
+                y0,
+                y1,
+                j.is_bottom_lcu,
+                lcu_h_c,
+                j.mode,
+                j.p0,
+                j.p1,
+                j.p2,
+                j.class_num,
+                &j.offsets,
+                bd,
+            );
+        }
+        Some(out)
+    });
+
+    for (cidx, maybe_out) in planes.into_iter().enumerate() {
+        if let Some(out) = maybe_out {
+            if cidx == 0 {
+                rec.u_buf = out;
+            } else {
+                rec.v_buf = out;
+            }
+        }
+    }
+}
+
+fn encode_ccsao_comp_par(
+    orig_pic: &Avs3Pic,
+    dbf_y: &std::sync::Arc<Vec<i32>>,
+    dbf_ref: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    cidx: usize,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    use std::sync::Arc;
+
+    let w_y = rec_pic.coded_w;
+    let h_y = rec_pic.coded_h;
+    let w_c = w_y >> 1;
+    let h_c = h_y >> 1;
+    let vis_cw = (orig_pic.width >> 1).min(w_c);
+    let vis_ch = (orig_pic.height >> 1).min(h_c);
+    let bd = rec_pic.bit_depth;
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let num_lcus = lcu_cols * lcu_rows;
+    let lcu_h_c = sqh.lcu_size.max(32) >> 1;
+
+    ph.ccsao.pic_enable[cidx] = false;
+    ph.ccsao.lcu_ctrl[cidx] = false;
+    ph.ccsao.set_num[cidx] = 1;
+    ph.ccsao.lcu_enable[cidx] = vec![0u8; num_lcus];
+    ph.ccsao.lcu_set_idx[cidx] = vec![0u8; num_lcus];
+    if w_c == 0 || h_c == 0 || vis_cw == 0 || vis_ch == 0 {
+        return;
+    }
+
+    let (orig_buf, dbf_buf, rec_buf) = if cidx == 0 {
+        (&orig_pic.u_buf, &dbf_ref.u_buf, &rec_pic.u_buf)
+    } else {
+        (&orig_pic.v_buf, &dbf_ref.v_buf, &rec_pic.v_buf)
+    };
+    let orig_c = Arc::new(snapshot_plane(orig_buf, orig_pic.stride_c, orig_pic.margin_c, w_c, h_c));
+    let dbf_c = Arc::new(snapshot_plane(dbf_buf, dbf_ref.stride_c, dbf_ref.margin_c, w_c, h_c));
+    let rec_c = Arc::new(snapshot_plane(rec_buf, rec_pic.stride_c, rec_pic.margin_c, w_c, h_c));
+
+    let mut lcu_units_vec = Vec::with_capacity(num_lcus);
+    for lr in 0..lcu_rows {
+        for lc in 0..lcu_cols {
+            lcu_units_vec.push(ccsao_chroma_unit(rec_pic, sqh, lc, lr));
+        }
+    }
+    let lcu_units = Arc::new(lcu_units_vec);
+
+    let levels = 1usize << bd;
+    let mut best_mode0: Option<CcsaoCand> = None;
+    let mut best_mode1: Option<CcsaoCand> = None;
+
+    let mode0_cands = {
+        let orig_w = Arc::clone(&orig_c);
+        let rec_w = Arc::clone(&rec_c);
+        let dbf_yw = Arc::clone(dbf_y);
+        let dbf_cw = Arc::clone(&dbf_c);
+        let units_w = Arc::clone(&lcu_units);
+        par_collect_rows(9, par_for, move |cand_idx| {
+            let mut hist_sum = vec![0i64; levels * 2];
+            let mut hist_cnt = vec![0u32; levels * 2];
+            for &((x0, x1, y0, y1), is_bot) in units_w.iter() {
+                let ex1 = x1.min(vis_cw);
+                let ey1 = y1.min(vis_ch);
+                for y_c in y0..ey1 {
+                    let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bot);
+                    let y_l = ((y_c << 1) as isize + CCSAO_CAND_POS_Y[cand_idx][line_idx]) as usize;
+                    let row_y = y_l * w_y;
+                    let row_c = y_c * w_c;
+                    for x_c in x0..ex1 {
+                        let x_l = ((x_c << 1) as isize + CCSAO_CAND_POS_X[cand_idx]) as usize;
+                        let pl = dbf_yw[row_y + x_l] as usize;
+                        let ch = ((dbf_cw[row_c + x_c] as usize) * 2) >> bd;
+                        let idx = (pl << 1) + ch;
+                        hist_sum[idx] += i64::from(orig_w[row_c + x_c] - rec_w[row_c + x_c]);
+                        hist_cnt[idx] += 1;
+                    }
+                }
+            }
+            let mut local_best: Option<CcsaoCand> = None;
+            for luma_bands in 1usize..=16 {
+                let mut b_sum_2 = [0i64; 32];
+                let mut b_cnt_2 = [0u32; 32];
+                for pl in 0..levels {
+                    let bl = (pl * luma_bands) >> bd;
+                    b_sum_2[bl << 1] += hist_sum[pl << 1];
+                    b_cnt_2[bl << 1] += hist_cnt[pl << 1];
+                    b_sum_2[(bl << 1) + 1] += hist_sum[(pl << 1) + 1];
+                    b_cnt_2[(bl << 1) + 1] += hist_cnt[(pl << 1) + 1];
+                }
+                for chroma_bands in 1usize..=2 {
+                    let class_num = luma_bands * chroma_bands;
+                    let mut offsets = [0i8; 32];
+                    let mut rd_est = lambda_sse * 12.0;
+                    let mut any_nz = false;
+                    for bl in 0..luma_bands {
+                        if chroma_bands == 1 {
+                            let se = b_sum_2[bl << 1] + b_sum_2[(bl << 1) + 1];
+                            let cn = b_cnt_2[bl << 1] + b_cnt_2[(bl << 1) + 1];
+                            let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                            offsets[bl] = off;
+                            rd_est += j;
+                            if off != 0 {
+                                any_nz = true;
+                            }
+                        } else {
+                            for bc in 0..2 {
+                                let cls = (bl << 1) + bc;
+                                let (off, j) =
+                                    solve_esao_offset(b_sum_2[cls], b_cnt_2[cls], lambda_sse);
+                                offsets[cls] = off;
+                                rd_est += j;
+                                if off != 0 {
+                                    any_nz = true;
+                                }
+                            }
+                        }
+                    }
+                    if any_nz && local_best.as_ref().is_none_or(|b| rd_est < b.est_rd) {
+                        local_best = Some(CcsaoCand {
+                            est_rd: rd_est,
+                            mode: 0,
+                            cand_idx: cand_idx as u8,
+                            luma_band_m1: (luma_bands - 1) as u8,
+                            chroma_band_m1: (chroma_bands - 1) as u8,
+                            edge_type: 0,
+                            edge_band_idx: 0,
+                            edge_thr_idx: 0,
+                            class_num,
+                            offsets,
+                        });
+                    }
+                }
+            }
+            local_best
+        })
+    };
+    for cand in mode0_cands.into_iter().flatten() {
+        if best_mode0.as_ref().is_none_or(|b| cand.est_rd < b.est_rd) {
+            best_mode0 = Some(cand);
+        }
+    }
+
+    let mode1_cands = {
+        let orig_w = Arc::clone(&orig_c);
+        let rec_w = Arc::clone(&rec_c);
+        let dbf_yw = Arc::clone(dbf_y);
+        let dbf_cw = Arc::clone(&dbf_c);
+        let units_w = Arc::clone(&lcu_units);
+        par_collect_rows(4, par_for, move |edge_type| {
+            let mut e_sum = [[[0i64; 16]; 4]; 8];
+            let mut e_cnt = [[[0u32; 16]; 4]; 8];
+            let a1 = CCSAO_EDGE_TYPE_X[edge_type][0];
+            let b1 = CCSAO_EDGE_TYPE_X[edge_type][1];
+            for &((x0, x1, y0, y1), is_bot) in units_w.iter() {
+                let ex1 = x1.min(vis_cw);
+                let ey1 = y1.min(vis_ch);
+                for y_c in y0..ey1 {
+                    let line_idx = ccsao_line_index(y_c, lcu_h_c, is_bot);
+                    let yc2 = (y_c << 1) as isize;
+                    let y_l_off = match line_idx {
+                        3 => 4isize,
+                        2 => 2isize,
+                        _ => 0isize,
+                    };
+                    let row_y = ((yc2 + y_l_off) as usize) * w_y;
+                    let row_a = ((yc2 + CCSAO_EDGE_TYPE_Y[edge_type][0][line_idx]) as usize) * w_y;
+                    let row_b = ((yc2 + CCSAO_EDGE_TYPE_Y[edge_type][1][line_idx]) as usize) * w_y;
+                    let row_c = y_c * w_c;
+                    for x_c in x0..ex1 {
+                        let x_l = x_c << 1;
+                        let pl = dbf_yw[row_y + x_l];
+                        let pa = dbf_yw[row_a + ((x_l as isize + a1) as usize)];
+                        let pb = dbf_yw[row_b + ((x_l as isize + b1) as usize)];
+                        let d1 = pl - pa;
+                        let d2 = pl - pb;
+                        let lh = ((pl as usize) * 2) >> bd;
+                        let ch = ((dbf_cw[row_c + x_c] as usize) * 2) >> bd;
+                        let bk = (lh << 1) + ch;
+                        let err = i64::from(orig_w[row_c + x_c] - rec_w[row_c + x_c]);
+                        for thr_idx in 0usize..8 {
+                            let thr = (thr_idx as i32 + 1) * 2;
+                            let c1 = if d1 < 0 {
+                                usize::from(d1 >= -thr)
+                            } else if d1 < thr {
+                                2
+                            } else {
+                                3
+                            };
+                            let c2 = if d2 < 0 {
+                                usize::from(d2 >= -thr)
+                            } else if d2 < thr {
+                                2
+                            } else {
+                                3
+                            };
+                            let sub = (c1 << 2) + c2;
+                            e_sum[thr_idx][bk][sub] += err;
+                            e_cnt[thr_idx][bk][sub] += 1;
+                        }
+                    }
+                }
+            }
+            let mut local_best: Option<CcsaoCand> = None;
+            for thr_idx in 0usize..8 {
+                for edge_band_idx in 0usize..4 {
+                    let band_num = if edge_band_idx <= 1 {
+                        edge_band_idx + 1
+                    } else {
+                        edge_band_idx - 1
+                    };
+                    let class_num = band_num * 16;
+                    let mut offsets = [0i8; 32];
+                    let mut rd_est = lambda_sse * 10.0;
+                    let mut any_nz = false;
+                    for sub in 0usize..16 {
+                        if band_num == 1 {
+                            let se = e_sum[thr_idx][0][sub]
+                                + e_sum[thr_idx][1][sub]
+                                + e_sum[thr_idx][2][sub]
+                                + e_sum[thr_idx][3][sub];
+                            let cn = e_cnt[thr_idx][0][sub]
+                                + e_cnt[thr_idx][1][sub]
+                                + e_cnt[thr_idx][2][sub]
+                                + e_cnt[thr_idx][3][sub];
+                            let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                            offsets[sub] = off;
+                            rd_est += j;
+                            if off != 0 {
+                                any_nz = true;
+                            }
+                        } else if edge_band_idx == 1 {
+                            for lh in 0usize..2 {
+                                let se = e_sum[thr_idx][lh << 1][sub]
+                                    + e_sum[thr_idx][(lh << 1) + 1][sub];
+                                let cn = e_cnt[thr_idx][lh << 1][sub]
+                                    + e_cnt[thr_idx][(lh << 1) + 1][sub];
+                                let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                                offsets[lh * 16 + sub] = off;
+                                rd_est += j;
+                                if off != 0 {
+                                    any_nz = true;
+                                }
+                            }
+                        } else {
+                            for ch in 0usize..2 {
+                                let se = e_sum[thr_idx][ch][sub] + e_sum[thr_idx][ch + 2][sub];
+                                let cn = e_cnt[thr_idx][ch][sub] + e_cnt[thr_idx][ch + 2][sub];
+                                let (off, j) = solve_esao_offset(se, cn, lambda_sse);
+                                offsets[ch * 16 + sub] = off;
+                                rd_est += j;
+                                if off != 0 {
+                                    any_nz = true;
+                                }
+                            }
+                        }
+                    }
+                    if any_nz && local_best.as_ref().is_none_or(|b| rd_est < b.est_rd) {
+                        local_best = Some(CcsaoCand {
+                            est_rd: rd_est,
+                            mode: 1,
+                            cand_idx: 0,
+                            luma_band_m1: 0,
+                            chroma_band_m1: 0,
+                            edge_type: edge_type as u8,
+                            edge_band_idx: edge_band_idx as u8,
+                            edge_thr_idx: thr_idx as u8,
+                            class_num,
+                            offsets,
+                        });
+                    }
+                }
+            }
+            local_best
+        })
+    };
+    for cand in mode1_cands.into_iter().flatten() {
+        if best_mode1.as_ref().is_none_or(|b| cand.est_rd < b.est_rd) {
+            best_mode1 = Some(cand);
+        }
+    }
+
+    let mut top_cands: Vec<CcsaoCand> = Vec::with_capacity(2);
+    if let Some(c) = best_mode0 {
+        top_cands.push(c);
+    }
+    if let Some(c) = best_mode1 {
+        top_cands.push(c);
+    }
+    if top_cands.is_empty() {
+        return;
+    }
+
+    let eval_all_rows = |cand: &CcsaoCand| -> Vec<(i64, i64)> {
+        let orig_w = Arc::clone(&orig_c);
+        let rec_w = Arc::clone(&rec_c);
+        let dbf_yw = Arc::clone(dbf_y);
+        let dbf_cw = Arc::clone(&dbf_c);
+        let units_w = Arc::clone(&lcu_units);
+        let cand_owned = cand.clone();
+        let rows = par_collect_rows(lcu_rows, par_for, move |lr| {
+            let mut v = Vec::with_capacity(lcu_cols);
+            for lc in 0..lcu_cols {
+                let (unit, is_bot) = units_w[lr * lcu_cols + lc];
+                v.push(eval_ccsao_lcu_sse(
+                    &orig_w, &rec_w, &dbf_yw, &dbf_cw, w_y, w_c, vis_cw, vis_ch, unit, is_bot,
+                    lcu_h_c, &cand_owned, bd,
+                ));
+            }
+            v
+        });
+        rows.into_iter().flatten().collect()
+    };
+
+    let mut best_gain_rd = 0.0f64;
+    let mut best_cand: Option<CcsaoCand> = None;
+    let mut best_lcu_ctrl = false;
+    let mut best_lcu_en = vec![0u8; num_lcus];
+
+    for cand in &top_cands {
+        let mode_bits = if cand.mode == 0 { 10.0 } else { 8.0 };
+        let coeff_bits: f64 = (0..cand.class_num)
+            .map(|i| se_bits(i32::from(cand.offsets[i])))
+            .sum();
+
+        let pairs = eval_all_rows(cand);
+        let mut tot_ds_all = 0i64;
+        for &(sb, sa) in &pairs {
+            tot_ds_all += sa - sb;
+        }
+        let rd_no_ctrl = (tot_ds_all as f64) + lambda_sse * (2.0 + mode_bits + coeff_bits);
+        if rd_no_ctrl < best_gain_rd {
+            best_gain_rd = rd_no_ctrl;
+            best_cand = Some(cand.clone());
+            best_lcu_ctrl = false;
+            best_lcu_en.fill(1);
+        }
+
+        let mask: Vec<bool> = pairs
+            .iter()
+            .map(|&(sb, sa)| ((sa - sb) as f64) + lambda_sse < 0.0)
+            .collect();
+        if mask.iter().any(|&m| m) && mask.iter().any(|&m| !m) {
+            let mut ref_cand = cand.clone();
+            ref_cand.offsets = solve_ccsao_offsets_masked(
+                &orig_c, &rec_c, dbf_y, &dbf_c, w_y, w_c, vis_cw, vis_ch, &lcu_units, &mask,
+                lcu_h_c, cand, bd, lambda_sse,
+            );
+            let ref_pairs = eval_all_rows(&ref_cand);
+            let mut tot_ds = 0i64;
+            let mut en_vec = vec![0u8; num_lcus];
+            for (idx, &(sb, sa)) in ref_pairs.iter().enumerate() {
+                if ((sa - sb) as f64) + lambda_sse < 0.0 {
+                    en_vec[idx] = 1;
+                    tot_ds += sa - sb;
+                }
+            }
+            if en_vec.iter().any(|&e| e != 0) {
+                let ref_bits: f64 = (0..ref_cand.class_num)
+                    .map(|i| se_bits(i32::from(ref_cand.offsets[i])))
+                    .sum();
+                let rd_ctrl = (tot_ds as f64)
+                    + lambda_sse * (4.0 + mode_bits + ref_bits + (num_lcus as f64));
+                if rd_ctrl < best_gain_rd {
+                    best_gain_rd = rd_ctrl;
+                    best_cand = Some(ref_cand);
+                    best_lcu_ctrl = true;
+                    best_lcu_en = en_vec;
+                }
+            }
+        }
+    }
+
+    if let Some(winner) = best_cand {
+        ph.ccsao.pic_enable[cidx] = true;
+        ph.ccsao.lcu_ctrl[cidx] = best_lcu_ctrl;
+        ph.ccsao.set_num[cidx] = 1;
+        ph.ccsao.mode[cidx][0] = winner.mode;
+        ph.ccsao.cand_idx[cidx][0] = winner.cand_idx;
+        ph.ccsao.luma_band_minus1[cidx][0] = winner.luma_band_m1;
+        ph.ccsao.chroma_band_minus1[cidx][0] = winner.chroma_band_m1;
+        ph.ccsao.edge_type[cidx][0] = winner.edge_type;
+        ph.ccsao.edge_band_idx[cidx][0] = winner.edge_band_idx;
+        ph.ccsao.edge_thr_idx[cidx][0] = winner.edge_thr_idx;
+        ph.ccsao.offset[cidx][0] = winner.offsets;
+        ph.ccsao.lcu_enable[cidx] = best_lcu_en;
+    }
+}
+
+/// Deterministic parallel CCSAO RD optimization + filtering (`0B` identical to `ccsao_encode_picture`).
+pub fn ccsao_encode_picture_par(
+    orig: &Avs3Pic,
+    dbf_ref: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    let num_lcus = sqh.pic_width_in_lcu.max(1) * sqh.pic_height_in_lcu.max(1);
+    ph.ccsao = Default::default();
+    for cidx in 0..2 {
+        ph.ccsao.lcu_enable[cidx] = vec![0u8; num_lcus];
+        ph.ccsao.lcu_set_idx[cidx] = vec![0u8; num_lcus];
+    }
+    if sqh.ccsao_enable_flag == 0 || rec.coded_w == 0 || rec.coded_h == 0 {
+        return;
+    }
+
+    let dbf_y = std::sync::Arc::new(snapshot_plane(
+        &dbf_ref.y_buf,
+        dbf_ref.stride_y,
+        dbf_ref.margin_y,
+        rec.coded_w,
+        rec.coded_h,
+    ));
+    encode_ccsao_comp_par(orig, &dbf_y, dbf_ref, rec, sqh, ph, 0, lambda_sse, par_for);
+    encode_ccsao_comp_par(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lambda_sse, par_for);
+
+    ccsao_filter_picture_par(dbf_ref, rec, sqh, ph, par_for);
 }
 
 /* =========================================================================
@@ -3756,5 +5729,69 @@ mod tests {
 
         ccsao_filter_picture(&dbf_ref, &mut rec, &sqh, &ph);
         assert_eq!(rec.u_pixel(5, 28), 129); // 122 + 7 = 129
+    }
+
+    #[test]
+    fn test_p2_par_loop_filters_bit_exact_st_vs_mt() {
+        let mt_par_for = |n: usize, job: std::sync::Arc<dyn Fn(usize) + Send + Sync + 'static>| {
+            let handles: Vec<_> = (0..n)
+                .map(|i| {
+                    let j = std::sync::Arc::clone(&job);
+                    std::thread::spawn(move || j(i))
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("lf test thread panicked");
+            }
+        };
+
+        for &(bd, is_ealf, cplf, pcols, prows) in &[
+            (8, false, true, 1usize, 1usize),
+            (8, true, false, 2, 2),
+            (10, false, false, 2, 2),
+            (10, true, true, 2, 2),
+        ] {
+            let (mut sqh, ph_base, mut orig, mut rec_base) =
+                make_sqh_and_pics(256, 256, bd, true, true, is_ealf, cplf, pcols, prows);
+            sqh.ccsao_enable_flag = 1;
+            fill_textured_pics(&mut orig, &mut rec_base, bd);
+            // Add non-uniform per-LCU variation so ESAO/CCSAO/ALF enable LCU-ctrl & 2-set refinement
+            let shift = bd - 8;
+            let max_pel = (1i32 << bd) - 1;
+            for y in 0..256 {
+                let ry = rec_base.y_offset(0, y as isize);
+                for x in 0..256 {
+                    let delta = if ((x / 64) + (y / 64)) % 2 == 0 {
+                        4i32 << shift
+                    } else {
+                        -4i32 << shift
+                    };
+                    let v = i32::from(rec_base.y_buf[ry + x]) + delta;
+                    rec_base.y_buf[ry + x] = v.clamp(0, max_pel) as Pel;
+                }
+            }
+            let dbf_ref = rec_base.clone();
+
+            // Single-threaded baseline
+            let mut ph_st = ph_base.clone();
+            let mut rec_st = rec_base.clone();
+            esao_encode_picture(&orig, &mut rec_st, &sqh, &mut ph_st, 1.0);
+            ccsao_encode_picture(&orig, &dbf_ref, &mut rec_st, &sqh, &mut ph_st, 1.0);
+            alf_encode_picture(&orig, &mut rec_st, &sqh, &mut ph_st, 1.0);
+
+            // Multi-threaded row-band parallel
+            let mut ph_mt = ph_base.clone();
+            let mut rec_mt = rec_base.clone();
+            esao_encode_picture_par(&orig, &mut rec_mt, &sqh, &mut ph_mt, 1.0, &mt_par_for);
+            ccsao_encode_picture_par(&orig, &dbf_ref, &mut rec_mt, &sqh, &mut ph_mt, 1.0, &mt_par_for);
+            alf_encode_picture_par(&orig, &mut rec_mt, &sqh, &mut ph_mt, 1.0, &mt_par_for);
+
+            assert_eq!(format!("{:?}", ph_st.esao), format!("{:?}", ph_mt.esao), "esao hdr bd={bd} ealf={is_ealf} cplf={cplf}");
+            assert_eq!(format!("{:?}", ph_st.ccsao), format!("{:?}", ph_mt.ccsao), "ccsao hdr bd={bd} ealf={is_ealf} cplf={cplf}");
+            assert_eq!(format!("{:?}", ph_st.alf), format!("{:?}", ph_mt.alf), "alf hdr bd={bd} ealf={is_ealf} cplf={cplf}");
+            assert_eq!(rec_st.y_buf, rec_mt.y_buf, "y_buf bd={bd} ealf={is_ealf} cplf={cplf}");
+            assert_eq!(rec_st.u_buf, rec_mt.u_buf, "u_buf bd={bd} ealf={is_ealf} cplf={cplf}");
+            assert_eq!(rec_st.v_buf, rec_mt.v_buf, "v_buf bd={bd} ealf={is_ealf} cplf={cplf}");
+        }
     }
 }

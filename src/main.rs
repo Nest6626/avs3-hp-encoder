@@ -13,7 +13,7 @@ use avs3_hp_encoder::md5::md5_pic;
 use avs3_hp_encoder::preset::{
     apply_preset_to_cfg, resolve_threads, Preset, PresetParams, Tune,
 };
-use avs3_hp_encoder::simd::set_simd_enabled;
+use avs3_hp_encoder::simd::{active_dsp_tier, cpu_caps, set_simd_enabled};
 use avs3_hp_encoder::tables::{
     find_level_by_id, fps_to_frame_rate_code, frame_rate_code_to_fps, select_level_id_with_bbv,
 };
@@ -611,7 +611,7 @@ fn run() -> Result<(), String> {
             format!("CQP={}", cfg.qp)
         };
         println!(
-            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={}",
+            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={}({}) prune={} mtt={} cache={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={}",
             cfg.width,
             cfg.height,
             sqh.bit_depth,
@@ -626,6 +626,10 @@ fn run() -> Result<(), String> {
             cfg.lookahead,
             u8::from(cfg.bbv_delay_enable),
             u8::from(cfg.rdoq_enable),
+            preset_params.resolve_rdoq_mode(cfg.rdoq_enable).as_str(),
+            preset_params.tree_prune_level,
+            preset_params.mtt_max_depth,
+            u8::from(preset_params.cu_cache_enable),
             u8::from(cfg.smvd_enable),
             u8::from(cfg.esao_enable),
             u8::from(cfg.ccsao_enable),
@@ -639,6 +643,20 @@ fn run() -> Result<(), String> {
             u8::from(cfg.obmc_enable),
             u8::from(cfg.ibc_enable),
             u8::from(cfg.isc_enable)
+        );
+        let caps = cpu_caps();
+        println!(
+            "DSP: tier={} sse42={} popcnt={} bmi1={} bmi2={} avx2={} avxvnni={} avxvnniint8={} avxvnniint16={} gfni={}",
+            active_dsp_tier().as_str(),
+            u8::from(caps.sse42),
+            u8::from(caps.popcnt),
+            u8::from(caps.bmi1),
+            u8::from(caps.bmi2),
+            u8::from(caps.avx2),
+            u8::from(caps.avxvnni),
+            u8::from(caps.avxvnniint8),
+            u8::from(caps.avxvnniint16),
+            u8::from(caps.gfni)
         );
     }
 
