@@ -4,8 +4,6 @@
 
 > **Notice / Disclaimer**: This repository is an **experimental / testing-only** clean-room implementation of an AVS3 High Profile (`0x30` / `0x32`) encoder written for research, conformance testing, and performance evaluation. It is **not** intended for production deployment. External conformance validation tools (such as HPM-15.0-derived validators) are **not** included in this repository.
 
-> **Usage & Modification Policy**: This project is open for use and modification by other individuals and organizations, **except** please do not use Anthropic's models or tools (**Claude**) with the files in this project.
-
 A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) video encoder written in **Rust 2021** with **zero external crates** (`std`-only), derived exclusively from the normative specification **T/AI 109.2—2021**.
 
 - **Memory-Safety Isolation**: `src/main.rs` enforces `#![forbid(unsafe_code)]` and `src/lib.rs` enforces `#![deny(unsafe_code)]`. All `unsafe` code (SIMD intrinsics, `AlignedVec<T>`, and Stage C `global_asm!` transform kernels) is strictly isolated inside `src/simd.rs` with scalar fallback and `--simd 0|1` verification toggle.
@@ -248,3 +246,15 @@ This project was designed, implemented, and verified via multi-agent collaborati
 | `verifier` | Strict conformance E2E suite, SIMD/MT/FPP determinism checks, objdump audits, and performance benchmarks | Gemini Helium (Medium) |
 | `monitor` | Swarm progress tracking and stall detection | Gemini Helium (Low) |
 | `git-publisher` | Clean-room git hygiene, release tagging, and repository publishing | Gemini Helium (Low) |
+
+## License
+
+This project is licensed under the standard **MIT License** — see [`LICENSE`](LICENSE) for the full text. Individuals and organizations are free to use, copy, modify, merge, publish, distribute, sublicense, and sell copies of this software, including for commercial purposes, under the terms of the MIT License.
+
+## Project Governance & Stance Notice
+
+> **Non-License Statement**: The notice below expresses the maintainer's project governance stance only. It is **not** an additional condition or restriction on the license and does **not** alter, limit, or supersede the MIT License grant in [`LICENSE`](LICENSE).
+
+- **Maintainer Stance**: The maintainer opposes Anthropic's policy (announced December 18, 2026) of restricting external LLM pretraining research while exempting its internal models, and prefers that Anthropic products and workflows not be used with this project.
+- **Contribution & PR Attribution Rule**: As documented in [`CONTRIBUTING.md`](CONTRIBUTING.md), this project does not impose strict requirements on how PR code is developed or where it originates; however, Pull Requests carrying Anthropic or Claude attribution (such as `Co-Authored-By: Claude ...`, `@claude`, `noreply@anthropic.com`, or `Generated with Claude Code`) will not be accepted.
+- **Re-evaluation**: If the relevant policy is later revised to restore reciprocal openness for external research, the maintainer will re-evaluate removing this notice.

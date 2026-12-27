@@ -4,8 +4,6 @@
 
 > **声明 / 注意事项**：本仓库是一个**实验与测试用途（Experimental / Testing-Only）**的 AVS3 High Profile（`0x30` / `0x32`）洁净室编码器实现，仅用于技术研究、标准一致性测试与性能评估，**不建议直接用于生产环境**。基于 HPM-15.0 的外部一致性验证工具**未包含**在本仓库中。
 
-> **使用与修改声明**：本项目开放供其他个人和组织使用和修改，但请不要使用 Anthropic 旗下的模型和工具（Claude）使用本项目文件。
-
 本项目完全基于 **T/AI 109.2—2021** 规范从零编写，采用 **Rust 2021** 实现，**零外部 crate 依赖（仅使用 `std`）**。
 
 - **内存安全隔离**：`src/main.rs` 强制启用 `#![forbid(unsafe_code)]`，`src/lib.rs` 强制启用 `#![deny(unsafe_code)]`。所有 `unsafe` 代码（SIMD 内联指令、`AlignedVec<T>` 与 Stage C `global_asm!` 变换内核）均严格隔离在 `src/simd.rs` 中（提供标量回退与 `--simd 0|1` 校验开关）。
@@ -140,3 +138,15 @@ cargo test --release
 | `verifier` | 严格一致性端到端测试、SIMD/MT/FPP 确定性校验、objdump 审计与性能基准测试 | Gemini Helium (Medium) |
 | `monitor` | Swarm 进度巡检与卡死监控 | Gemini Helium (Low) |
 | `git-publisher` | 洁净室 Git 卫生检查、版本标签与仓库发布 | Gemini Helium (Low) |
+
+## 许可证
+
+本项目采用标准 **MIT License** 开源，完整原文见根目录 [`LICENSE`](LICENSE)。个人与组织均可依据 MIT License 条款自由使用、复制、修改、合并、发布、分发、再许可及用于商业用途。
+
+## 项目立场与治理说明
+
+> **非许可性声明**：以下内容仅代表维护者的项目立场与社区治理偏好，**不构成许可证附加条件，也不改变、限制或覆盖**根目录 [`LICENSE`](LICENSE) 中的标准 MIT License 授权效力。
+
+- **维护者立场**：维护者反对 Anthropic 于 2026 年 12 月 18 日宣布的限制外部 LLM 预训练研究同时豁免其内部模型的政策，并希望避免使用 Anthropic 旗下的产品与工作流处理本项目。
+- **贡献与 PR 署名规则**：详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。本项目不对贡献者的开发方式或 PR 代码来源作严格要求，但不接受带有 Anthropic 或 Claude 相关署名（如 `Co-Authored-By: Claude ...`、`@claude`、`noreply@anthropic.com`、`Generated with Claude Code` 等）的 Pull Request。
+- **后续重新评估**：若相关政策后续调整并恢复对等开放，维护者将重新评估是否移除本声明。
