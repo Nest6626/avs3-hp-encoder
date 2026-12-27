@@ -116,19 +116,43 @@ Final gate PASSED (**0 warnings, 97/97 unit tests, 91/91 strict HPM E2E `0 error
 > **Execution Order**: Land remaining normative AVS3 High Profile clauses (Milestone 9 Wave 1: `Weight Quant` + `EMVR`; Wave 2: `ISC EVS/UBVS`; plus selected Table 14 HP tools as requested) first, then pursue the post-`v0.2` optimization directions below.
 
 ### 5.1 Compute & Kernel Frontier (Post-Stage-C Single-Thread Hotspots)
-1. **Entropy Coding Frontier (`srcc` `10.7%` + `maec` `11.5%` ≈ `22%`, New #1 Hotspot)**:
-   - Split RDO bit-estimation fast path from real bitstream emission (`maec::encode_prob` / `encode_bin`), branchless `update_ctx`, faster `srcc::srcc_encode_block` subset/CG bit-scanning (strict 0B bitstream identity).
-2. **Motion Estimation & Subpel Kernels (`src/inter_mc.rs`, `src/simd.rs`)**:
-   - **4-point simultaneous `sad_x4_u8` / `sad_x4_u16`** (keep `orig` resident in YMM across diamond/hex neighbors, 4× fewer source loads).
-   - **Fused single-pass `bi_pred_sad`** (`|orig - ((p0 + p1 + 1) >> 1)|` in SIMD, eliminating `bi_tmp` copy + round-trip store/load).
-   - **Frame-level Half-Pel Plane Cache (H/V/HV)** for zero-convolution `vpavgw` subpel search, reserving exact 8-tap MC for winning MVs; expand 8-bit `u8` vector paths beyond `sad_u8`.
-3. **Intra RMD & RDOQ SIMD (`src/intra_pred.rs`, `src/quant.rs`)**:
-   - Gradient-guided or coarse-to-fine angular RMD pruning on `slow..placebo` (50%+ fewer RMD predictions).
-   - AVX2 dead-zone pre-quantization + `vpmovmskb` `set_nz_mask` generation + batched RDOQ distortion deltas.
+1. **Entropy Coding Frontier (`srcc` `10.7%` + `maec` `11.5%` ≈ `22%`, New #1 Hotspot) — `[COMPLETE & VERIFIED]`**:
+   - `src/maec.rs`: Branchless `update_ctx_val` + fused `maec_rdo_bin_step` (compile-time constants `197/95/23`, single `ctx.0` unpack, bounds-proofed `LPS_BITS_Q8[lg_pmps & 0xFF]`), `#[cold] #[inline(never)]` real arithmetic coders (`encode_bin_real`/`encode_ep_real`/`encode_ep_bins_real`), `encode_bin_rdo`, and `push_undo_range`.
+   - `src/srcc.rs` + `src/quant.rs`: 32-byte `POPCNT5_CAP3` LUT (wired across SRCC & all 12 RDOQ sites, eliminating portable-x86_64 SWAR `count_ones()`), bottom-up OR-fold `find_scan_region_xy`, DC-only `(0,0)` fast path, `const MODE` (`InterLuma`/`IntraLuma`/`Chroma`) single-load 4-pass subsets (`srcc_subsets_rdo_direct` with batch `push_undo_range` + disjoint `split_at_mut(CTX_COEFF_GTX)` + register-local `bits_q8` + `O(1)` sign cost; real-mode packed `sign_bits` batch bypass).
+   - `src/cabac_syntax.rs`: Leading-zero + combined `encode_ep_bins` `encode_egk_ep` and batched `encode_tu_ep`.
+   - **Verified Gate & Controlled 0B A/B** (`d9d8a8c` vs `5.1.1`, **100% `bs_eq=True` & `recon_eq=True`**, `0` warnings, `0` `unsafe` outside `src/simd.rs`, **`129/129`** unit tests, **`104/104`** strict M1–M9 E2E + **`24/24`** 0B determinism in **`5m38s`** vs `6m9s` base):
+     - `320_rab_slow_10b_1T`: `10.557s → 8.376s` (**`1.260× / +26.0%`**), `m9_ks_10b_1T`: `0.689s → 0.548s` (**`1.259× / +25.9%`**)
+     - `320_rab_fast_1T`: `1.727s → 1.473s` (**`1.172× / +17.2%`**), `320_rab_slow_1T`: `8.020s → 6.862s` (**`1.169× / +16.9%`**)
+     - `320_rab_medium_1T`: `5.789s → 4.956s` (**`1.168× / +16.8%`**), `720p_medium_8T`: `8.938s → 7.701s` (**`1.161× / +16.1%`**)
+     - `416_gop8_med_2x2_8T`: `3.726s → 3.254s` (**`1.145× / +14.5%`**), `720p_zl_uf_1T`: `0.600s → 0.580s` (**`1.034× / +3.4%`**)
+2. **Motion Estimation & Subpel Kernels (`src/inter_mc.rs`, `src/simd.rs`, `src/types.rs`, `src/yuv_io.rs`, `src/encoder.rs`) — `[COMPLETE & VERIFIED]`**:
+   - `src/simd.rs`: Added 5 new `DspTable` ≤256-bit SIMD kernels (`sad_x4_u8`, `sad_x4_u16`, fused `bi_pred_sad_u8`, fused `bi_pred_sad_u16`, non-destructive `avg_pel_u16`) + lowered `bi_pred_avg` SSE4.1 threshold from `w >= 8` to `w >= 4`; 0-LSB `Scalar == AVX2/SSE4.1` unit-verified across `w ∈ {4..128}` (`8b`/`10b`); `llvm-objdump`: **`ZMM=0, EVEX(0x62)=0, vpgather=0, aadd=0`**.
+   - `src/types.rs`, `src/yuv_io.rs`, `src/inter_mc.rs`, `src/encoder.rs`: Lazy DPB-reusable exact 8-tap frame-level Hpel plane cache (`hpel_y[0..3]` + 8-bit `hpel_u8[0..3]`, `hpel_margin = 56`, deterministic `need_hpel_for_pic` gating skipping AI/`MeSubpel::None`/leaf B-frames); 0-LSB exact Hpel direct copy in `mc_luma_uni_with_tmp`; branchless `estimate_mvd_bits_comp`; 4-way batched `sad_x4` for Coarse4 5×5, Diamond, and Half-Pel ME; 12-phase `QPEL_MIDPOINT` zero-conv `bi_pred_sad_u8`/`u16` Qpel ME; fused `bi_pred_sad_u16` + `avg_pel_u16` + `mem::swap` eliminating `bi_tmp` in `me_refine_bi_fast` & `me_search_smvd_fast`.
+   - **Verified Gate & A/B** (`5.1.1` vs `5.1.2`, `0` warnings, `0` `unsafe` outside `src/simd.rs`, **`131/131`** unit tests, **`104/104`** strict M1–M9 E2E + **`24/24`** 0B determinism in **`4m46s`** [`E2E 04:16` vs `5.1.1` `05:05`, **`1.191×`** faster; cumulative vs M9 `6m9s`: **`1.29×` / `-83s`**]):
+     - `320_rab_slow_1T`: `4.990s → 4.470s` (**`1.116× / +11.6%`**, `+0.000 dB`, `bs_eq=True`)
+     - `m9_ks_10b_1T`: `0.607s → 0.550s` (**`1.104× / +10.4%`**, `bs_eq=True`)
+     - `320_rab_fast_1T`: `1.305s → 1.227s` (**`1.064× / +6.4%`**, `+0.000 dB`, `bs_eq=True`)
+     - `720p_zl_uf_1T`: `0.522s → 0.504s` (**`1.035× / +3.5%`**, `bs_eq=True`)
+     - `320_rab_medium_1T` (`simd1 vs simd0` = **`2.013×`**, `bs_eq=True`) & `416_gop8_med_2x2` (`1T vs 8T` = **`3.260×`**, `bs_eq=True`).
+3. **Intra RMD & RDOQ SIMD (`src/simd.rs`, `src/quant.rs`, `src/cabac_syntax.rs`, `src/encoder.rs`) — `[COMPLETE & VERIFIED]`**:
+   - `src/simd.rs`: Upgraded `satd_u16_avx2` with 256-bit 4-block-at-a-time `hadamard_4x4_quad_avx2` (`x += 16`) + `hadamard_4x4_single_sse41` (eliminating `w == 4` / `12,20,28` scalar fallback); added 4-wide single-YMM paths & `w_lim >= 4` dispatch to `quant_block_avx2` & `dequant_block_avx2`; added `DspTable` `rdoq_find_cand_sr_xy` (bottom-up 8-wide AVX2 / 4-wide SSE4.1 `cmpgt(vc, vth) | cmpgt(vneg_th, vc)` + `movemask_ps`, safe for `i32::MIN`); `llvm-objdump`: **`ZMM=0, EVEX(0x62)=0, vpgather=0, aadd=0`**.
+   - `src/quant.rs`: Wired IEEE-754 verified `thresh_u32` into `rdoq_find_cand_sr_xy` (Step 1) + integer fast-skip in Step 2 (0-LSB exact); upgraded Step 4 `recompute_sr` (`rdoq` & `rdoq_wq`) to bottom-up OR-fold zero-row skipping + early break.
+   - `src/cabac_syntax.rs` & `src/encoder.rs`: Added zero-mutation read-only `IntraLumaModeCostCache` (eliminates 33–65 `rdo_restore`/MAEC mutations per CU on `slow..placebo`, 0B exact); implemented true-angle monotonic 62-mode `EIPM_ANG_ORDER` two-stage coarse-to-fine RMD on `medium`/`slow`/`veryslow` (keeping `ultrafast..fast` and `placebo` exact 0B).
+   - **Verified Gate & A/B** (`5.1.2` vs `5.1.3`, `0` warnings, `0` `unsafe` outside `src/simd.rs`, **`134/134`** unit tests, **`104/104`** strict M1–M9 E2E + **`24/24`** 0B determinism in **`4m26s`** [`E2E 03:57` vs `5.1.2` `04:16`, `5.1.1` `05:05`; cumulative vs M9 `6m9s`: **`1.39×` / `-103s`**]):
+     - `256_ai_slow_1T`: `1.783s → 1.218s` (**`1.463× / +46.3%`**, **`+0.004 dB`**)
+     - `256_ai_veryslow_1T`: `8.369s → 6.253s` (**`1.339× / +33.9%`**, `-0.006 dB`)
+     - `320_rab_slow_1T`: `4.165s → 3.625s` (**`1.149× / +14.9%`**, `-0.13% B / -0.011 dB`)
+     - `320_rab_slow_10b_1T`: `7.518s → 6.724s` (**`1.118× / +11.8%`**, `+0.01% B / -0.021 dB`)
+     - `256_ai_placebo_1T`: `59.532s → 55.791s` (**`1.067× / +6.7%`**, **`bs_eq=True` 0B exact!**)
+     - `720p_zl_uf_1T` & `320_rab_fast_1T`: `bs_eq=True` (0B exact); `320_rab_medium_1T` `simd1 vs simd0` `bs_eq=True`, `416_gop8_med_2x2` `1T vs 8T` `bs_eq=True`.
 
 ### 5.2 Compression Efficiency & Perceptual Quality (Zero Bitstream Syntax Changes)
-1. **Scenecut Detection + Dynamic Mini-GOP & GOP-16 B-Pyramid** (`LookaheadQueue` in `src/encoder.rs`):
-   - Low-res SATD intra/inter ratio for automatic I-frame insertion on scene cuts and adaptive mini-GOP closure; extend hierarchical RA-B to GOP-16.
+1. **Scenecut Detection + Dynamic Mini-GOP & GOP-16 B-Pyramid (`src/types.rs`, `src/hls.rs`, `src/preset.rs`, `src/main.rs`, `src/encoder.rs`) — `[COMPLETE & VERIFIED]`**:
+   - `src/types.rs`, `src/hls.rs`, `src/preset.rs`, `src/main.rs`: Added `Avs3Cfg::{scenecut_thresh, dynamic_gop}`, `PresetParams::default_scenecut` (`40` on Universal `veryfast..placebo`, `0` on `ultrafast`/`superfast`/ZL/AI/PIR), CLI `--gop 1|4|8|16`, `--scenecut <0..100>`, `--dynamic-gop <0|1>`; set `sqh.output_reorder_delay = 8` for GOP-16 when `max_dpb_size >= 11` (auto-fallback `4` when `< 11`).
+   - `src/encoder.rs`: Separated `MAX_READY_Q = 32` from `MAX_GOP_BUF = 16`; parameterized `build_rpl_rab_hierarchical` by `reorder_delay` (`unout_limit = reorder_delay + 1`, `reserve = 10` for `leaf_tid >= 4 && reorder_delay >= 8`) & `need_hpel_for_pic` by `leaf_tid`; added level-order GOP-16 (`ORD16`, `2 -> 4 -> 8`-way lossless FPP) + tight-DPB subtree fallback (`ORD16_SM`, `max(doi - poi) <= 4`) + dyadic hierarchical scheduler for dynamic/trailing `n ∈ {1..15}`; extracted zero-alloc `HalfResAnalyzer` (shared by `LookaheadQueue` & zero-lookahead `sc_analyzer`), deterministic `eval_scenecut`, Cutree cross-scene propagation barrier, and RA-B/LD-P dynamic Mini-GOP close + Closed-GOP I-frame insertion.
+   - **Verified Gate & A/B** (`0` warnings, `0` `unsafe` outside `src/simd.rs`, **`136/136`** unit tests, **`109/109`** strict HPM E2E `E=0/W=0, EXACT 0B` + **`26/26`** 0B SIMD/MT determinism):
+     - Multi-scene A/B (`320×192` 8b 32f, cuts at `10` & `21`, `medium` QP=28): RA-B `gop=16` `sc=0 → 40`: **`-46.39%` bits, `+12.464 dB`**, `1.72×` faster (`14456B/33.248 dB → 7750B/45.712 dB`); LD-P `gop=1` `sc=0 → 40`: **`-47.23%` bits, `+10.544 dB`**, `1.37×` faster (`17756B/35.147 dB → 9370B/45.691 dB`).
+     - GOP-16 B-Pyramid & pure `1×1` 8-way FPP (`320×192` 8b 33f `moving`, `fast` QP=28): `GOP-16` **`-9.58%`** bytes vs `GOP-4` (`43943B → 39732B`); pure `1×1` FPP scaling `1T 3.688s → 4T 1.569s` (**`2.350×`, 0B**) `→ 8T 1.211s` (**`3.044×`, 0B**).
 2. **Spatial Variance AQ (VAQ) + Psy-RD / Psy-RDOQ**:
    - Leverage existing `CUDQP` to modulate CU QP by local spatial variance (works on AI, CQP, CBR, and dark/flat gradients where Cutree alone does not apply).
    - Energy-preserving Psy-RD / Psy-RDOQ penalty to prevent detail smearing without affecting conformance.

@@ -358,13 +358,26 @@ fn encode_tu(
 }
 
 /// Section 8.3.4.2 Table 63: All-bypass 0-prefixed, 1-terminated Truncated Unary.
+#[inline]
 fn encode_tu_ep(ae: &mut MaecEncoder, val: usize, max_val: usize) {
     debug_assert!(val <= max_val);
-    for _ in 0..val {
-        ae.encode_ep(0);
+    let term = usize::from(val < max_val);
+    let nbits = val + term;
+    if ae.is_rdo {
+        ae.frac_bits_q8 += (nbits as u32) << 8;
+        return;
     }
-    if val < max_val {
-        ae.encode_ep(1);
+    if nbits <= 32 {
+        if nbits > 0 {
+            ae.encode_ep_bins(term as u32, nbits as u32);
+        }
+    } else {
+        for _ in 0..val {
+            ae.encode_ep(0);
+        }
+        if term != 0 {
+            ae.encode_ep(1);
+        }
     }
 }
 
@@ -377,19 +390,26 @@ fn encode_unary(ae: &mut MaecEncoder, val: usize, ctx_bin0: usize, ctx_rest: usi
 }
 
 /// Section 8.1 Table 58: k-th order Exp-Golomb Bypass (`k = 0, 2, 5, ...`).
+#[inline]
 fn encode_egk_ep(ae: &mut MaecEncoder, val: u32, k: u32) {
     debug_assert!(k <= 16);
     let q = (val >> k) + 1;
-    let mut m = 0u32;
-    while (1u32 << (m + 1)) <= q {
-        m += 1;
+    let m = 31 - q.leading_zeros();
+    let total_bits = 2 * m + 1 + k;
+    if ae.is_rdo {
+        ae.frac_bits_q8 += total_bits << 8;
+        return;
     }
-    for _ in 0..m {
-        ae.encode_ep(0);
-    }
-    ae.encode_ep(1);
     let rem = val - (((1u32 << m) - 1) << k);
-    if k + m > 0 {
+    if total_bits <= 32 {
+        let code = (1u32 << (k + m)) | rem;
+        ae.encode_ep_bins(code, total_bits);
+    } else if k + m < 32 {
+        ae.encode_ep_bins(0, m);
+        ae.encode_ep_bins((1u32 << (k + m)) | rem, k + m + 1);
+    } else {
+        ae.encode_ep_bins(0, m);
+        ae.encode_ep(1);
         ae.encode_ep_bins(rem, k + m);
     }
 }
@@ -828,6 +848,64 @@ pub fn cabac_encode_intra_luma_mode(
         }
         if sqh.eipm_enable_flag != 0 {
             ae.encode_bin(eipm_idx, CTX_LUMA_EIPM);
+        }
+    }
+}
+
+/// Read-only zero-mutation Q8 bit-cost cache for Intra Luma mode screening (Sec 8.3.4.19).
+///
+/// All 8 contexts used by [`cabac_encode_intra_luma_mode`] (`CTX_INTRA_LUMA_MODE + 0..=6` and
+/// `CTX_LUMA_EIPM`) are strictly distinct and coded at most once per mode, so precomputing their
+/// `(cost0_q8, cost1_q8)` pairs yields 100% bit-exact Q8 costs without mutating MAEC state or
+/// pushing to `undo_log`.
+#[derive(Debug, Clone, Copy)]
+pub struct IntraLumaModeCostCache {
+    c_intra: [(u32, u32); 7],
+    c_eipm: (u32, u32),
+    eipm_enable: bool,
+    mpm: [u8; 2],
+}
+
+impl IntraLumaModeCostCache {
+    #[inline]
+    pub fn new(ae: &MaecEncoder, sqh: &Avs3Sqh, mpm: [u8; 2]) -> Self {
+        let mut c_intra = [(0u32, 0u32); 7];
+        ae.fill_ctx_pair_costs_q8(CTX_INTRA_LUMA_MODE, &mut c_intra);
+        let c_eipm = ae.est_bin_pair_cost_q8(CTX_LUMA_EIPM);
+        Self {
+            c_intra,
+            c_eipm,
+            eipm_enable: sqh.eipm_enable_flag != 0,
+            mpm,
+        }
+    }
+
+    #[inline(always)]
+    pub fn bits_q8(&self, luma_mode: u8) -> u32 {
+        let (mode_idx, eipm_idx) = luma_mode_to_syntax(luma_mode, self.mpm);
+        if mode_idx < 2 {
+            self.c_intra[0].1
+                + if mode_idx == 0 {
+                    self.c_intra[6].0
+                } else {
+                    self.c_intra[6].1
+                }
+        } else {
+            let rem = (mode_idx - 2) as u32;
+            let mut bits = self.c_intra[0].0;
+            bits += if (rem & 16) != 0 { self.c_intra[1].1 } else { self.c_intra[1].0 };
+            bits += if (rem & 8) != 0 { self.c_intra[2].1 } else { self.c_intra[2].0 };
+            bits += if (rem & 4) != 0 { self.c_intra[3].1 } else { self.c_intra[3].0 };
+            bits += if (rem & 2) != 0 { self.c_intra[4].1 } else { self.c_intra[4].0 };
+            bits += if (rem & 1) != 0 { self.c_intra[5].1 } else { self.c_intra[5].0 };
+            if self.eipm_enable {
+                bits += if eipm_idx != 0 {
+                    self.c_eipm.1
+                } else {
+                    self.c_eipm.0
+                };
+            }
+            bits
         }
     }
 }
@@ -5631,5 +5709,155 @@ mod tests {
         assert_eq!(dec_isc_evs_ubvs_cu(&mut dec_np, 4, 4, TreeComp::LumaChroma, 8, 0, &[3, 3, 0]), evs_2pv);
         assert_eq!(dec_np.decode_term(), 1);
         assert!(dec_np.reader.check_patch_end());
+    }
+
+    #[test]
+    fn test_511_fast_egk_ep_and_tu_ep_bit_exact() {
+        let ref_egk = |ae: &mut MaecEncoder, val: u32, k: u32| {
+            let q = (val >> k) + 1;
+            let mut m = 0u32;
+            while (1u32 << (m + 1)) <= q {
+                m += 1;
+            }
+            for _ in 0..m {
+                ae.encode_ep(0);
+            }
+            ae.encode_ep(1);
+            let rem = val - (((1u32 << m) - 1) << k);
+            if k + m > 0 {
+                ae.encode_ep_bins(rem, k + m);
+            }
+        };
+        let ref_tu = |ae: &mut MaecEncoder, val: usize, max_val: usize| {
+            for _ in 0..val {
+                ae.encode_ep(0);
+            }
+            if val < max_val {
+                ae.encode_ep(1);
+            }
+        };
+
+        let mut ae_fast = MaecEncoder::new(PicType::B, 32768);
+        let mut ae_ref = MaecEncoder::new(PicType::B, 32768);
+        let mut rdo_fast = MaecEncoder::new_rdo(PicType::B);
+        let mut rdo_ref = MaecEncoder::new_rdo(PicType::B);
+
+        // Cover k = 0, 2, 5 across small, boundary (total_bits == 31, 32, 33), and large values
+        let vals: [u32; 28] = [
+            0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 255, 511, 1023, 4095, 16383,
+            32767, 65534, 65535, 65536, 131071, 131072, 262143, 262144, 1_000_000,
+        ];
+        for &k in &[0u32, 2, 5] {
+            for &v in &vals {
+                encode_egk_ep(&mut ae_fast, v, k);
+                ref_egk(&mut ae_ref, v, k);
+                encode_egk_ep(&mut rdo_fast, v, k);
+                ref_egk(&mut rdo_ref, v, k);
+                assert_eq!(ae_fast.bits_q8(), ae_ref.bits_q8(), "egk k={k} v={v}");
+                assert_eq!(rdo_fast.bits_q8(), rdo_ref.bits_q8(), "egk rdo k={k} v={v}");
+            }
+        }
+
+        // Cover encode_tu_ep across small, nbits == 31, 32, 33, and >32 fallback
+        for &max_val in &[0usize, 1, 3, 7, 15, 31, 32, 33, 40] {
+            for val in 0..=max_val {
+                encode_tu_ep(&mut ae_fast, val, max_val);
+                ref_tu(&mut ae_ref, val, max_val);
+                encode_tu_ep(&mut rdo_fast, val, max_val);
+                ref_tu(&mut rdo_ref, val, max_val);
+                assert_eq!(ae_fast.bits_q8(), ae_ref.bits_q8(), "tu {val}/{max_val}");
+                assert_eq!(
+                    rdo_fast.bits_q8(),
+                    rdo_ref.bits_q8(),
+                    "tu rdo {val}/{max_val}"
+                );
+            }
+        }
+
+        ae_fast.encode_terminate(1);
+        ae_ref.encode_terminate(1);
+        let mut bs_fast = Bitstream::with_capacity(32768);
+        let mut bs_ref = Bitstream::with_capacity(32768);
+        bs_fast.set_emul_prevent(true);
+        bs_ref.set_emul_prevent(true);
+        ae_fast.finish(&mut bs_fast);
+        ae_ref.finish(&mut bs_ref);
+        write_patch_end(&mut bs_fast);
+        write_patch_end(&mut bs_ref);
+        assert_eq!(bs_fast.as_slice(), bs_ref.as_slice());
+
+        // Also round-trip decode every encoded value to confirm bitstream integrity
+        let mut dec = RefMaecDecoder::new(bs_fast.as_slice(), PicType::B, 254);
+        for &k in &[0u32, 2, 5] {
+            for &v in &vals {
+                assert_eq!(dec_egk_ep(&mut dec, k), v, "egk decode k={k} v={v}");
+            }
+        }
+        for &max_val in &[0usize, 1, 3, 7, 15, 31, 32, 33, 40] {
+            for val in 0..=max_val {
+                assert_eq!(dec_tu_ep(&mut dec, max_val), val, "tu decode {val}/{max_val}");
+            }
+        }
+        assert_eq!(dec.decode_term(), 1);
+        assert!(dec.reader.check_patch_end());
+    }
+
+    #[test]
+    fn test_513_intra_luma_mode_cost_cache_bit_exact() {
+        let mut rng = 0x513C_A0CEu32;
+        let next_rng = |s: &mut u32| -> u32 {
+            let mut x = *s;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *s = x;
+            x
+        };
+
+        let mpms: [[u8; 2]; 5] = [[0, 1], [0, 2], [2, 24], [12, 50], [64, 65]];
+
+        for pic_type in [PicType::I, PicType::B] {
+            let mut ae = MaecEncoder::new_rdo(pic_type);
+            // Train all 8 intra luma mode contexts with varied non-uniform probabilities
+            for _ in 0..240 {
+                let off = (next_rng(&mut rng) as usize) % 8;
+                let bit = u32::from((next_rng(&mut rng) % 5) < ((off as u32) % 4 + 1));
+                ae.encode_bin(bit, CTX_INTRA_LUMA_MODE + off);
+            }
+
+            let ctx_before = ae.ctx;
+            let bits_before = ae.bits_q8();
+
+            for eipm_en in [0u8, 1u8] {
+                let mut sqh = Avs3Sqh::default();
+                sqh.eipm_enable_flag = eipm_en;
+
+                for &mpm in &mpms {
+                    let cache = IntraLumaModeCostCache::new(&ae, &sqh, mpm);
+                    // Read-only guarantee: constructing & querying cache never mutates ae
+                    assert_eq!(ae.ctx, ctx_before);
+                    assert_eq!(ae.bits_q8(), bits_before);
+
+                    let mark = ae.rdo_checkpoint();
+                    for mode in 0..NUM_INTRA_MODES {
+                        if mode as u8 == INTRA_PCM {
+                            continue;
+                        }
+                        let cached = cache.bits_q8(mode as u8);
+                        ae.rdo_restore(&mark);
+                        let b0 = ae.bits_q8();
+                        cabac_encode_intra_luma_mode(&mut ae, &sqh, mode as u8, mpm);
+                        let exact = ae.bits_q8() - b0;
+                        assert_eq!(
+                            cached, exact,
+                            "IntraLumaModeCostCache mismatch pic={pic_type:?} eipm={eipm_en} mpm={mpm:?} mode={mode}"
+                        );
+                    }
+                    ae.rdo_rollback(mark);
+                    assert_eq!(ae.ctx, ctx_before);
+                    assert_eq!(ae.bits_q8(), bits_before);
+                }
+            }
+        }
     }
 }

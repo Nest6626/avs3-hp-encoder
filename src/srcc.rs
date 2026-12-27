@@ -5,13 +5,24 @@
 use std::sync::OnceLock;
 
 use crate::maec::{
-    MaecEncoder, CTX_COEFF_GTX, CTX_SCAN_REGION_X, CTX_SCAN_REGION_Y, CTX_SIG_FLAG,
+    maec_rdo_bin_step, MaecEncoder, CTX_COEFF_GTX, CTX_SCAN_REGION_X, CTX_SCAN_REGION_Y,
+    CTX_SIG_FLAG,
 };
 use crate::types::{avs3_log2, clip3, Coeff};
 
 /* =========================================================================
- * Appendix H Normative Arrays for SRCC (T/AI 109.2-2021)
+ * Appendix H Normative Arrays & 5-bit Popcount LUTs for SRCC (T/AI 109.2-2021)
  * ========================================================================= */
+
+/// Precomputed `popcnt(mask).min(3)` for 5-bit rolling SRCC masks (`0..32`).
+/// Eliminates multi-instruction SWAR `u32::count_ones()` on baseline x86_64 targets.
+pub const POPCNT5_CAP3: [u8; 32] = [
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 3, 1, 2, 2, 3, 2, 3, 3, 3, 2, 3, 3, 3, 3, 3, 3, 3,
+];
+
+const POPCNT5_CAP3_PLUS1: [usize; 32] = [
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 4, 2, 3, 3, 4, 3, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4,
+];
 
 const PREFIX_CTX: [usize; 8] = [0, 0, 0, 3, 6, 10, 15, 21];
 
@@ -482,6 +493,362 @@ fn luma_region_offset(px: usize, py: usize, sr_x: usize, sr_y: usize, is_intra: 
  * Section 7.1.7 Table 36: Normative SRCC Block Encoder (PictureTsEnableFlag == 0)
  * ========================================================================= */
 
+/// Fast bottom-up, right-to-left scan for `(sr_x, sr_y)` within the active `min(w,32) x min(h,32)` region.
+#[inline]
+pub fn find_scan_region_xy(coeffs: &[Coeff], w: usize, h: usize) -> Option<(usize, usize)> {
+    let max_x = w.min(32);
+    let max_y = h.min(32);
+
+    let mut sr_y = None;
+    let mut sr_x = 0usize;
+
+    for y in (0..max_y).rev() {
+        let row = &coeffs[y * w..y * w + max_x];
+        if row.iter().fold(0i16, |acc, &v| acc | v) != 0 {
+            sr_y = Some(y);
+            for x in (0..max_x).rev() {
+                if row[x] != 0 {
+                    sr_x = x;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    let sr_y = sr_y?;
+    if sr_x + 1 == max_x {
+        return Some((sr_x, sr_y));
+    }
+
+    for y in 0..sr_y {
+        let row = &coeffs[y * w..y * w + max_x];
+        for x in (sr_x + 1..max_x).rev() {
+            if row[x] != 0 {
+                sr_x = x;
+                if sr_x + 1 == max_x {
+                    return Some((sr_x, sr_y));
+                }
+                break;
+            }
+        }
+    }
+
+    Some((sr_x, sr_y))
+}
+
+/// Compile-time specialized region offset for `MODE` (`0 = InterLuma`, `1 = IntraLuma`, `2 = Chroma`).
+#[inline(always)]
+fn mode_region_offset<const MODE: u8>(reg: &SrccRegionThresholds, px: usize, py: usize) -> usize {
+    if MODE == 2 {
+        if (px | py) != 0 { 4 } else { 0 }
+    } else if (px | py) == 0 {
+        0
+    } else if MODE == 1 {
+        let ix = (px > reg.t1x) as usize + (px > reg.t2x) as usize + (px > reg.t3x) as usize;
+        let iy = (py > reg.t1y) as usize + (py > reg.t2y) as usize + (py > reg.t3y) as usize;
+        INTRA_REGION_LUT[ix + iy]
+    } else if px <= reg.t2x && py <= reg.t2y {
+        4
+    } else {
+        8
+    }
+}
+
+/// RDO-specialized single-load 4-pass SRCC subset loop operating directly on disjoint
+/// `sig_slice` / `gtx_slice` with register-accumulated `bits_q8` (zero per-bin undo checks).
+#[inline(never)]
+fn srcc_subsets_rdo_direct<const MODE: u8>(
+    ae: &mut MaecEncoder,
+    coeffs: &[Coeff],
+    scan_yx: &[u16],
+    log2_w: usize,
+    reg: &SrccRegionThresholds,
+) {
+    let scan_area = scan_yx.len();
+    let last_scan_pos = scan_area - 1;
+    let last_set = last_scan_pos >> 4;
+    let sr_x = reg.sr_x;
+    let sr_y = reg.sr_y;
+    let thr1 = ae.counter_thr1;
+    let thr2 = ae.counter_thr2;
+
+    let sig_abs_base = reg.sig_ctx_base();
+    let (left_ctx, right_ctx) = ae.ctx.split_at_mut(CTX_COEFF_GTX);
+    let sig_slice = &mut left_ctx[sig_abs_base..sig_abs_base + reg.sig_len];
+    let gtx_slice = &mut right_ctx[reg.gtx_base..reg.gtx_base + reg.gtx_len];
+
+    let mut is_last_x = false;
+    let mut is_last_y = false;
+    let mut first_nz_coded = false;
+
+    let mut pre5_gt0_mask = 0usize;
+    let mut pre5_gt1_mask = 0usize;
+    let mut pre5_gt2_mask = 0usize;
+    let mut bits_q8 = 0u32;
+
+    let mut nz_abs = [0u32; 16];
+    let mut nz_reg = [0u8; 16];
+    let mut esc_vals = [0u32; 16];
+
+    for set_idx in (0..=last_set).rev() {
+        let set_pos = set_idx << 4;
+        let n_start = if set_idx == last_set {
+            last_scan_pos - set_pos
+        } else {
+            15
+        };
+        let mut set_nz = 0usize;
+
+        // Pass 1: single load of scan_yx & coeffs, single region_offset computation
+        for n in (0..=n_start).rev() {
+            let code = scan_yx[set_pos + n] as usize;
+            let px = code & 31;
+            let py = code >> 5;
+            let c = coeffs[(py << log2_w) | px];
+            let sig = u32::from(c != 0);
+
+            let mut reg_off = 0usize;
+            if (px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x) {
+                debug_assert_eq!(sig, 1);
+                if MODE != 2 {
+                    reg_off = mode_region_offset::<MODE>(reg, px, py);
+                }
+            } else {
+                let sig_rel = if px == sr_x && py == sr_y {
+                    debug_assert!(set_idx == last_set && n == n_start);
+                    0
+                } else {
+                    reg_off = mode_region_offset::<MODE>(reg, px, py);
+                    reg_off + POPCNT5_CAP3_PLUS1[pre5_gt0_mask]
+                };
+                bits_q8 += maec_rdo_bin_step(&mut sig_slice[sig_rel], sig, thr1, thr2);
+            }
+
+            if sig != 0 {
+                if px == sr_x {
+                    is_last_x = true;
+                }
+                if py == sr_y {
+                    is_last_y = true;
+                }
+                nz_abs[set_nz] = (c as i32).unsigned_abs();
+                if MODE != 2 {
+                    nz_reg[set_nz] = reg_off as u8;
+                }
+                set_nz += 1;
+            }
+
+            pre5_gt0_mask = ((pre5_gt0_mask << 1) | (sig as usize)) & 0x1F;
+        }
+
+        if set_nz == 0 {
+            continue;
+        }
+
+        // Pass 2: iterate only over non-zero entries
+        let mut num_esc = 0usize;
+        for k in 0..set_nz {
+            let abs_val = nz_abs[k];
+            let (gt1_rel, gt2_rel) = if first_nz_coded {
+                let base_r = if MODE == 2 { 0 } else { nz_reg[k] as usize };
+                (
+                    base_r + POPCNT5_CAP3_PLUS1[pre5_gt1_mask],
+                    base_r + POPCNT5_CAP3_PLUS1[pre5_gt2_mask],
+                )
+            } else {
+                first_nz_coded = true;
+                (0, 0)
+            };
+
+            let gt1 = u32::from(abs_val > 1);
+            bits_q8 += maec_rdo_bin_step(&mut gtx_slice[gt1_rel], gt1, thr1, thr2);
+
+            let gt2 = if gt1 != 0 {
+                let g2 = u32::from(abs_val > 2);
+                bits_q8 += maec_rdo_bin_step(&mut gtx_slice[gt2_rel], g2, thr1, thr2);
+                if g2 != 0 {
+                    esc_vals[num_esc] = abs_val - 3;
+                    num_esc += 1;
+                }
+                g2
+            } else {
+                0
+            };
+
+            pre5_gt1_mask = ((pre5_gt1_mask << 1) | (gt1 as usize)) & 0x1F;
+            pre5_gt2_mask = ((pre5_gt2_mask << 1) | (gt2 as usize)) & 0x1F;
+        }
+
+        // Pass 3: escape levels (RDO cost only)
+        for &rem in &esc_vals[..num_esc] {
+            bits_q8 += est_eg0_cost_q8(rem);
+        }
+
+        // Pass 4: sign bits (O(1) RDO cost)
+        bits_q8 += (set_nz as u32) << 8;
+    }
+
+    ae.frac_bits_q8 += bits_q8;
+}
+
+/// Single-load 4-pass SRCC subset loop for small RDO TUs (`IS_RDO == true`, per-bin undo)
+/// and real bitstream encoding (`IS_RDO == false`, packed `sign_bits` batch bypass).
+#[inline(never)]
+fn srcc_subsets_tracked<const MODE: u8, const IS_RDO: bool>(
+    ae: &mut MaecEncoder,
+    coeffs: &[Coeff],
+    scan_yx: &[u16],
+    log2_w: usize,
+    reg: &SrccRegionThresholds,
+) {
+    let scan_area = scan_yx.len();
+    let last_scan_pos = scan_area - 1;
+    let last_set = last_scan_pos >> 4;
+    let sr_x = reg.sr_x;
+    let sr_y = reg.sr_y;
+    let sig_abs_base = reg.sig_ctx_base();
+    let gtx_abs_base = reg.gtx_ctx_base();
+
+    let mut is_last_x = false;
+    let mut is_last_y = false;
+    let mut first_nz_coded = false;
+
+    let mut pre5_gt0_mask = 0usize;
+    let mut pre5_gt1_mask = 0usize;
+    let mut pre5_gt2_mask = 0usize;
+
+    let mut nz_abs = [0u32; 16];
+    let mut nz_reg = [0u8; 16];
+    let mut esc_vals = [0u32; 16];
+
+    for set_idx in (0..=last_set).rev() {
+        let set_pos = set_idx << 4;
+        let n_start = if set_idx == last_set {
+            last_scan_pos - set_pos
+        } else {
+            15
+        };
+        let mut set_nz = 0usize;
+        let mut sign_bits = 0u32;
+
+        // Pass 1: single load of scan_yx & coeffs
+        for n in (0..=n_start).rev() {
+            let code = scan_yx[set_pos + n] as usize;
+            let px = code & 31;
+            let py = code >> 5;
+            let c = coeffs[(py << log2_w) | px];
+            let sig = u32::from(c != 0);
+
+            let mut reg_off = 0usize;
+            if (px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x) {
+                debug_assert_eq!(sig, 1);
+                if MODE != 2 {
+                    reg_off = mode_region_offset::<MODE>(reg, px, py);
+                }
+            } else {
+                let sig_rel = if px == sr_x && py == sr_y {
+                    debug_assert!(set_idx == last_set && n == n_start);
+                    0
+                } else {
+                    reg_off = mode_region_offset::<MODE>(reg, px, py);
+                    reg_off + POPCNT5_CAP3_PLUS1[pre5_gt0_mask]
+                };
+                if IS_RDO {
+                    ae.encode_bin_rdo(sig, sig_abs_base + sig_rel);
+                } else {
+                    ae.encode_bin(sig, sig_abs_base + sig_rel);
+                }
+            }
+
+            if sig != 0 {
+                if px == sr_x {
+                    is_last_x = true;
+                }
+                if py == sr_y {
+                    is_last_y = true;
+                }
+                nz_abs[set_nz] = (c as i32).unsigned_abs();
+                if MODE != 2 {
+                    nz_reg[set_nz] = reg_off as u8;
+                }
+                if !IS_RDO {
+                    sign_bits = (sign_bits << 1) | u32::from(c < 0);
+                }
+                set_nz += 1;
+            }
+
+            pre5_gt0_mask = ((pre5_gt0_mask << 1) | (sig as usize)) & 0x1F;
+        }
+
+        if set_nz == 0 {
+            continue;
+        }
+
+        // Pass 2: iterate only over non-zero entries
+        let mut num_esc = 0usize;
+        for k in 0..set_nz {
+            let abs_val = nz_abs[k];
+            let (gt1_rel, gt2_rel) = if first_nz_coded {
+                let base_r = if MODE == 2 { 0 } else { nz_reg[k] as usize };
+                (
+                    base_r + POPCNT5_CAP3_PLUS1[pre5_gt1_mask],
+                    base_r + POPCNT5_CAP3_PLUS1[pre5_gt2_mask],
+                )
+            } else {
+                first_nz_coded = true;
+                (0, 0)
+            };
+
+            let gt1 = u32::from(abs_val > 1);
+            if IS_RDO {
+                ae.encode_bin_rdo(gt1, gtx_abs_base + gt1_rel);
+            } else {
+                ae.encode_bin(gt1, gtx_abs_base + gt1_rel);
+            }
+
+            let gt2 = if gt1 != 0 {
+                let g2 = u32::from(abs_val > 2);
+                if IS_RDO {
+                    ae.encode_bin_rdo(g2, gtx_abs_base + gt2_rel);
+                } else {
+                    ae.encode_bin(g2, gtx_abs_base + gt2_rel);
+                }
+                if g2 != 0 {
+                    esc_vals[num_esc] = abs_val - 3;
+                    num_esc += 1;
+                }
+                g2
+            } else {
+                0
+            };
+
+            pre5_gt1_mask = ((pre5_gt1_mask << 1) | (gt1 as usize)) & 0x1F;
+            pre5_gt2_mask = ((pre5_gt2_mask << 1) | (gt2 as usize)) & 0x1F;
+        }
+
+        // Pass 3: coeff_abs_level_remaining (base_level = 3, EG0 bypass)
+        if IS_RDO {
+            let mut esc_bits = 0u32;
+            for &rem in &esc_vals[..num_esc] {
+                esc_bits += est_eg0_cost_q8(rem);
+            }
+            ae.frac_bits_q8 += esc_bits;
+        } else {
+            for &rem in &esc_vals[..num_esc] {
+                encode_eg0_ep(ae, rem);
+            }
+        }
+
+        // Pass 4: coeff_sign (bypass: 0 = positive, 1 = negative)
+        if IS_RDO {
+            ae.frac_bits_q8 += (set_nz as u32) << 8;
+        } else {
+            ae.encode_ep_bins(sign_bits, set_nz as u32);
+        }
+    }
+}
+
 /// Encode a non-zero transform block using normative SRCC (`SrccEnableFlag == 1`).
 ///
 /// - `coeffs`: row-major quantized levels `[h * w]` (stride = `w`). MUST contain >= 1 non-zero.
@@ -499,31 +866,43 @@ pub fn srcc_encode_block(
     debug_assert!((4..=64).contains(&w) && (4..=64).contains(&h));
     debug_assert!(coeffs.len() >= w * h);
 
-    let max_x = w.min(32);
-    let max_y = h.min(32);
-    let mut sr_x: isize = -1;
-    let mut sr_y: isize = -1;
+    let Some((sr_x, sr_y)) = find_scan_region_xy(coeffs, w, h) else {
+        debug_assert!(false, "SRCC called on all-zero block");
+        return;
+    };
 
-    for y in 0..max_y {
-        let row = &coeffs[y * w..y * w + max_x];
-        for (x, &c) in row.iter().enumerate() {
-            if c != 0 {
-                if (x as isize) > sr_x {
-                    sr_x = x as isize;
-                }
-                if (y as isize) > sr_y {
-                    sr_y = y as isize;
+    // DC-only fast path: scan_region_x=0 (1 bin), scan_region_y=0 (1 bin), sig inferred=1,
+    // gt1/gt2 on CTX_COEFF_GTX + gtx_base, optional EG0, and 1-bit sign.
+    if (sr_x | sr_y) == 0 {
+        let ctx_srx = CTX_SCAN_REGION_X + if is_chroma { 25 } else { PREFIX_CTX[avs3_log2(w)] };
+        let ctx_sry = CTX_SCAN_REGION_Y + if is_chroma { 25 } else { PREFIX_CTX[avs3_log2(h)] };
+        ae.encode_bin(0, ctx_srx);
+        ae.encode_bin(0, ctx_sry);
+
+        let c = coeffs[0] as i32;
+        debug_assert_ne!(c, 0);
+        let abs_val = c.unsigned_abs();
+        let gtx_ctx = CTX_COEFF_GTX + if is_chroma { 17 } else { 0 };
+        let gt1 = u32::from(abs_val > 1);
+        ae.encode_bin(gt1, gtx_ctx);
+        if gt1 != 0 {
+            let gt2 = u32::from(abs_val > 2);
+            ae.encode_bin(gt2, gtx_ctx);
+            if gt2 != 0 {
+                if ae.is_rdo {
+                    ae.frac_bits_q8 += est_eg0_cost_q8(abs_val - 3);
+                } else {
+                    encode_eg0_ep(ae, abs_val - 3);
                 }
             }
         }
-    }
-
-    debug_assert!(sr_x >= 0 && sr_y >= 0, "SRCC called on all-zero block");
-    if sr_x < 0 || sr_y < 0 {
+        if ae.is_rdo {
+            ae.frac_bits_q8 += 256;
+        } else {
+            ae.encode_ep(u32::from(c < 0));
+        }
         return;
     }
-    let sr_x = sr_x as usize;
-    let sr_y = sr_y as usize;
 
     // 1. Encode scan_region_x and scan_region_y
     encode_scan_region(ae, sr_x, w, is_chroma, CTX_SCAN_REGION_X);
@@ -532,129 +911,37 @@ pub fn srcc_encode_block(
     // 2. Fetch precomputed static Appendix E diagonal scan over (0,0)..(sr_x, sr_y)
     let scan_yx = get_scan_order_yx(sr_x + 1, sr_y + 1);
     let scan_area = scan_yx.len();
-    let last_scan_pos = scan_area - 1;
-    let last_set = last_scan_pos >> 4;
     let log2_w = avs3_log2(w);
     let reg = SrccRegionThresholds::new(sr_x, sr_y, is_chroma, is_intra);
 
-    let mut is_last_x = false;
-    let mut is_last_y = false;
-    let mut first_nz_coded = false;
-
-    // Preserves M1 verified fix #18: 5-bit rolling masks persist across all 16-coeff subsets
-    // over the entire (0,0)..(ScanRegionX, ScanRegionY) region (Sec 8.3.3.2.24 / 8.3.3.2.25).
-    let mut pre5_gt0_mask = 0u32;
-    let mut pre5_gt1_mask = 0u32;
-    let mut pre5_gt2_mask = 0u32;
-
-    // 3. Process 16-coeff subsets in reverse scan order
-    for set_idx in (0..=last_set).rev() {
-        let set_pos = set_idx << 4;
-        let n_start = if set_idx == last_set {
-            last_scan_pos - set_pos
+    // 3. Dispatch specialized single-load 4-pass subset encoder
+    if ae.is_rdo {
+        let use_batch = scan_area >= reg.sig_len || ae.rdo_undo_depth() == 0;
+        if use_batch {
+            if ae.rdo_undo_depth() > 0 {
+                ae.push_undo_range(reg.sig_ctx_base(), reg.sig_len);
+                ae.push_undo_range(reg.gtx_ctx_base(), reg.gtx_len);
+            }
+            if is_chroma {
+                srcc_subsets_rdo_direct::<2>(ae, coeffs, scan_yx, log2_w, &reg);
+            } else if is_intra {
+                srcc_subsets_rdo_direct::<1>(ae, coeffs, scan_yx, log2_w, &reg);
+            } else {
+                srcc_subsets_rdo_direct::<0>(ae, coeffs, scan_yx, log2_w, &reg);
+            }
+        } else if is_chroma {
+            srcc_subsets_tracked::<2, true>(ae, coeffs, scan_yx, log2_w, &reg);
+        } else if is_intra {
+            srcc_subsets_tracked::<1, true>(ae, coeffs, scan_yx, log2_w, &reg);
         } else {
-            15
-        };
-        let mut set_nz = 0usize;
-
-        // Pass 1: significant_flag
-        for n in (0..=n_start).rev() {
-            let code = scan_yx[set_pos + n] as usize;
-            let px = code & 31;
-            let py = code >> 5;
-            let blkpos = (py << log2_w) | px;
-            let sig = u32::from(coeffs[blkpos] != 0);
-
-            if (px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x) {
-                // Normatively inferred to 1
-                debug_assert_eq!(sig, 1);
-            } else {
-                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
-                let ctx_idx = reg.sig_ctx(px, py, num_gt0);
-                ae.encode_bin(sig, ctx_idx);
-            }
-
-            if sig != 0 {
-                if px == sr_x {
-                    is_last_x = true;
-                }
-                if py == sr_y {
-                    is_last_y = true;
-                }
-                set_nz += 1;
-            }
-
-            pre5_gt0_mask = ((pre5_gt0_mask << 1) | sig) & 0x1F;
+            srcc_subsets_tracked::<0, true>(ae, coeffs, scan_yx, log2_w, &reg);
         }
-
-        if set_nz == 0 {
-            continue;
-        }
-
-        // Pass 2: coeff_abs_level_greater1_flag & coeff_abs_level_greater2_flag
-        let mut escape_present = false;
-        for n in (0..=n_start).rev() {
-            let code = scan_yx[set_pos + n] as usize;
-            let px = code & 31;
-            let py = code >> 5;
-            let blkpos = (py << log2_w) | px;
-            let c = coeffs[blkpos] as i32;
-            if c == 0 {
-                continue;
-            }
-            let abs_val = c.unsigned_abs();
-
-            let (ctx_gt1, ctx_gt2) = if first_nz_coded {
-                let num_gt1 = pre5_gt1_mask.count_ones() as usize;
-                let num_gt2 = pre5_gt2_mask.count_ones() as usize;
-                reg.gtx_ctx(true, px, py, num_gt1, num_gt2)
-            } else {
-                reg.gtx_ctx(false, px, py, 0, 0)
-            };
-            first_nz_coded = true;
-
-            let gt1 = u32::from(abs_val > 1);
-            ae.encode_bin(gt1, ctx_gt1);
-
-            let gt2 = if gt1 != 0 {
-                let g2 = u32::from(abs_val > 2);
-                ae.encode_bin(g2, ctx_gt2);
-                if g2 != 0 {
-                    escape_present = true;
-                }
-                g2
-            } else {
-                0
-            };
-
-            pre5_gt1_mask = ((pre5_gt1_mask << 1) | gt1) & 0x1F;
-            pre5_gt2_mask = ((pre5_gt2_mask << 1) | gt2) & 0x1F;
-        }
-
-        // Pass 3: coeff_abs_level_remaining (base_level = 3, EG0 bypass)
-        if escape_present {
-            for n in (0..=n_start).rev() {
-                let code = scan_yx[set_pos + n] as usize;
-                let blkpos = ((code >> 5) << log2_w) | (code & 31);
-                let c = coeffs[blkpos] as i32;
-                if c != 0 {
-                    let abs_val = c.unsigned_abs();
-                    if abs_val >= 3 {
-                        encode_eg0_ep(ae, abs_val - 3);
-                    }
-                }
-            }
-        }
-
-        // Pass 4: coeff_sign (bypass: 0 = positive, 1 = negative)
-        for n in (0..=n_start).rev() {
-            let code = scan_yx[set_pos + n] as usize;
-            let blkpos = ((code >> 5) << log2_w) | (code & 31);
-            let c = coeffs[blkpos];
-            if c != 0 {
-                ae.encode_ep(if c < 0 { 1 } else { 0 });
-            }
-        }
+    } else if is_chroma {
+        srcc_subsets_tracked::<2, false>(ae, coeffs, scan_yx, log2_w, &reg);
+    } else if is_intra {
+        srcc_subsets_tracked::<1, false>(ae, coeffs, scan_yx, log2_w, &reg);
+    } else {
+        srcc_subsets_tracked::<0, false>(ae, coeffs, scan_yx, log2_w, &reg);
     }
 }
 
@@ -1432,6 +1719,202 @@ mod tests {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_511_srcc_fast_scan_dc_only_rdo_and_nested_undo_exact() {
+        use crate::maec::MaecRdoState;
+
+        // 1. Verify POPCNT5_CAP3 & POPCNT5_CAP3_PLUS1 against count_ones()
+        for m in 0..32usize {
+            let expected = (m.count_ones() as usize).min(3);
+            assert_eq!(POPCNT5_CAP3[m] as usize, expected);
+            assert_eq!(POPCNT5_CAP3_PLUS1[m], expected + 1);
+        }
+
+        // 2. Verify find_scan_region_xy across edge cases, empty, >32 zero-out, and random shapes
+        let mut rng = 0x5110_CAFEu32;
+        let mut buf = [0 as Coeff; 64 * 64];
+        const SHAPES: [(usize, usize); 23] = [
+            (4, 4), (8, 4), (4, 8), (8, 8),
+            (16, 4), (4, 16), (16, 8), (8, 16), (16, 16),
+            (32, 4), (4, 32), (32, 8), (8, 32), (32, 16), (16, 32), (32, 32),
+            (64, 8), (8, 64), (64, 16), (16, 64), (64, 32), (32, 64), (64, 64),
+        ];
+
+        // Empty block + non-zero only outside active 32x32 returns None
+        buf.fill(0);
+        assert_eq!(find_scan_region_xy(&buf, 64, 64), None);
+        buf[40 * 64 + 40] = 99;
+        assert_eq!(find_scan_region_xy(&buf, 64, 64), None);
+        buf[40 * 64 + 40] = 0;
+
+        // Compare find_scan_region_xy against brute-force scan and compare RDO vs Real SRCC
+        // across ALL 23 shapes, DC-only, small TU (< sig_len), large TU (>= sig_len),
+        // Luma Intra/Inter & Chroma, and nested rdo_checkpoint/restore/commit/rollback.
+        for &(w, h) in &SHAPES {
+            let max_x = w.min(32);
+            let max_y = h.min(32);
+
+            for is_chroma in [false, true] {
+                if is_chroma && (w > 32 || h > 32) {
+                    continue;
+                }
+                for is_intra in [false, true] {
+                    let pt = if is_intra { PicType::I } else { PicType::B };
+                    for pat in 0..5usize {
+                        buf[..w * h].fill(0);
+                        match pat {
+                            0 => {
+                                // DC-only with |c| = 1, 2, 3, 257 (alternate signs)
+                                let vals = [1i16, -2, 3, -257, 1024];
+                                buf[0] = vals[(w + h + usize::from(is_intra)) % vals.len()];
+                            }
+                            1 => {
+                                // Small TU (2 <= scan_area < sig_len): e.g. 2x2 or 3x2
+                                buf[0] = -1;
+                                buf[1] = 2;
+                                buf[w] = 4;
+                            }
+                            2 => {
+                                // Non-first-nz inferred sig at (0, sr_y) and (sr_x, 0) while (sr_x, sr_y) == 0
+                                let rx = 3.min(max_x - 1);
+                                let ry = 3.min(max_y - 1);
+                                buf[rx] = -3;
+                                buf[ry * w] = 5;
+                            }
+                            3 => {
+                                // Corner (sr_x, sr_y) non-zero + dense large TU (>= sig_len)
+                                let rx = max_x - 1;
+                                let ry = max_y - 1;
+                                buf[ry * w + rx] = -7;
+                                buf[0] = 2;
+                                for k in 0..20 {
+                                    let x = (xorshift32(&mut rng) as usize) % max_x;
+                                    let y = (xorshift32(&mut rng) as usize) % max_y;
+                                    let v = ((xorshift32(&mut rng) % 100) as i16) + 1;
+                                    buf[y * w + x] = if (k & 1) != 0 { -v } else { v };
+                                }
+                            }
+                            _ => {
+                                // Single non-zero on rightmost column at y=0 and bottom row at x=0
+                                buf[max_x - 1] = -32767;
+                                buf[(max_y - 1) * w] = 1;
+                            }
+                        }
+
+                        // Verify find_scan_region_xy vs literal brute force
+                        let mut bf_x = None::<usize>;
+                        let mut bf_y = None::<usize>;
+                        for y in 0..max_y {
+                            for x in 0..max_x {
+                                if buf[y * w + x] != 0 {
+                                    bf_x = Some(bf_x.map_or(x, |m| m.max(x)));
+                                    bf_y = Some(bf_y.map_or(y, |m| m.max(y)));
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            find_scan_region_xy(&buf[..w * h], w, h),
+                            bf_x.zip(bf_y),
+                            "find_scan_region_xy diff {w}x{h} pat={pat}"
+                        );
+
+                        // Pre-warm contexts so probabilities are non-trivial
+                        let mut ae_real = MaecEncoder::new(pt, 8192);
+                        let mut ae_rdo_plain = MaecEncoder::new_rdo(pt);
+                        let mut ae_rdo_undo = MaecEncoder::new_rdo(pt);
+                        let mut ae_ref = MaecEncoder::new(pt, 8192);
+                        for k in 0..24u32 {
+                            let ci = CTX_SIG_FLAG + (k as usize * 7) % 60;
+                            let b = (k ^ (k >> 2)) & 1;
+                            ae_real.encode_bin(b, ci);
+                            ae_rdo_plain.encode_bin(b, ci);
+                            ae_rdo_undo.encode_bin(b, ci);
+                            ae_ref.encode_bin(b, ci);
+                        }
+
+                        let mut snap_before = MaecRdoState::default();
+                        ae_rdo_undo.save_rdo(&mut snap_before);
+                        let m_outer = ae_rdo_undo.rdo_checkpoint();
+                        let m_inner = ae_rdo_undo.rdo_checkpoint();
+
+                        srcc_encode_block(&mut ae_real, &buf[..w * h], w, h, is_chroma, is_intra);
+                        srcc_encode_block(
+                            &mut ae_rdo_plain,
+                            &buf[..w * h],
+                            w,
+                            h,
+                            is_chroma,
+                            is_intra,
+                        );
+                        srcc_encode_block(
+                            &mut ae_rdo_undo,
+                            &buf[..w * h],
+                            w,
+                            h,
+                            is_chroma,
+                            is_intra,
+                        );
+                        srcc_encode_block_array_ref(
+                            &mut ae_ref,
+                            &buf[..w * h],
+                            w,
+                            h,
+                            is_chroma,
+                            is_intra,
+                        );
+
+                        assert_eq!(ae_real.bits_q8(), ae_ref.bits_q8());
+                        assert_eq!(ae_rdo_plain.bits_q8(), ae_ref.bits_q8());
+                        assert_eq!(ae_rdo_undo.bits_q8(), ae_ref.bits_q8());
+                        assert_eq!(ae_real.ctx, ae_ref.ctx);
+                        assert_eq!(ae_rdo_plain.ctx, ae_ref.ctx);
+                        assert_eq!(ae_rdo_undo.ctx, ae_ref.ctx);
+
+                        // Test nested restore -> re-encode -> commit -> outer rollback
+                        ae_rdo_undo.rdo_restore(&m_inner);
+                        assert_eq!(ae_rdo_undo.ctx, snap_before.ctx);
+                        assert_eq!(ae_rdo_undo.bits_q8(), snap_before.frac_bits_q8);
+
+                        srcc_encode_block(
+                            &mut ae_rdo_undo,
+                            &buf[..w * h],
+                            w,
+                            h,
+                            is_chroma,
+                            is_intra,
+                        );
+                        assert_eq!(ae_rdo_undo.ctx, ae_ref.ctx);
+                        assert_eq!(ae_rdo_undo.bits_q8(), ae_ref.bits_q8());
+
+                        ae_rdo_undo.rdo_commit(m_inner);
+                        ae_rdo_undo.rdo_rollback(m_outer);
+                        assert_eq!(ae_rdo_undo.rdo_undo_depth(), 0);
+                        assert_eq!(ae_rdo_undo.rdo_undo_len(), 0);
+                        assert_eq!(ae_rdo_undo.ctx, snap_before.ctx);
+                        assert_eq!(ae_rdo_undo.bits_q8(), snap_before.frac_bits_q8);
+
+                        // Also check real bitstream 0B identity vs reference
+                        let mut bs_real = Bitstream::with_capacity(8192);
+                        let mut bs_ref = Bitstream::with_capacity(8192);
+                        bs_real.set_emul_prevent(true);
+                        bs_ref.set_emul_prevent(true);
+                        ae_real.encode_terminate(1);
+                        ae_ref.encode_terminate(1);
+                        ae_real.finish(&mut bs_real);
+                        ae_ref.finish(&mut bs_ref);
+                        write_patch_end(&mut bs_real);
+                        write_patch_end(&mut bs_ref);
+                        assert_eq!(
+                            bs_real.as_slice(),
+                            bs_ref.as_slice(),
+                            "SRCC 5.1.1 bitstream diff {w}x{h} chroma={is_chroma} intra={is_intra} pat={pat}"
+                        );
                     }
                 }
             }

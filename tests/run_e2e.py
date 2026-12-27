@@ -1835,6 +1835,92 @@ ALL_CASES: List[TestCase] = [
         omit_legacy_defaults=True,
         extra_args=["--preset", "slow", "--wq", "1", "--wq-data-idx", "1", "--wq-model", "1", "--wq-param-idx", "1", "--emvr", "1", "--isc", "1", "--isc-evs", "1", "--ibc", "1", "--esao", "1", "--ccsao", "1", "--ealf", "1", "--bgc", "1", "--bio", "1", "--dmvr", "1", "--obmc", "1", "--awp", "1", "--affine", "1", "--intra-period", "32", "--gop", "4"],
     ),
+    # ---- 5.2.1: GOP-16 B-Pyramid + Scenecut + Dynamic Mini-GOP ----
+    TestCase(
+        name="opt521_8bit_gop16_rab",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=192,
+        height=128,
+        frames=33,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=64,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--gop", "16", "--intra-period", "64", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt521_10bit_gop16_trailing",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=192,
+        height=128,
+        frames=25,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=64,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--gop", "16", "--intra-period", "64", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt521_8bit_scenecut_rab_gop16",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=192,
+        height=128,
+        frames=24,
+        qp=28,
+        pattern="multiscene",
+        gop_mode="rab",
+        intra_period=64,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--gop", "16", "--intra-period", "64", "--scenecut", "40", "--dynamic-gop", "1", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt521_8bit_scenecut_ldp_la0",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=192,
+        height=128,
+        frames=20,
+        qp=28,
+        pattern="multiscene",
+        gop_mode="ldp",
+        intra_period=64,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--gop", "1", "--intra-period", "64", "--scenecut", "40", "--lookahead", "0", "--threads", "2"],
+    ),
+    TestCase(
+        name="opt521_8bit_scenecut_crf_cutree",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=192,
+        height=128,
+        frames=24,
+        qp=28,
+        pattern="multiscene",
+        gop_mode="rab",
+        intra_period=64,
+        gop_size=8,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--gop", "8", "--intra-period", "64", "--crf", "26", "--cutree", "1", "--lookahead", "12", "--scenecut", "40", "--threads", "4"],
+    ),
 ]
 
 
@@ -1988,6 +2074,50 @@ def build_encoder_cmd(
     return cmd
 
 
+def _generate_case_yuv(out_path: Path, width: int, height: int, frames: int, bit_depth: int, pattern: str) -> None:
+    if pattern != "multiscene":
+        generate_yuv(out_path, width, height, frames, bit_depth, pattern)
+        return
+    # Deterministic 3-scene sequence (sharp luminance/texture cuts at frames 7 & 18 for 20-24f sequences)
+    cuts = (7, 18)
+    cw, ch = width // 2, height // 2
+    y_sz, c_sz = width * height, cw * ch
+    with open(out_path, "wb") as fp:
+        for f in range(frames):
+            scene = sum(1 for c in cuts if f >= c) % 3
+            y_buf = bytearray(y_sz)
+            if scene == 0:
+                for y in range(height):
+                    row = y * width
+                    base = 40 + ((y * 3 + f * 5) % 80)
+                    for x in range(width):
+                        y_buf[row + x] = (base + ((x + f * 2) % 32)) & 0xFF
+                u_val, v_val = 160, 90
+            elif scene == 1:
+                for y in range(height):
+                    row = y * width
+                    by = ((y + f * 3) // 16) & 1
+                    for x in range(width):
+                        bx = ((x + f * 4) // 16) & 1
+                        y_buf[row + x] = 220 if (bx ^ by) else 150
+                u_val, v_val = 80, 190
+            else:
+                for y in range(height):
+                    row = y * width
+                    for x in range(width):
+                        y_buf[row + x] = (70 + ((x * 2 - y * 2 + f * 7) % 140)) & 0xFF
+                u_val, v_val = 135, 110
+            if bit_depth == 8:
+                fp.write(y_buf)
+                fp.write(bytes([u_val]) * c_sz)
+                fp.write(bytes([v_val]) * c_sz)
+            else:
+                sh = bit_depth - 8
+                fp.write(b"".join((v << sh).to_bytes(2, "little") for v in y_buf))
+                fp.write((u_val << sh).to_bytes(2, "little") * c_sz)
+                fp.write((v_val << sh).to_bytes(2, "little") * c_sz)
+
+
 def fmt_psnr(val: float) -> str:
     if math.isinf(val):
         return "inf"
@@ -2016,7 +2146,7 @@ def run_case(
         if p.exists():
             p.unlink()
 
-    generate_yuv(in_yuv, tc.width, tc.height, tc.frames, tc.bit_depth, tc.pattern)
+    _generate_case_yuv(in_yuv, tc.width, tc.height, tc.frames, tc.bit_depth, tc.pattern)
 
     enc_cmd = build_encoder_cmd(enc_bin, tc, in_yuv, out_bs, rec_yuv, help_text, global_extra)
     t0 = time.perf_counter()
@@ -2192,7 +2322,7 @@ def run_m4_equivalence_checks(enc_bin: Path, work_root: Path, timeout: int) -> L
 
     def _run_pair(name: str, w: int, h: int, f: int, bd: int, pat: str, args_a: List[str], args_b: List[str]) -> Dict[str, Any]:
         in_yuv = eq_dir / f"{name}_in.yuv"
-        generate_yuv(in_yuv, w, h, f, bd, pat)
+        _generate_case_yuv(in_yuv, w, h, f, bd, pat)
         bs_a, rec_a = eq_dir / f"{name}_a.avs3", eq_dir / f"{name}_a_rec.yuv"
         bs_b, rec_b = eq_dir / f"{name}_b.avs3", eq_dir / f"{name}_b_rec.yuv"
         for p in (bs_a, rec_a, bs_b, rec_b):
@@ -2332,6 +2462,16 @@ def run_m4_equivalence_checks(enc_bin: Path, work_root: Path, timeout: int) -> L
         "mt1_vs_mt4_m9_w2_isc_evs_512x256", 512, 256, 4, 8, "scc",
         ["--preset", "fast", "--tune", "scc", "--isc-evs", "1", "--esao", "1", "--ccsao", "1", "--ealf", "1", "--patch-cols", "2", "--patch-rows", "2", "--intra-period", "32", "--gop", "4", "--threads", "1", "--simd", "1"],
         ["--preset", "fast", "--tune", "scc", "--isc-evs", "1", "--esao", "1", "--ccsao", "1", "--ealf", "1", "--patch-cols", "2", "--patch-rows", "2", "--intra-period", "32", "--gop", "4", "--threads", "4", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "mt1_vs_mt8_opt521_gop16_fpp", 256, 128, 17, 8, "moving",
+        ["--preset", "fast", "--gop", "16", "--patch-cols", "1", "--patch-rows", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "fast", "--gop", "16", "--patch-cols", "1", "--patch-rows", "1", "--threads", "8", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "simd1_vs_simd0_opt521_scenecut", 192, 128, 24, 8, "multiscene",
+        ["--preset", "fast", "--gop", "16", "--scenecut", "40", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--threads", "1", "--simd", "1"],
+        ["--preset", "fast", "--gop", "16", "--scenecut", "40", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--threads", "1", "--simd", "0"],
     ))
     return checks
 

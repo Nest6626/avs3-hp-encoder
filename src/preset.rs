@@ -223,6 +223,7 @@ pub struct PresetParams {
     pub single_pass_commit: bool,
     pub hierarchical_me: bool,
     pub default_lookahead: usize,
+    pub default_scenecut: u32,
     pub rdoq_enable: bool,
     pub rdoq_mode: RdoqMode,
     pub tree_prune_level: u8,
@@ -310,6 +311,7 @@ impl PresetParams {
                 single_pass_commit: true,
                 hierarchical_me: false,
                 default_lookahead: 0,
+                default_scenecut: 0,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 4,
@@ -375,6 +377,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: false,
                 default_lookahead: 0,
+                default_scenecut: 0,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 3,
@@ -440,6 +443,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: false,
                 default_lookahead: 8,
+                default_scenecut: 40,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 3,
@@ -505,6 +509,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 12,
+                default_scenecut: 40,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 3,
@@ -570,6 +575,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 16,
+                default_scenecut: 40,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::WinnerOnly,
                 tree_prune_level: 2,
@@ -635,6 +641,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 24,
+                default_scenecut: 40,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::WinnerOnly,
                 tree_prune_level: 2,
@@ -700,6 +707,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 32,
+                default_scenecut: 40,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::Top2,
                 tree_prune_level: 1,
@@ -765,6 +773,7 @@ impl PresetParams {
                 single_pass_commit: false,
                 hierarchical_me: true,
                 default_lookahead: 40,
+                default_scenecut: 40,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::Full,
                 tree_prune_level: 0,
@@ -802,6 +811,7 @@ impl PresetParams {
             p.try_sbt = p.default_sbt;
             p.auto_patch_for_mt = true;
             p.default_lookahead = 0;
+            p.default_scenecut = 0;
             p.smvd_enable = false;
             p.bgc_enable = false;
             p.bio_enable = false;
@@ -896,6 +906,12 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
     cfg.obmc_enable = params.obmc_enable;
     cfg.emvr_enable = params.emvr_enable;
     cfg.weight_quant_enable = params.weight_quant_enable;
+    cfg.scenecut_thresh = if params.is_zerolatency || cfg.intra_period == 1 || cfg.intra_refresh {
+        0
+    } else {
+        params.default_scenecut
+    };
+    cfg.dynamic_gop = cfg.scenecut_thresh > 0;
     cfg.num_intra_hmvp_cand = if cfg.ibc_enable || cfg.isc_enable {
         AVS3_MAX_INTRA_HMVP_CAND
     } else {
@@ -1018,6 +1034,7 @@ mod tests {
         assert_eq!(uf.max_rdo_depth, 3);
         assert_eq!(uf.mtt_max_depth, 0);
         assert_eq!(uf.default_lookahead, 0);
+        assert_eq!(uf.default_scenecut, 0);
         assert_eq!(uf.tree_prune_level, 4);
         assert!(!uf.cu_cache_enable);
         assert_eq!(uf.rdoq_mode, RdoqMode::Off);
@@ -1039,6 +1056,7 @@ mod tests {
         assert!(vf.cu_cache_enable);
         assert_eq!(vf.mtt_max_depth, 1);
         assert_eq!(vf.tree_prune_level, 3);
+        assert_eq!(vf.default_scenecut, 40);
         assert_eq!(vf.rdoq_mode, RdoqMode::Off);
         assert!(vf.esao_enable && vf.smvd_enable);
         assert!(!vf.obmc_enable && !vf.alf_enable && !vf.ccsao_enable);
@@ -1138,6 +1156,7 @@ mod tests {
         assert!(zl_sf.single_pass_commit && !zl_sf.esao_enable && !zl_sf.alf_enable);
         let zl_med = PresetParams::from_preset(Preset::ZlMedium, Tune::Default);
         assert_eq!(zl_med.default_lookahead, 0);
+        assert_eq!(zl_med.default_scenecut, 0);
         assert!(zl_med.esao_enable && zl_med.ccsao_enable && zl_med.alf_enable);
         assert!(!zl_med.awp_enable && zl_med.affine_enable);
         assert!(!zl_med.smvd_enable && !zl_med.bgc_enable && !zl_med.bio_enable && !zl_med.dmvr_enable);

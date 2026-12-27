@@ -45,7 +45,7 @@ Options:\n\
   --cb-qp-delta <int>  Cb QP delta [-16..16] (default: 0)\n\
   --cr-qp-delta <int>  Cr QP delta [-16..16] (default: 0)\n\
   --intra-period <int> Intra period (1=AI, >1=Inter, default: 1)\n\
-  --gop <int>          GOP size (1=AI/LD-P, 4|8=RA-B, default: 1)\n\
+  --gop <int>          GOP size (1=AI/LD-P, 4|8|16=RA-B, default: 1)\n\
   --lcu <32|64|128>    LCU size (default: 128)\n\
   --dbf <0|1>          Deblocking filter enable (default: 1)\n\
   --dbf-type <0|1>     Deblocking filter type: 0=std, 1=improved (default: 1)\n\
@@ -95,6 +95,8 @@ Options:\n\
   --vbv-maxrate <kbps> Max VBV/BBV bitrate in kbps, 0=bitrate (default: 0)\n\
   --vbv-bufsize <kb>   BBV buffer size in kbits, 0=auto (default: 0)\n\
   --intra-refresh <0|1> Periodic Intra Refresh rolling column wave (default: 0)\n\
+  --scenecut <0..100>  Scenecut detection sensitivity (0=off, default: 40 on veryfast..placebo)\n\
+  --dynamic-gop <0|1>  Adaptively close RA-B Mini-GOP on scenecut/keyframe (default: scenecut > 0)\n\
   --repeat-headers <0|1> Emit 0xB0 SQH before every intra frame (default: 0, zl: 1)\n\
   --md5 <0|1>          Emit 0xB2 picture MD5 user_data + print digest (default: 0)\n\
   -v, --verbose        Verbose per-frame output\n\
@@ -176,6 +178,8 @@ fn run() -> Result<(), String> {
     let mut opt_sbt: Option<bool> = None;
     let mut opt_md5: Option<bool> = None;
     let mut opt_intra_refresh: Option<bool> = None;
+    let mut opt_scenecut: Option<u32> = None;
+    let mut opt_dynamic_gop: Option<bool> = None;
     let mut opt_repeat_headers: Option<bool> = None;
     let mut opt_amvr: Option<bool> = None;
     let mut opt_emvr: Option<bool> = None;
@@ -325,6 +329,14 @@ fn run() -> Result<(), String> {
                 cfg.vbv_bufsize_kbits = v as u32;
             }
             "--intra-refresh" => opt_intra_refresh = Some(parse_int_arg(val)? != 0),
+            "--scenecut" => {
+                let v = parse_int_arg(val)?;
+                if !(0..=100).contains(&v) {
+                    return Err("--scenecut must be in 0..=100".to_string());
+                }
+                opt_scenecut = Some(v as u32);
+            }
+            "--dynamic-gop" => opt_dynamic_gop = Some(parse_int_arg(val)? != 0),
             "--repeat-headers" => opt_repeat_headers = Some(parse_int_arg(val)? != 0),
             "--amvr" => opt_amvr = Some(parse_int_arg(val)? != 0),
             "--emvr" => opt_emvr = Some(parse_int_arg(val)? != 0),
@@ -413,6 +425,9 @@ fn run() -> Result<(), String> {
         cfg.intra_period = v;
     }
     if let Some(v) = opt_gop_size {
+        if !matches!(v, 1 | 4 | 8 | 16) {
+            return Err(format!("invalid --gop {v} (expected 1, 4, 8, or 16)"));
+        }
         cfg.gop_size = v;
     }
     if let Some(v) = opt_dbf {
@@ -445,6 +460,13 @@ fn run() -> Result<(), String> {
     if let Some(v) = opt_intra_refresh {
         cfg.intra_refresh = v;
     }
+    if let Some(v) = opt_scenecut {
+        cfg.scenecut_thresh = v;
+    }
+    if cfg.intra_period == 1 || cfg.intra_refresh {
+        cfg.scenecut_thresh = 0;
+    }
+    cfg.dynamic_gop = opt_dynamic_gop.unwrap_or(cfg.scenecut_thresh > 0);
     if let Some(v) = opt_repeat_headers {
         cfg.repeat_headers = v;
     }
@@ -674,7 +696,7 @@ fn run() -> Result<(), String> {
             format!("CQP={}", cfg.qp)
         };
         println!(
-            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={}({}) prune={} mtt={} cache={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={} isc_evs={} emvr={} wq={}(d={},m={},p={},sc={})",
+            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={}({}) prune={} mtt={} cache={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={} isc_evs={} emvr={} wq={}(d={},m={},p={},sc={}) sc={} dgop={}",
             cfg.width,
             cfg.height,
             sqh.bit_depth,
@@ -712,7 +734,9 @@ fn run() -> Result<(), String> {
             cfg.weight_quant_data_index,
             cfg.weight_quant_model,
             cfg.weight_quant_param_index,
-            u8::from(cfg.load_seq_weight_quant_data)
+            u8::from(cfg.load_seq_weight_quant_data),
+            cfg.scenecut_thresh,
+            u8::from(cfg.dynamic_gop)
         );
         let caps = cpu_caps();
         println!(

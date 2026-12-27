@@ -1,4 +1,4 @@
-# AVS3 High Profile 洁净室视频编码器 (v0.2 — Rust + AVX2/VNNI + ASM)
+# AVS3 High Profile 洁净室视频编码器 (v0.2.1 — Rust + AVX2/VNNI + ASM)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -13,7 +13,7 @@
 ## 核心特性
 
 - **档次与位深**：支持 AVS3 High 8-bit（`0x30`）与 High 10-bit（`0x32`），支持 Appendix B 自动 Level 选择（表 B.2–B.23）以及非 LCU / 非 16 对齐分辨率边界处理。
-- **编码结构**：全帧内（AI）、低延迟 P（LD-P）及层次化随机访问 B（RA-B，GOP 4 / 8），具备完整的 DPB / RPL0 / RPL1 参考帧管理。
+- **编码结构**：全帧内（AI）、低延迟 P（LD-P）及层次化随机访问 B（RA-B，GOP 4 / 8 / 16 B-Pyramid），具备完整的 DPB / RPL0 / RPL1 参考帧管理、确定性场景切换检测（`--scenecut`）与动态 Mini-GOP 收口（`--dynamic-gop`）。
 - **双预设体系与屏幕内容调优**：
   - **通用预设（Universal）**：`--preset ultrafast|superfast|veryfast|fast|medium|slow|veryslow|placebo`（默认 `medium`）
   - **零延迟预设（Zerolatency）**：`--preset zl-ultrafast..zl-placebo` 或 `--tune zerolatency --preset <name>`
@@ -22,8 +22,13 @@
   - **三层运行时 `DspTable` 分发与对齐缓冲区**：初始化一次的 `OnceLock<CpuCaps>` + 单次 relaxed `AtomicPtr<DspTable>`，支持 `Scalar` / 纯 `AVX2` / `AVX2+VNNI` 三层自动调度（`--simd 0|1` 开关，`--verbose` 输出 `DSP:` ISA 探测）；64 字节对齐 `AlignedVec<T>`（`stride_y` 64 像素 / `stride_c` 32 像素对齐）；比特精确 SSE4.2 **CRC32C**（`0x82F63B78`）与 AVX2 `match_len_u16` 加速 `ISC/SP`。
   - **Tier 2 AVX2 + VEX-only VNNI 内核**（`143/143` VEX `vpdpwssd`，**`ZMM=0`**，**`EVEX=0`**，**`vpgather=0`**，**`aadd=0`**）：严格 CPUID 门控的 `AVX-VNNI` / `AVX-VNNI-INT16` / `AVX-VNNI-INT8` 内核（带纯 AVX2/SSE4.1/Scalar 回退），覆盖 `ESAO` / `CCSAO`（`vpshufb` 寄存器内查找表，零 gather）、`ALF`/`EALF`（精确 `i64` 统计累加）、`AWP`（`vpdpwuud` + `awp_blended_sad`）、`BGC`、`OBMC`、`BIO`、`DMVR`、仿射 1/16 亮度与 1/32 色度 MC（修复 `w >= 4` 分发以消除标量回退）、`intra_bilinear` 及 `pack_u16_to_u8`。
   - **Stage C 零转置、零溢出 `extern "sysv64"` `global_asm!` 变换引擎**（`src/simd.rs`，`mod stage_c_tr`）：**13 个手调汇编内核**（`DCT-II` `4×4`/`8×8` 与通用 2D `DCT-II`/`DST-VII`/`DCT-VIII` 水平/垂直通道，覆盖纯 AVX2 与 AVX2+VNNI，兼容 Windows COFF 与 ELF，`0` YMM 溢出，`vzeroupper; ret` 收尾），将变换耗时占比从 `~30–33%` 降至 **`<5%`**。
-  - **持久线程池、并行环内滤波与无损 RA-B FPP（P2）**：零 `unsafe` 持久工作窃取 `Avs3ThreadPool`（替代 `std::thread::scope`，复用 `WorkerScratch`）；**0B 精确**两遍并行 DBF 与基于 `Arc` 的并行 `ESAO`/`CCSAO`/`ALF`；无损层次化 **RA-B 帧级并行（`FPP`）**（`GOP-4`：`{B1,B3}` 2 路；`GOP-8`：`{B2,B6}` 2 路 → `{B1,B3,B5,B7}` 4 路；**0% BD-Rate 损失，ST == MT 逐字节一致**）。
+  - **持久线程池、并行环内滤波与无损 RA-B FPP（P2）**：零 `unsafe` 持久工作窃取 `Avs3ThreadPool`（替代 `std::thread::scope`，复用 `WorkerScratch`）；**0B 精确**两遍并行 DBF 与基于 `Arc` 的并行 `ESAO`/`CCSAO`/`ALF`；无损层次化 **RA-B 帧级并行（`FPP`）**（`GOP-4`：`{B1,B3}` 2 路；`GOP-8`：`{B2,B6}` 2 路 → `{B1,B3,B5,B7}` 4 路；`GOP-16`：`2 → 4 → 8` 路；**0% BD-Rate 损失，ST == MT 逐字节一致**）。
   - **熵编码、缓存与算法剪枝重构（P0–P2）**：紧凑 4B `MaecCtx(u32)`（`MaecRdoState` 缩减 **`-33.2%`** 至 `1,768 B`）与零分配嵌套 RDO 撤销栈（`rdo_checkpoint`/`rdo_restore`/`rdo_rollback`/`rdo_commit`）；`OnceLock` 对角扫描查找表（`srcc::get_scan_order_yx`，~544 KB）与 `MaecEncoder::fill_ctx_pair_costs_q8`；两阶段 `RdoqMode`（`Off`/`WinnerOnly`/`Top2`/`Full`）；每 LCU 2048 项代际重置 `LcuSubCuCache`；系统性 QT/BT/EQT 剪枝（`mtt_max_depth`、Alpha-Beta `cost_limit`、冗余 BT 禁分、Skip/`CBF==0` 早停）；以及 P0 零损冗余消除（`PrecomputedIntraLuma`、`SbtBaseCache`、`CommittedCuLog` 纯 CABAC Stage-3 LF 重放、`OnceLock<AwpWeightLut>` `2.89 MB`）。
+- **v0.2.1 新增优化与编码特性（`5.1.1`–`5.1.3` + `5.2.1`）**：
+  - **5.1.1 熵编码前沿优化（0B 精确，`1.15×–1.26×`）**：无分支 `update_ctx_val` + 融合 `maec_rdo_bin_step`、`#[cold] #[inline(never)]` 真实算术编码器、`push_undo_range` 批量撤销、32B `POPCNT5_CAP3` 查找表（消除 SRCC 与全部 12 处 RDOQ 的可移植 x86_64 SWAR `count_ones()`）、自底向上 OR-fold `find_scan_region_xy`、DC-only `(0,0)` 快路径、`const MODE` 直接 RDO SRCC 内核及批量 `encode_egk_ep`/`encode_tu_ep`。
+  - **5.1.2 运动估计与亚像素内核（0B 精确，全量 E2E 较 `5.1.1` 提速 `1.19×`）**：新增 5 个 ≤256-bit `DspTable` 内核（`sad_x4_u8`/`u16`、融合 `bi_pred_sad_u8`/`u16`、非破坏性 `avg_pel_u16`）并补齐 `bi_pred_avg` `w >= 4` SSE4.1 路径；DPB 可复用惰性精确 8-tap 帧级 Hpel 缓存（`hpel_y[0..3]` + 8-bit `hpel_u8[0..3]`，`hpel_margin=56`，跳过 AI/叶 B 帧）；4 路批量 Coarse4/Diamond/Hpel ME；12 相位融合 `QPEL_MIDPOINT` Qpel ME；零拷贝 `mem::swap` 双向/SMVD 精修。
+  - **5.1.3 帧内 RMD 裁剪与 Quant/RDOQ SIMD（`256_ai_slow` `1.46×`，`320_rab_slow` `1.15×`，104 用例 E2E 突破 4 分钟 / 较 M9 `1.39×`）**：256-bit 4 块 AVX2 Hadamard SATD + SSE4.1 4×4；单 YMM 4-wide `quant/dequant`；AVX2/SSE4.1 `rdoq_find_cand_sr_xy`（`i32::MIN` 安全）+ 整数快筛与 OR-fold `recompute_sr`；零状态修改只读 `IntraLumaModeCostCache`（0B 精确）；真实几何角度单调排序 62 模式 `EIPM_ANG_ORDER` 两阶段粗到精角度 RMD（`medium`/`slow`/`veryslow`，`ultrafast..fast` 与 `placebo` 保持 0B 精确）。
+  - **5.2.1 场景切换（Scenecut）+ 动态 Mini-GOP + GOP-16 B-Pyramid**：层级 GOP-16 B-Pyramid（`max_dpb_size >= 11` 时 `sqh.output_reorder_delay = 8`，紧 DPB 自动回退 `<= 4`），解锁 **`2 → 4 → 8` 路无损 FPP**（纯 `1×1` 单 patch：`1T→4T` **`2.35×`**、`1T→8T` **`3.04×`** 0B 精确；运动序列较 GOP-4 码率 **`-9.58%`**）；零分配 `HalfResAnalyzer` + 确定性 `eval_scenecut` + Cutree 跨场景屏障 + RA-B/LD-P 动态 Mini-GOP 收尾与 Closed-GOP I 帧插入（多场景 A/B：RA-B GOP-16 **`-46.4%` 码率 / `+12.46 dB` / `1.72×`**；LD-P **`-47.2%` 码率 / `+10.54 dB` / `1.37×`**）。
 - **零延迟流媒体与码控**：
   - 帧级 + LCU 行级确定性 CBR 与漏桶 BBV/VBV 码控（`--bitrate`、`--vbv-maxrate`、`--vbv-bufsize`），支持严格附录 C 方法一精确 90 kHz `bbv_delay`（`--bbv-delay 1`）。
   - Lookahead `CRF`（`--crf`）+ 时域传播 `Cutree` 自适应量化（`--cutree 1`、`--lookahead 0..40`）。
@@ -59,16 +64,16 @@
 | `veryslow` | 6 | 3 | QT+BT+EQT (64) | 4 | 49 → 5 | 否 | 4 / 2 | 64 / `Qpel8` | 3 | 4 / 是 | `Top2` | `slow` + `CUDQP` | 是 |
 | `placebo` | 6 | 6 | QT+BT+EQT (64) | 4 | 65 → 8 | 否 | 4 / 4 | 96 / `Qpel8` | 4 | 8 / 是 | `Full` | `veryslow`（`bgc_screen_only=false`, `cu_cache=false`） | 否 |
 
-其他内部参数（`ultrafast..placebo`）：`tree_prune_level` = `4,3,3,3,2,2,1,0`；`cu_cache_enable` = `false,true..true,false`；`default_lookahead` = `0,0,8,12,16,24,32,40`；`amvr_max_modes` = `2,2,3,3,5,5,5,5`；`umve_max_steps` = `2,2,3,4,5,5,8,8`；`ibc_search_range` = `32,48,64,96,128..128`；`ibc_rdo_top_k` = `1,1,1,1,2,2,2,4`。
+其他内部参数（`ultrafast..placebo`）：`tree_prune_level` = `4,3,3,3,2,2,1,0`；`cu_cache_enable` = `false,true..true,false`；`default_lookahead` = `0,0,8,12,16,24,32,40`；`default_scenecut` = `0,0,40,40,40,40,40,40`（`zl-*` / AI / PIR 强制为 `0`）；`amvr_max_modes` = `2,2,3,3,5,5,5,5`；`umve_max_steps` = `2,2,3,4,5,5,8,8`；`ibc_search_range` = `32,48,64,96,128..128`；`ibc_rdo_top_k` = `1,1,1,1,2,2,2,4`。
 
 ### 零延迟（`zl-*`）与屏幕内容（`--tune scc` / `--tune zl-scc`）
 
 - **`zl-ultrafast` / `zl-superfast`**：保持**单遍 DBF-only**（关闭 `ESAO`/`CCSAO`/`ALF`/`EALF`，启用 `single_pass_commit`），确保极限实时吞吐。
 - **`zl-veryfast+`**：解锁 P 帧合法的 M7/M8/M9 工具（如 `ESAO`、`CCSAO`、`ALF`/`EALF`、`RDOQ`、`IST`、`SBT`、`Affine`、`AWP` 以及 `zl-slow..zl-placebo` 默认开启的 `EMVR`；`OBMC` 在 `PresetParams` 中保留开启，默认 `low_delay`/AI 下由 CLI 自动关闭，除非显式传 `--obmc 1`），同时保持纯 B 帧工具（`SMVD`/`BGC`/`BIO`/`DMVR`）关闭（`weight_quant` 与 `isc_evs` 全预设默认关闭），并严格维持 0 帧重排延迟、`lookahead=0`、`gop_size=1`、`repeat_headers=true`、`flush_per_frame=true`、`max_dpb_size=2`（`zl-slow+` 为 `3`）。
 - **`--tune scc` / `--tune zl-scc`**：启用 `IBC` + `ISC/SP`（`--intra-hmvp 12`）+ `AMVR` + `8-step UMVE`；`isc_rdo_level` 在 `ultrafast..medium` 为 `1`、`slow..placebo` 为 `2`；`fast`/`medium` SCC 默认关闭 `awp` 与 `dmvr`。
-- **M9 新增 CLI 参数**：`--emvr <0|1>`、`--wq <0|1>`（别名 `--weight-quant`）、`--wq-data-idx <0|1|2>`、`--wq-model <0|1|2>`、`--wq-param-idx <0|1|2>`、`--wq-seq-custom <0|1>`、`--isc-evs <0|1>`。显式 CLI 参数始终覆盖预设默认值。
+- **M9 / `v0.2.1` 新增 CLI 参数**：`--gop <1|4|8|16>`、`--scenecut <0..100>`（Universal `veryfast..placebo` 默认 `40`，`ultrafast`/`superfast`/ZL/AI/PIR 默认 `0`；ZL 支持显式覆盖）、`--dynamic-gop <0|1>`（默认跟随 `scenecut > 0`）、`--emvr <0|1>`、`--wq <0|1>`（别名 `--weight-quant`）、`--wq-data-idx <0|1|2>`、`--wq-model <0|1|2>`、`--wq-param-idx <0|1|2>`、`--wq-seq-custom <0|1>`、`--isc-evs <0|1>`；`--verbose` 的 `Config:` 行新增 `sc={} dgop={}`。显式 CLI 参数始终覆盖预设默认值。
 
-## 构建与验证（M1–M9）
+## 构建与验证（`v0.2.1`，M1–M9 + `5.1.1`–`5.2.1`）
 
 需要 Rust 稳定版工具链（Windows 下使用 `x86_64-pc-windows-gnu` + MinGW64 `gcc`）：
 
@@ -78,12 +83,22 @@ cargo build --release
 cargo test --release
 ```
 
-**M1–M9** 门禁验证结果（`v0.2.0` 基础上的 Milestone 9 Wave 1 & Wave 2）：
-- **编译与汇编审计**：**0 warnings**、**0 外部依赖**、`src/simd.rs` 之外 **0 `unsafe`**；`llvm-objdump` 验证 **`ZMM=0 / EVEX=0 / vpgather=0 / aadd=0 / YMM spills=0`**，共 **`143/143`** 条 VEX `vpdpwssd`（含全部 13 个 Stage C `global_asm!` 符号）。
-- **单元测试**：**126/126 通过**（`cargo test --release`，覆盖全部 25 种尺寸与 `DCT-2/DST-7/DCT-8` 的三层 `Scalar == 纯 AVX2 == AVX2+VNNI` `global_asm!` 变换一致性校验、WQM & RDOQ-WQM、EMVR 表 94 MVP/CABAC 与 ISC EVS/UBVS 状态机/CABAC/搜索/Stage-3 重放校验）。
-- **端到端严格一致性（`tests/run_e2e.py --milestone all`）**：**104/104 PASS**（覆盖 M1–M9 全里程碑，含 7 个 M9 Wave 1 与 6 个 M9 Wave 2 用例；**0 errors、0 warnings、`recon.yuv == dec.yuv` 0 字节差异**）+ **24/24** 0B SIMD/MT 确定性校验 + **2/2** `1×1` RA-B GOP-4/GOP-8 FPP 黑盒检查（单测+全量 E2E 总耗时 **`6m9s`**；Stage C 时期 M1–M8 全量 E2E 耗时从 Stage B `25m47s` 降至 `5m19s`，**`4.85×`** 提速）。
+**`v0.2.1`** 门禁验证结果（M1–M9 + `5.1.1`–`5.2.1`）：
+- **编译与汇编审计**：**0 warnings**、**0 外部依赖**、`src/simd.rs` 之外 **0 `unsafe`**；`llvm-objdump` 验证 **`ZMM=0 / EVEX(0x62)=0 / vpgather=0 / aadd=0 / YMM spills=0`**，共 **`143/143`** 条 VEX `vpdpwssd`（含全部 13 个 Stage C `global_asm!` 符号）。
+- **单元测试**：**136/136 通过**（`cargo test --release`，覆盖三层 `Scalar == 纯 AVX2 == AVX2+VNNI` `global_asm!` 变换一致性、WQM/RDOQ-WQM、EMVR 表 94 MVP/CABAC、ISC EVS/UBVS、`5.1.1` 无分支 MAEC/SRCC/POPCNT5、`5.1.2` `sad_x4`/融合 `bi_pred_sad`/Hpel 缓存、`5.1.3` 4 块 SATD/`rdoq_find_cand_sr_xy`/`IntraLumaModeCostCache`/`EIPM_ANG_ORDER` 及 `5.2.1` GOP-16/紧 DPB/scenecut/8 路 FPP 校验）。
+- **端到端严格一致性（`tests/run_e2e.py --milestone all`）**：**109/109 PASS**（覆盖 M1–M9 + `5.2.1`；**0 errors、0 warnings、`recon.yuv == dec.yuv` 0 字节差异**）+ **26/26** 0B `--simd 1 vs 0` 与 `ST == MT` 确定性校验（104 用例 M1–M9 E2E 在 `5.1.3` 降至 **`03:57`**，较 M9 基线 `6m9s` 提速 **`1.39×`**；109 用例 M1–M9+`5.2.1` E2E 总耗时 **`04:36`**）。
 
 ## 性能基准
+
+### `v0.2.1` 性能优化与编码收益（`5.1.1`–`5.1.3` + `5.2.1`）
+
+| 阶段 | 核心实测结果（Arrow Lake-HX 受控 A/B） | 确定性 / 一致性 |
+|---|---|---|
+| **5.1.1 熵编码前沿** | `320_rab_slow_10b_1T` **`1.260×`**、`m9_ks_10b_1T` **`1.259×`**、`320_rab_fast_1T` **`1.172×`**、`320_rab_slow_1T` **`1.169×`**、`320_rab_medium_1T` **`1.168×`**、`720p_medium_8T` **`1.161×`**、`416_gop8_med_2x2_8T` **`1.145×`** | 全部 **`bs_eq=True` / `recon_eq=True`**（0B）；M1–M9 E2E `6m9s → 5m38s` |
+| **5.1.2 ME 与 Hpel 缓存** | `320_rab_slow_1T` **`1.116×`**、`m9_ks_10b_1T` **`1.104×`**、`320_rab_fast_1T` **`1.064×`**、`720p_zl_uf_1T` **`1.035×`**；`320_rab_medium_1T` `--simd 1 vs 0` **`2.013×`**、`416_gop8_med_2x2` `1T vs 8T` **`3.260×`** | 全部 **`bs_eq=True` / `recon_eq=True`**（0B）；E2E `05:05 → 04:16`（**`1.19×`**） |
+| **5.1.3 帧内 RMD 与 Quant/RDOQ SIMD** | `256_ai_slow_1T` **`1.463×`**（`+0.004 dB`）、`256_ai_veryslow_1T` **`1.339×`**（`-0.006 dB`）、`320_rab_slow_1T` **`1.149×`**（`-0.13% B`）、`320_rab_slow_10b_1T` **`1.118×`**、`256_ai_placebo_1T` **`1.067×`**（0B） | `ultrafast..fast` 与 `placebo` **0B 精确**；104 用例 E2E **`03:57`**（较 M9 **`1.39×`**） |
+| **5.2.1 场景切换 + 动态 Mini-GOP** | 多场景（`320×192` 32f，帧 `10`/`21` 切换，`medium` QP=28）：RA-B `gop=16` **`-46.39%` 码率 / `+12.464 dB` / `1.72×`**（`14456B → 7750B`）；LD-P **`-47.23%` 码率 / `+10.544 dB` / `1.37×`**（`17756B → 9370B`） | `109/109` E2E（`0/0, 0B`），`26/26` 0B 确定性 |
+| **5.2.1 GOP-16 B-Pyramid 与 8 路 FPP** | `320×192` 33f `moving`（`fast` QP=28）：`GOP-16` 较 `GOP-4` 码率 **`-9.58%`**（`43943B → 39732B`）；纯 `1×1` FPP 扩展 `1T 3.688s → 4T 1.569s`（**`2.350×`**）`→ 8T 1.211s`（**`3.044×`**） | **ST == 4T == 8T 逐字节 0B 一致** |
 
 ### v0.2（Stage A–C + P0–P2）实测基准 — Intel Core Ultra 7 255HX (Arrow Lake-HX)
 

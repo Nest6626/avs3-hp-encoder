@@ -364,7 +364,12 @@ pub struct Avs3Cfg {
 
     /* Milestone 8 Wave 3: ISC / SP (Ordinary String Submode) */
     pub isc_enable: bool,        // Intra String Copy (Screen Content)
+    /* Milestone 9 Wave 2: ISC EVS/UBVS */
     pub isc_evs_enable: bool,    // ISC EVS/UBVS non-ordinary string submode (M9 W2)
+
+    /* Post-v0.2 5.2.1: GOP-16 & Scenecut / Dynamic Mini-GOP */
+    pub scenecut_thresh: u32,    // 0..=100 (0 = disabled, standard = 40)
+    pub dynamic_gop: bool,       // Close RA-B Mini-GOP adaptively on scenecut/keyframe
 
     /* Milestone 9 Wave 1: EMVR + Weighted Quantization Matrix */
     pub emvr_enable: bool,               // Extended MVR (requires HMVP + AMVR)
@@ -443,6 +448,8 @@ impl Default for Avs3Cfg {
             obmc_enable: false,
             isc_enable: false,
             isc_evs_enable: false,
+            scenecut_thresh: 0,
+            dynamic_gop: true,
             emvr_enable: false,
             weight_quant_enable: false,
             weight_quant_data_index: 0,
@@ -1003,6 +1010,10 @@ pub struct Avs3Pic {
     pub y_buf: AlignedVec<Pel>,
     pub y_buf_u8: AlignedVec<u8>, // 8-bit shadow luma plane for AVX2 vpsadbw SAD (empty if >8b)
     pub y_u8_valid: bool,
+    pub hpel_y: [AlignedVec<Pel>; 3], // Lazy Hpel luma planes: 0=H(2,0), 1=V(0,2), 2=HV(2,2)
+    pub hpel_u8: [AlignedVec<u8>; 3], // Lazy 8-bit shadow Hpel planes (empty if >8b)
+    pub hpel_margin: usize,           // Valid Hpel border margin (<= margin_y - 4, mult of 8)
+    pub hpel_valid: bool,
     pub u_buf: AlignedVec<Pel>,
     pub v_buf: AlignedVec<Pel>,
     pub y_origin: usize,
@@ -1096,6 +1107,10 @@ impl Avs3Pic {
                 AlignedVec::new()
             },
             y_u8_valid: false,
+            hpel_y: [AlignedVec::new(), AlignedVec::new(), AlignedVec::new()],
+            hpel_u8: [AlignedVec::new(), AlignedVec::new(), AlignedVec::new()],
+            hpel_margin: margin_y.saturating_sub(4) & !7,
+            hpel_valid: false,
             u_buf: AlignedVec::zeroed(c_elems),
             v_buf: AlignedVec::zeroed(c_elems),
             y_origin,
@@ -1154,6 +1169,7 @@ impl Avs3Pic {
         self.bgc_idx.fill(0);
         self.isc_cbvp_ok.fill(0);
         self.y_u8_valid = false;
+        self.hpel_valid = false;
     }
 
     #[inline]
@@ -1176,6 +1192,16 @@ impl Avs3Pic {
     #[inline]
     pub fn has_y_u8(&self) -> bool {
         self.bit_depth == 8 && self.y_u8_valid && self.y_buf_u8.len() == self.y_buf.len()
+    }
+
+    #[inline]
+    pub fn has_hpel(&self) -> bool {
+        self.hpel_valid && self.hpel_y[0].len() == self.y_buf.len()
+    }
+
+    #[inline]
+    pub fn has_hpel_u8(&self) -> bool {
+        self.bit_depth == 8 && self.hpel_valid && self.hpel_u8[0].len() == self.y_buf.len()
     }
 
     #[inline]

@@ -295,7 +295,13 @@ pub fn sqh_init(cfg: &Avs3Cfg) -> Result<Avs3Sqh, String> {
     /* Reorder / RPL defaults */
     sqh.low_delay = if cfg.low_delay { 1 } else { 0 };
     sqh.temporal_id_enable_flag = 0;
-    sqh.output_reorder_delay = if sqh.low_delay != 0 { 0 } else { 4 };
+    sqh.output_reorder_delay = if sqh.low_delay != 0 {
+        0
+    } else if cfg.gop_size >= 16 && sqh.max_dpb_size >= 11 {
+        8
+    } else {
+        4
+    };
     sqh.rpl1_index_exist_flag = if sqh.low_delay != 0 { 0 } else { 1 };
     sqh.rpl1_same_as_rpl0_flag = if sqh.low_delay != 0 { 1 } else { 0 };
     sqh.num_rpl_set = [0, 0];
@@ -1865,5 +1871,37 @@ mod tests {
         let sqh_no_isc = sqh_init(&cfg_no_isc).unwrap();
         let ph_no_isc = pic_hdr_init(&sqh_no_isc, &cfg_no_isc, PicType::I, 0, 0, 28);
         assert_eq!(ph_no_isc.picture_isc_evs_ubvs_enable_flag, 0);
+    }
+
+    #[test]
+    fn test_521_gop16_output_reorder_delay() {
+        // Low-delay -> 0 regardless of gop_size
+        let mut cfg_ld = Avs3Cfg::default();
+        cfg_ld.width = 256;
+        cfg_ld.height = 128;
+        cfg_ld.low_delay = true;
+        cfg_ld.gop_size = 16;
+        cfg_ld.max_dpb_size = 16;
+        assert_eq!(sqh_init(&cfg_ld).unwrap().output_reorder_delay, 0);
+
+        // RA-B GOP-16 with max_dpb_size >= 11 -> 8
+        let mut cfg16 = cfg_ld.clone();
+        cfg16.low_delay = false;
+        cfg16.max_dpb_size = 11;
+        let sqh16 = sqh_init(&cfg16).unwrap();
+        assert!(sqh16.max_dpb_size >= 11);
+        assert_eq!(sqh16.output_reorder_delay, 8);
+
+        // RA-B GOP-16 with max_dpb_size < 11 -> fallback 4
+        let mut cfg16_small = cfg16.clone();
+        cfg16_small.max_dpb_size = 8;
+        let sqh16_small = sqh_init(&cfg16_small).unwrap();
+        assert_eq!(sqh16_small.max_dpb_size, 8);
+        assert_eq!(sqh16_small.output_reorder_delay, 4);
+
+        // RA-B GOP-8 -> 4
+        let mut cfg8 = cfg16.clone();
+        cfg8.gop_size = 8;
+        assert_eq!(sqh_init(&cfg8).unwrap().output_reorder_delay, 4);
     }
 }

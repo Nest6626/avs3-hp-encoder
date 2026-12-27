@@ -3,11 +3,12 @@
 
 use crate::maec::{MaecEncoder, CTX_SCAN_REGION_X, CTX_SCAN_REGION_Y};
 use crate::simd::{
-    dequant_block_simd, quant_block_simd, recon_block_u16, sad_u16, satd_u16, sse_u16,
-    sub_block_i16,
+    dequant_block_simd, quant_block_simd, rdoq_find_cand_sr_xy, recon_block_u16, sad_u16, satd_u16,
+    sse_u16, sub_block_i16,
 };
 use crate::srcc::{
     est_eg0_cost_q8, est_scan_region_cost_q8, get_scan_order_yx, SrccRegionThresholds,
+    POPCNT5_CAP3,
 };
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{avs3_log2, Coeff, Pel, Res, WeightQuantPicParam};
@@ -158,7 +159,7 @@ fn rdoq_eval_block_rd(
             let sig = if qcoeff[blkpos] != 0 { 1u32 } else { 0u32 };
 
             if !((px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x)) {
-                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                let num_gt0 = POPCNT5_CAP3[(pre5_gt0_mask as usize) & 31] as usize;
                 let rel = reg.sig_ctx_rel(px, py, num_gt0);
                 let (c0, c1) = sig_costs[rel];
                 bits_q8 += if sig != 0 { c1 } else { c0 };
@@ -188,8 +189,8 @@ fn rdoq_eval_block_rd(
             let err_q = abs_c - (abs_q as f64) * step_fwd;
             delta_d += (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
 
-            let num_gt1 = pre5_gt1_mask.count_ones() as usize;
-            let num_gt2 = pre5_gt2_mask.count_ones() as usize;
+            let num_gt1 = POPCNT5_CAP3[(pre5_gt1_mask as usize) & 31] as usize;
+            let num_gt2 = POPCNT5_CAP3[(pre5_gt2_mask as usize) & 31] as usize;
             let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
             first_nz_coded = true;
 
@@ -248,34 +249,45 @@ pub fn quant_block_rdoq(
     let lambda_per_q8 = lambda_sse * (1.0 / 256.0);
 
     /* Step 1: Identify candidate bounding box `(sr_x0, sr_y0)` where unrounded level > 0.5.
-     * Any coeff with |c| / step_fwd <= 0.5 has D(L >= 1) >= D(0) and higher rate, so optimal level = 0. */
-    let mut sr_x_cand: isize = -1;
-    let mut sr_y_cand: isize = -1;
-    for y in 0..h_lim {
-        let row = &fwd_coeff[y * w..y * w + w_lim];
-        for (x, &c) in row.iter().enumerate() {
-            if c == 0 {
-                continue;
-            }
-            let uf = ((c as i64).unsigned_abs() as f64) * inv_step;
-            if uf > 0.5 {
-                if (x as isize) > sr_x_cand {
-                    sr_x_cand = x as isize;
-                }
-                if (y as isize) > sr_y_cand {
-                    sr_y_cand = y as isize;
+     * Compute exact IEEE-754 integer threshold `thresh_u32` such that:
+     *   (thresh_u32 as f64) * inv_step <= 0.5 < ((thresh_u32 + 1) as f64) * inv_step
+     * so `raw.unsigned_abs() > thresh_u32` is 100% bit-exact with `(|raw| as f64) * inv_step > 0.5`. */
+    let mut thresh_u32 = (0.5 * step_fwd).floor() as u32;
+    while ((thresh_u32 as f64) * inv_step) > 0.5 && thresh_u32 > 0 {
+        thresh_u32 -= 1;
+    }
+    while (((thresh_u32 as u64 + 1) as f64) * inv_step) <= 0.5 && thresh_u32 < u32::MAX {
+        thresh_u32 += 1;
+    }
+
+    let (mut sr_x, mut sr_y) = if thresh_u32 < i32::MAX as u32 {
+        match rdoq_find_cand_sr_xy(fwd_coeff, w, w_lim, h_lim, thresh_u32 as i32) {
+            Some(xy) => xy,
+            None => return 0,
+        }
+    } else {
+        let mut sr_x_cand: isize = -1;
+        let mut sr_y_cand: isize = -1;
+        for y in 0..h_lim {
+            let row = &fwd_coeff[y * w..y * w + w_lim];
+            for (x, &c) in row.iter().enumerate() {
+                if c.unsigned_abs() > thresh_u32 {
+                    if (x as isize) > sr_x_cand {
+                        sr_x_cand = x as isize;
+                    }
+                    if (y as isize) > sr_y_cand {
+                        sr_y_cand = y as isize;
+                    }
                 }
             }
         }
-    }
-
-    if sr_x_cand < 0 || sr_y_cand < 0 {
-        return 0;
-    }
+        if sr_x_cand < 0 || sr_y_cand < 0 {
+            return 0;
+        }
+        (sr_x_cand as usize, sr_y_cand as usize)
+    };
 
     /* Step 2: Reverse diagonal scan pass choosing per-coefficient RD-optimal levels */
-    let mut sr_x = sr_x_cand as usize;
-    let mut sr_y = sr_y_cand as usize;
     let log2_w = avs3_log2(w);
     let scan = get_scan_order_yx(sr_x + 1, sr_y + 1);
     let scan_area = scan.len();
@@ -313,7 +325,14 @@ pub fn quant_block_rdoq(
             let py = (code >> 5) as usize;
             let blkpos = (py << log2_w) | px;
             let raw = fwd_coeff[blkpos];
-            let abs_c = (raw as i64).unsigned_abs() as f64;
+            let abs_u = raw.unsigned_abs();
+
+            if abs_u <= thresh_u32 {
+                pre5_gt0_mask = (pre5_gt0_mask << 1) & 0x1F;
+                continue;
+            }
+
+            let abs_c = abs_u as f64;
             let uf = abs_c * inv_step;
 
             let inferred_sig =
@@ -321,7 +340,7 @@ pub fn quant_block_rdoq(
             let (sig_c0, sig_c1) = if inferred_sig {
                 (0u32, 0u32)
             } else {
-                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                let num_gt0 = POPCNT5_CAP3[(pre5_gt0_mask as usize) & 31] as usize;
                 sig_costs[reg.sig_ctx_rel(px, py, num_gt0)]
             };
 
@@ -329,31 +348,29 @@ pub fn quant_block_rdoq(
             let mut best_lev = 0u32;
             let mut best_cost = cost_zero;
 
-            if uf > 0.5 {
-                let num_gt1 = pre5_gt1_mask.count_ones() as usize;
-                let num_gt2 = pre5_gt2_mask.count_ones() as usize;
-                let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
-                let (gt1_c0, gt1_c1) = gtx_costs[rel_gt1];
-                let (gt2_c0, gt2_c1) = gtx_costs[rel_gt2];
+            let num_gt1 = POPCNT5_CAP3[(pre5_gt1_mask as usize) & 31] as usize;
+            let num_gt2 = POPCNT5_CAP3[(pre5_gt2_mask as usize) & 31] as usize;
+            let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
+            let (gt1_c0, gt1_c1) = gtx_costs[rel_gt1];
+            let (gt2_c0, gt2_c1) = gtx_costs[rel_gt2];
 
-                let lev_lo = (uf.floor() as u32).max(1).min(32767);
-                let lev_hi = (lev_lo + 1).min(32767);
-                for cand in [lev_lo, lev_hi] {
-                    let err_q = abs_c - (cand as f64) * step_fwd;
-                    let delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
-                    let level_q8 = 256
-                        + if cand == 1 {
-                            gt1_c0
-                        } else if cand == 2 {
-                            gt1_c1 + gt2_c0
-                        } else {
-                            gt1_c1 + gt2_c1 + est_eg0_cost_q8(cand - 3)
-                        };
-                    let j = delta_d + lambda_per_q8 * ((sig_c1 + level_q8) as f64);
-                    if j < best_cost {
-                        best_cost = j;
-                        best_lev = cand;
-                    }
+            let lev_lo = (uf.floor() as u32).max(1).min(32767);
+            let lev_hi = (lev_lo + 1).min(32767);
+            for cand in [lev_lo, lev_hi] {
+                let err_q = abs_c - (cand as f64) * step_fwd;
+                let delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
+                let level_q8 = 256
+                    + if cand == 1 {
+                        gt1_c0
+                    } else if cand == 2 {
+                        gt1_c1 + gt2_c0
+                    } else {
+                        gt1_c1 + gt2_c1 + est_eg0_cost_q8(cand - 3)
+                    };
+                let j = delta_d + lambda_per_q8 * ((sig_c1 + level_q8) as f64);
+                if j < best_cost {
+                    best_cost = j;
+                    best_lev = cand;
                 }
             }
 
@@ -396,13 +413,30 @@ pub fn quant_block_rdoq(
     let recompute_sr = |qc: &[Coeff], xlim: usize, ylim: usize| -> Option<(usize, usize)> {
         let mut mx = -1isize;
         let mut my = -1isize;
-        for y in 0..=ylim {
+        for y in (0..=ylim).rev() {
             let row = &qc[y * w..y * w + xlim + 1];
-            for (x, &v) in row.iter().enumerate() {
-                if v != 0 {
-                    mx = mx.max(x as isize);
-                    my = my.max(y as isize);
+            if my < 0 {
+                if row.iter().fold(0 as Coeff, |acc, &v| acc | v) == 0 {
+                    continue;
                 }
+                my = y as isize;
+                for x in (0..=xlim).rev() {
+                    if row[x] != 0 {
+                        mx = x as isize;
+                        break;
+                    }
+                }
+            } else {
+                let start = (mx + 1) as usize;
+                for x in (start..=xlim).rev() {
+                    if row[x] != 0 {
+                        mx = x as isize;
+                        break;
+                    }
+                }
+            }
+            if mx == xlim as isize {
+                break;
             }
         }
         if mx >= 0 && my >= 0 {
@@ -763,7 +797,7 @@ fn rdoq_eval_block_rd_wq(
             let sig = if qcoeff[blkpos] != 0 { 1u32 } else { 0u32 };
 
             if !((px == 0 && py == sr_y && !is_last_y) || (py == 0 && px == sr_x && !is_last_x)) {
-                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                let num_gt0 = POPCNT5_CAP3[(pre5_gt0_mask as usize) & 31] as usize;
                 let rel = reg.sig_ctx_rel(px, py, num_gt0);
                 let (c0, c1) = sig_costs[rel];
                 bits_q8 += if sig != 0 { c1 } else { c0 };
@@ -795,8 +829,8 @@ fn rdoq_eval_block_rd_wq(
             let err_q = abs_c - (abs_q as f64) * step_xy;
             delta_d += (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
 
-            let num_gt1 = pre5_gt1_mask.count_ones() as usize;
-            let num_gt2 = pre5_gt2_mask.count_ones() as usize;
+            let num_gt1 = POPCNT5_CAP3[(pre5_gt1_mask as usize) & 31] as usize;
+            let num_gt2 = POPCNT5_CAP3[(pre5_gt2_mask as usize) & 31] as usize;
             let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
             first_nz_coded = true;
 
@@ -950,7 +984,7 @@ pub fn quant_block_rdoq_wq(
             let (sig_c0, sig_c1) = if inferred_sig {
                 (0u32, 0u32)
             } else {
-                let num_gt0 = pre5_gt0_mask.count_ones() as usize;
+                let num_gt0 = POPCNT5_CAP3[(pre5_gt0_mask as usize) & 31] as usize;
                 sig_costs[reg.sig_ctx_rel(px, py, num_gt0)]
             };
 
@@ -959,8 +993,8 @@ pub fn quant_block_rdoq_wq(
             let mut best_cost = cost_zero;
 
             if uf > 0.5 {
-                let num_gt1 = pre5_gt1_mask.count_ones() as usize;
-                let num_gt2 = pre5_gt2_mask.count_ones() as usize;
+                let num_gt1 = POPCNT5_CAP3[(pre5_gt1_mask as usize) & 31] as usize;
+                let num_gt2 = POPCNT5_CAP3[(pre5_gt2_mask as usize) & 31] as usize;
                 let (rel_gt1, rel_gt2) = reg.gtx_ctx_rel(first_nz_coded, px, py, num_gt1, num_gt2);
                 let (gt1_c0, gt1_c1) = gtx_costs[rel_gt1];
                 let (gt2_c0, gt2_c1) = gtx_costs[rel_gt2];
@@ -1024,13 +1058,30 @@ pub fn quant_block_rdoq_wq(
     let recompute_sr = |qc: &[Coeff], xlim: usize, ylim: usize| -> Option<(usize, usize)> {
         let mut mx = -1isize;
         let mut my = -1isize;
-        for y in 0..=ylim {
+        for y in (0..=ylim).rev() {
             let row = &qc[y * w..y * w + xlim + 1];
-            for (x, &v) in row.iter().enumerate() {
-                if v != 0 {
-                    mx = mx.max(x as isize);
-                    my = my.max(y as isize);
+            if my < 0 {
+                if row.iter().fold(0 as Coeff, |acc, &v| acc | v) == 0 {
+                    continue;
                 }
+                my = y as isize;
+                for x in (0..=xlim).rev() {
+                    if row[x] != 0 {
+                        mx = x as isize;
+                        break;
+                    }
+                }
+            } else {
+                let start = (mx + 1) as usize;
+                for x in (start..=xlim).rev() {
+                    if row[x] != 0 {
+                        mx = x as isize;
+                        break;
+                    }
+                }
+            }
+            if mx == xlim as isize {
+                break;
             }
         }
         if mx >= 0 && my >= 0 {

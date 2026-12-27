@@ -131,6 +131,7 @@ pub fn pic_pad_border(pic: &mut Avs3Pic) {
     if pic.bit_depth == 8 {
         pic.sync_y_u8();
     }
+    pic.hpel_valid = false;
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, String> {

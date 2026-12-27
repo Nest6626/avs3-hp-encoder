@@ -8,10 +8,10 @@ use crate::mvp::ObmcUniMotion;
 use crate::preset::MeSubpel;
 use crate::simd::{
     apply_bgc_block_strided as simd_apply_bgc_block_strided,
-    apply_bio_block as simd_apply_bio_block, awp_blend_plane, bi_pred_avg,
-    bi_pred_avg_bgc as simd_bi_pred_avg_bgc, bio_grad_2d, dmvr_sad_21, mc_chroma_2d, mc_chroma_h,
-    mc_chroma_v, mc_luma_2d, mc_luma_h, mc_luma_v, obmc_blend_left, obmc_blend_top, sad_u16,
-    sad_u8,
+    apply_bio_block as simd_apply_bio_block, avg_pel_u16, awp_blend_plane, bi_pred_avg,
+    bi_pred_avg_bgc as simd_bi_pred_avg_bgc, bi_pred_sad_u16, bi_pred_sad_u8, bio_grad_2d,
+    dmvr_sad_21, mc_chroma_2d, mc_chroma_h, mc_chroma_v, mc_luma_2d, mc_luma_h, mc_luma_v,
+    obmc_blend_left, obmc_blend_top, pack_u16_to_u8, sad_u16, sad_u8, sad_x4_u16, sad_x4_u8,
 };
 use crate::tables::{
     obmc_weight_table, AVS3_CHROMA_FILTER_32, AVS3_DMVR_SEARCH_POS, AVS3_LUMA_FILTER_16,
@@ -106,6 +106,96 @@ const CHROMA_FILTER: [[i32; 4]; 8] = [
 ];
 
 /* =========================================================================
+ * Frame-Level Half-Pel Plane Cache (Normative 8-Tap LUMA_FILTER[2])
+ * ========================================================================= */
+
+/// Precompute the 3 exact 8-tap half-pel luma planes (`H=(2,0)`, `V=(0,2)`, `HV=(2,2)`)
+/// over `[-hpel_margin .. coded_w + hpel_margin) x [-hpel_margin .. coded_h + hpel_margin)`
+/// for a reference picture whose border margins were just filled by `pic_pad_border`.
+/// For 8-bit pictures, also packs 8-bit shadow planes into `pic.hpel_u8[0..3]`.
+pub fn build_pic_hpel_planes(pic: &mut Avs3Pic) {
+    let margin = pic.margin_y;
+    if margin < 4 {
+        pic.hpel_valid = false;
+        return;
+    }
+    let hm = pic.hpel_margin.min(margin - 4);
+    let start_x = margin - hm;
+    let start_y = margin - hm;
+    let comp_w = pic.coded_w + 2 * hm;
+    let comp_h = pic.coded_h + 2 * hm;
+    let stride = pic.stride_y;
+    let y_elems = pic.y_buf.len();
+    let max_pel = (1i32 << pic.bit_depth) - 1;
+    let src_base = start_y * stride + start_x;
+
+    for k in 0..3 {
+        if pic.hpel_y[k].len() != y_elems {
+            pic.hpel_y[k].resize(y_elems, 0);
+        }
+    }
+
+    let fh = &LUMA_FILTER[2];
+    /* Plane 0: H (2, 0) */
+    mc_luma_h(
+        &pic.y_buf,
+        stride,
+        src_base,
+        &mut pic.hpel_y[0][src_base..],
+        stride,
+        comp_w,
+        comp_h,
+        fh,
+        max_pel,
+    );
+    /* Plane 1: V (0, 2) */
+    mc_luma_v(
+        &pic.y_buf,
+        stride,
+        src_base,
+        &mut pic.hpel_y[1][src_base..],
+        stride,
+        comp_w,
+        comp_h,
+        fh,
+        max_pel,
+    );
+    /* Plane 2: HV (2, 2) in 64-row strips so intermediate i32 buffer stays L2-resident */
+    const STRIP_H: usize = 64;
+    let mut tmp_mc = vec![0i32; (STRIP_H + 7) * comp_w];
+    let mut sy = 0usize;
+    while sy < comp_h {
+        let sh = (comp_h - sy).min(STRIP_H);
+        let src_tl = (start_y + sy - 3) * stride + start_x;
+        let dst_off = (start_y + sy) * stride + start_x;
+        mc_luma_2d(
+            &pic.y_buf,
+            stride,
+            src_tl,
+            &mut pic.hpel_y[2][dst_off..],
+            stride,
+            comp_w,
+            sh,
+            fh,
+            fh,
+            pic.bit_depth,
+            &mut tmp_mc[..(sh + 7) * comp_w],
+        );
+        sy += sh;
+    }
+
+    if pic.bit_depth == 8 {
+        for k in 0..3 {
+            if pic.hpel_u8[k].len() != y_elems {
+                pic.hpel_u8[k].resize(y_elems, 0);
+            }
+            pack_u16_to_u8(&pic.hpel_y[k], &mut pic.hpel_u8[k]);
+        }
+    }
+    pic.hpel_valid = true;
+}
+
+/* =========================================================================
  * Normative Luma 8-Tap Motion Compensation (Section 9.8.2.5.2)
  * ========================================================================= */
 
@@ -167,6 +257,31 @@ pub fn mc_luma_uni_with_tmp(
             }
         }
         return;
+    }
+
+    /* Exact half-pel fast path: 0-LSB identical row copy from cached 8-tap Hpel planes */
+    if ref_pic.has_hpel() && (x_frac & 1) == 0 && (y_frac & 1) == 0 {
+        let hm = ref_pic.hpel_margin as i32;
+        if ix >= -hm
+            && ix + (w as i32) <= ref_w + hm
+            && iy >= -hm
+            && iy + (h as i32) <= ref_h + hm
+        {
+            let plane_idx = match (x_frac, y_frac) {
+                (2, 0) => 0,
+                (0, 2) => 1,
+                _ => 2,
+            };
+            let plane = &ref_pic.hpel_y[plane_idx];
+            let base_x = (ix + margin) as usize;
+            let base_y = (iy + margin) as usize;
+            for j in 0..h {
+                let s0 = (base_y + j) * src_stride + base_x;
+                let d0 = j * dst_stride;
+                dst[d0..d0 + w].copy_from_slice(&plane[s0..s0 + w]);
+            }
+            return;
+        }
     }
 
     let safe_in_buf = (ix - 3 >= -margin)
@@ -3130,17 +3245,168 @@ pub fn mc_affine_block_bgc(
 
 #[inline]
 fn estimate_mvd_bits_comp(mvd: i32) -> i32 {
-    let a = mvd.abs();
+    let a = mvd.unsigned_abs();
     if a == 0 {
         return 1;
     }
-    let mut bits = 2;
-    let mut v = (a + 1) as u32;
-    while v > 1 {
-        v >>= 1;
-        bits += 2;
+    2 + 2 * (31 - (a + 1).leading_zeros()) as i32
+}
+
+/// 16-phase Qpel geometric midpoint mapping indexed by `(yf << 2) | xf`.
+/// Entry: `(plane_a, dx_a, dy_a, plane_b, dx_b, dy_b)` where plane is:
+/// `0 = Full (y_buf)`, `1 = H (2,0)`, `2 = V (0,2)`, `3 = HV (2,2)`.
+const QPEL_MIDPOINT: [(u8, usize, usize, u8, usize, usize); 16] = [
+    // yf = 0
+    (0, 0, 0, 0, 0, 0), // (0, 0): F
+    (0, 0, 0, 1, 0, 0), // (1, 0): (F, H)
+    (1, 0, 0, 1, 0, 0), // (2, 0): H
+    (1, 0, 0, 0, 1, 0), // (3, 0): (H, F+x1)
+    // yf = 1
+    (0, 0, 0, 2, 0, 0), // (0, 1): (F, V)
+    (1, 0, 0, 2, 0, 0), // (1, 1): (H, V)
+    (1, 0, 0, 3, 0, 0), // (2, 1): (H, HV)
+    (1, 0, 0, 2, 1, 0), // (3, 1): (H, V+x1)
+    // yf = 2
+    (2, 0, 0, 2, 0, 0), // (0, 2): V
+    (2, 0, 0, 3, 0, 0), // (1, 2): (V, HV)
+    (3, 0, 0, 3, 0, 0), // (2, 2): HV
+    (3, 0, 0, 2, 1, 0), // (3, 2): (HV, V+x1)
+    // yf = 3
+    (2, 0, 0, 0, 0, 1), // (0, 3): (V, F+y1)
+    (2, 0, 0, 1, 0, 1), // (1, 3): (V, H+y1)
+    (3, 0, 0, 1, 0, 1), // (2, 3): (HV, H+y1)
+    (1, 0, 1, 2, 1, 0), // (3, 3): (H+y1, V+x1)
+];
+
+#[inline]
+fn hpel_plane_u16(pic: &Avs3Pic, idx: u8) -> &[Pel] {
+    match idx {
+        0 => &pic.y_buf,
+        1 => &pic.hpel_y[0],
+        2 => &pic.hpel_y[1],
+        _ => &pic.hpel_y[2],
     }
-    bits
+}
+
+#[inline]
+fn hpel_plane_u8(pic: &Avs3Pic, idx: u8) -> &[u8] {
+    match idx {
+        0 => &pic.y_buf_u8,
+        1 => &pic.hpel_u8[0],
+        2 => &pic.hpel_u8[1],
+        _ => &pic.hpel_u8[2],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sad_subpel_fast(
+    orig_pic: &Avs3Pic,
+    ref_pic: &Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+    bit_depth: i32,
+    scratch: &mut MeScratch,
+) -> u64 {
+    let fx = ((x as i32) << 2) + (mv.x as i32);
+    let fy = ((y as i32) << 2) + (mv.y as i32);
+    let ix = fx >> 2;
+    let iy = fy >> 2;
+    let xf = (fx & 3) as usize;
+    let yf = (fy & 3) as usize;
+
+    if ref_pic.has_hpel() {
+        let hm = ref_pic.hpel_margin as i32;
+        let margin = ref_pic.margin_y as i32;
+        let ref_w = ref_pic.coded_w as i32;
+        let ref_h = ref_pic.coded_h as i32;
+        let o_stride = orig_pic.stride_y;
+        let r_stride = ref_pic.stride_y;
+        let o_base = orig_pic.y_origin + y * o_stride + x;
+        let use_u8 = orig_pic.has_y_u8() && ref_pic.has_y_u8() && ref_pic.has_hpel_u8();
+
+        if (xf & 1) == 0 && (yf & 1) == 0 {
+            let lim = if xf == 0 && yf == 0 { margin } else { hm };
+            if ix >= -lim
+                && ix + (w as i32) <= ref_w + lim
+                && iy >= -lim
+                && iy + (h as i32) <= ref_h + lim
+            {
+                let pidx = (((yf >> 1) << 1) | (xf >> 1)) as u8;
+                let r_base = ((iy + margin) as usize) * r_stride + ((ix + margin) as usize);
+                return if use_u8 {
+                    sad_u8(
+                        &orig_pic.y_buf_u8[o_base..],
+                        o_stride,
+                        &hpel_plane_u8(ref_pic, pidx)[r_base..],
+                        r_stride,
+                        w,
+                        h,
+                    ) as u64
+                } else {
+                    sad_u16(
+                        &orig_pic.y_buf[o_base..],
+                        o_stride,
+                        &hpel_plane_u16(ref_pic, pidx)[r_base..],
+                        r_stride,
+                        w,
+                        h,
+                    ) as u64
+                };
+            }
+        } else if ix >= -hm
+            && ix + (w as i32) + 1 <= ref_w + hm
+            && iy >= -hm
+            && iy + (h as i32) + 1 <= ref_h + hm
+        {
+            let (pa, dxa, dya, pb, dxb, dyb) = QPEL_MIDPOINT[(yf << 2) | xf];
+            let bx = (ix + margin) as usize;
+            let by = (iy + margin) as usize;
+            let off_a = (by + dya) * r_stride + (bx + dxa);
+            let off_b = (by + dyb) * r_stride + (bx + dxb);
+            return if use_u8 {
+                bi_pred_sad_u8(
+                    &orig_pic.y_buf_u8[o_base..],
+                    o_stride,
+                    &hpel_plane_u8(ref_pic, pa)[off_a..],
+                    r_stride,
+                    &hpel_plane_u8(ref_pic, pb)[off_b..],
+                    r_stride,
+                    w,
+                    h,
+                ) as u64
+            } else {
+                bi_pred_sad_u16(
+                    &orig_pic.y_buf[o_base..],
+                    o_stride,
+                    &hpel_plane_u16(ref_pic, pa)[off_a..],
+                    r_stride,
+                    &hpel_plane_u16(ref_pic, pb)[off_b..],
+                    r_stride,
+                    w,
+                    h,
+                ) as u64
+            };
+        }
+    }
+
+    let area = w * h;
+    mc_luma_uni_with_tmp(
+        ref_pic,
+        x,
+        y,
+        w,
+        h,
+        mv,
+        bit_depth,
+        &mut scratch.pred_buf[..area],
+        w,
+        &mut scratch.tmp_mc,
+    );
+    sad_block_pic_buf(orig_pic, x, y, &scratch.pred_buf[..area], w, h)
 }
 
 #[inline]
@@ -3391,6 +3657,8 @@ pub fn me_search_uni_fast(
             mvp,
             lambda_mv,
         );
+        let mut pts = [(0i32, 0i32); 24];
+        let mut n_pts = 0usize;
         for gy in -2i32..=2i32 {
             let cy = center_y + gy * c_step;
             if cy < min_iy || cy > max_iy {
@@ -3404,15 +3672,97 @@ pub fn me_search_uni_fast(
                 if cx < min_ix || cx > max_ix {
                     continue;
                 }
-                let cmv = Mv::new((cx << 2) as i16, (cy << 2) as i16);
-                let c = sad_int_pel_coarse4(orig_pic, ref_pic, x, y, w, h, cx, cy)
-                    + mv_rate_cost(cmv, mvp, lambda_mv);
-                if c < coarse_best_cost {
-                    coarse_best_cost = c;
-                    coarse_best_x = cx;
-                    coarse_best_y = cy;
+                pts[n_pts] = (cx, cy);
+                n_pts += 1;
+            }
+        }
+
+        let h4 = h >> 2;
+        let o_stride = orig_pic.stride_y;
+        let r_stride = ref_pic.stride_y;
+        let o_base = orig_pic.y_origin + y * o_stride + x;
+        let ref_w = ref_pic.coded_w as i32;
+        let ref_h = ref_pic.coded_h as i32;
+        let margin = ref_pic.margin_y as i32;
+        let use_u8 = orig_pic.has_y_u8() && ref_pic.has_y_u8();
+        let wi = w as i32;
+        let hi = h as i32;
+
+        let mut p_idx = 0usize;
+        while p_idx < n_pts {
+            if p_idx + 4 <= n_pts {
+                let mut all_in = true;
+                let mut r_offs = [0usize; 4];
+                for k in 0..4 {
+                    let (cx, cy) = pts[p_idx + k];
+                    let rx0 = xi + cx;
+                    let ry0 = yi + cy;
+                    if rx0 < -margin
+                        || rx0 + wi > ref_w + margin
+                        || ry0 < -margin
+                        || ry0 + hi > ref_h + margin
+                    {
+                        all_in = false;
+                        break;
+                    }
+                    r_offs[k] = ((ry0 + margin) as usize) * r_stride + ((rx0 + margin) as usize);
+                }
+                if all_in {
+                    let sads = if use_u8 {
+                        let rb = &ref_pic.y_buf_u8;
+                        sad_x4_u8(
+                            &orig_pic.y_buf_u8[o_base..],
+                            o_stride * 4,
+                            [
+                                &rb[r_offs[0]..],
+                                &rb[r_offs[1]..],
+                                &rb[r_offs[2]..],
+                                &rb[r_offs[3]..],
+                            ],
+                            r_stride * 4,
+                            w,
+                            h4,
+                        )
+                    } else {
+                        let rb = &ref_pic.y_buf;
+                        sad_x4_u16(
+                            &orig_pic.y_buf[o_base..],
+                            o_stride * 4,
+                            [
+                                &rb[r_offs[0]..],
+                                &rb[r_offs[1]..],
+                                &rb[r_offs[2]..],
+                                &rb[r_offs[3]..],
+                            ],
+                            r_stride * 4,
+                            w,
+                            h4,
+                        )
+                    };
+                    for k in 0..4 {
+                        let (cx, cy) = pts[p_idx + k];
+                        let cmv = Mv::new((cx << 2) as i16, (cy << 2) as i16);
+                        let c = ((sads[k] as u64) << 2) + mv_rate_cost(cmv, mvp, lambda_mv);
+                        if c < coarse_best_cost {
+                            coarse_best_cost = c;
+                            coarse_best_x = cx;
+                            coarse_best_y = cy;
+                        }
+                    }
+                    p_idx += 4;
+                    continue;
                 }
             }
+            let (cx, cy) = pts[p_idx];
+            let cmv = Mv::new((cx << 2) as i16, (cy << 2) as i16);
+            let c = sad_int_pel_coarse4(orig_pic, ref_pic, x, y, w, h, cx, cy)
+                + mv_rate_cost(cmv, mvp, lambda_mv);
+            if c < coarse_best_cost {
+                coarse_best_cost = c;
+                coarse_best_x = cx;
+                coarse_best_y = cy;
+            }
+            p_idx += 1;
         }
         if coarse_best_x != best_ix || coarse_best_y != best_iy {
             let cmv = Mv::new((coarse_best_x << 2) as i16, (coarse_best_y << 2) as i16);
@@ -3440,6 +3790,16 @@ pub fn me_search_uni_fast(
     const D_DX: [i32; 4] = [-1, 1, 0, 0];
     const D_DY: [i32; 4] = [0, 0, -1, 1];
 
+    let o_stride = orig_pic.stride_y;
+    let r_stride = ref_pic.stride_y;
+    let o_base = orig_pic.y_origin + y * o_stride + x;
+    let ref_w = ref_pic.coded_w as i32;
+    let ref_h = ref_pic.coded_h as i32;
+    let margin = ref_pic.margin_y as i32;
+    let use_u8 = orig_pic.has_y_u8() && ref_pic.has_y_u8();
+    let wi = w as i32;
+    let hi = h as i32;
+
     for &step in steps {
         if step > search_range {
             continue;
@@ -3451,20 +3811,81 @@ pub fn me_search_uni_fast(
             iters += 1;
             let cur_x = best_ix;
             let cur_y = best_iy;
-            for d in 0..4 {
-                let nx = cur_x + D_DX[d] * step;
-                let ny = cur_y + D_DY[d] * step;
-                if nx < min_ix || nx > max_ix || ny < min_iy || ny > max_iy {
-                    continue;
+            let all_legal = cur_x - step >= min_ix
+                && cur_x + step <= max_ix
+                && cur_y - step >= min_iy
+                && cur_y + step <= max_iy;
+            let all_in_margin = all_legal
+                && xi + cur_x - step >= -margin
+                && xi + cur_x + step + wi <= ref_w + margin
+                && yi + cur_y - step >= -margin
+                && yi + cur_y + step + hi <= ref_h + margin;
+            if all_in_margin {
+                let nxs = [cur_x - step, cur_x + step, cur_x, cur_x];
+                let nys = [cur_y, cur_y, cur_y - step, cur_y + step];
+                let r_offs = [
+                    ((yi + nys[0] + margin) as usize) * r_stride + ((xi + nxs[0] + margin) as usize),
+                    ((yi + nys[1] + margin) as usize) * r_stride + ((xi + nxs[1] + margin) as usize),
+                    ((yi + nys[2] + margin) as usize) * r_stride + ((xi + nxs[2] + margin) as usize),
+                    ((yi + nys[3] + margin) as usize) * r_stride + ((xi + nxs[3] + margin) as usize),
+                ];
+                let sads = if use_u8 {
+                    let rb = &ref_pic.y_buf_u8;
+                    sad_x4_u8(
+                        &orig_pic.y_buf_u8[o_base..],
+                        o_stride,
+                        [
+                            &rb[r_offs[0]..],
+                            &rb[r_offs[1]..],
+                            &rb[r_offs[2]..],
+                            &rb[r_offs[3]..],
+                        ],
+                        r_stride,
+                        w,
+                        h,
+                    )
+                } else {
+                    let rb = &ref_pic.y_buf;
+                    sad_x4_u16(
+                        &orig_pic.y_buf[o_base..],
+                        o_stride,
+                        [
+                            &rb[r_offs[0]..],
+                            &rb[r_offs[1]..],
+                            &rb[r_offs[2]..],
+                            &rb[r_offs[3]..],
+                        ],
+                        r_stride,
+                        w,
+                        h,
+                    )
+                };
+                for d in 0..4 {
+                    let nmv = Mv::new((nxs[d] << 2) as i16, (nys[d] << 2) as i16);
+                    let c = (sads[d] as u64) + mv_rate_cost(nmv, mvp, lambda_mv);
+                    if c < best_cost {
+                        best_cost = c;
+                        best_ix = nxs[d];
+                        best_iy = nys[d];
+                        improved = true;
+                    }
                 }
-                let nmv = Mv::new((nx << 2) as i16, (ny << 2) as i16);
-                let c = sad_int_pel(orig_pic, ref_pic, x, y, w, h, nx, ny)
-                    + mv_rate_cost(nmv, mvp, lambda_mv);
-                if c < best_cost {
-                    best_cost = c;
-                    best_ix = nx;
-                    best_iy = ny;
-                    improved = true;
+            } else {
+                for d in 0..4 {
+                    let nx = cur_x + D_DX[d] * step;
+                    let ny = cur_y + D_DY[d] * step;
+                    if nx < min_ix || nx > max_ix || ny < min_iy || ny > max_iy {
+                        continue;
+                    }
+                    let nmv = Mv::new((nx << 2) as i16, (ny << 2) as i16);
+                    let c = sad_int_pel(orig_pic, ref_pic, x, y, w, h, nx, ny)
+                        + mv_rate_cost(nmv, mvp, lambda_mv);
+                    if c < best_cost {
+                        best_cost = c;
+                        best_ix = nx;
+                        best_iy = ny;
+                        improved = true;
+                    }
                 }
             }
         }
@@ -3475,22 +3896,9 @@ pub fn me_search_uni_fast(
         return (best_mv, best_cost);
     }
 
-    /* Subpel refinement (zero-alloc via MeScratch) */
-    let area = w * h;
+    /* Subpel refinement (Hpel-cached 4-way SAD + fused Qpel midpoint SAD; zero-alloc fallback) */
     if ((mvp.x & 3) != 0 || (mvp.y & 3) != 0) && mv_respects_max_ref_x(x, w, mvp, max_ref_x) {
-        mc_luma_uni_with_tmp(
-            ref_pic,
-            x,
-            y,
-            w,
-            h,
-            mvp,
-            bit_depth,
-            &mut scratch.pred_buf[..area],
-            w,
-            &mut scratch.tmp_mc,
-        );
-        let c = sad_block_pic_buf(orig_pic, x, y, &scratch.pred_buf[..area], w, h)
+        let c = sad_subpel_fast(orig_pic, ref_pic, x, y, w, h, mvp, bit_depth, scratch)
             + mv_rate_cost(mvp, mvp, lambda_mv);
         if c < best_cost {
             best_cost = c;
@@ -3517,35 +3925,118 @@ pub fn me_search_uni_fast(
         MeSubpel::Qpel8 => (&[2i32, 1i32], &SUB8),
     };
 
+    let has_hpel = ref_pic.has_hpel();
+    let hm = ref_pic.hpel_margin as i32;
+    let use_hpel_u8 = use_u8 && ref_pic.has_hpel_u8();
+
     for &scale in scales {
         let center = best_mv;
-        for &(ox, oy) in offsets {
-            let nx = center.x as i32 + ox * scale;
-            let ny = center.y as i32 + oy * scale;
-            if !(-32768..=32767).contains(&nx) || !(-32768..=32767).contains(&ny) {
-                continue;
+        if scale == 2 && has_hpel && (center.x & 1) == 0 && (center.y & 1) == 0 {
+            for chunk in offsets.chunks_exact(4) {
+                let mut cands = [Mv::ZERO; 4];
+                let mut pidxs = [0u8; 4];
+                let mut r_offs = [0usize; 4];
+                let mut all_ok = true;
+                for (k, &(ox, oy)) in chunk.iter().enumerate() {
+                    let nx = center.x as i32 + ox * 2;
+                    let ny = center.y as i32 + oy * 2;
+                    if !(-32768..=32767).contains(&nx) || !(-32768..=32767).contains(&ny) {
+                        all_ok = false;
+                        break;
+                    }
+                    let cand = Mv::new(nx as i16, ny as i16);
+                    if !mv_respects_max_ref_x(x, w, cand, max_ref_x) {
+                        all_ok = false;
+                        break;
+                    }
+                    let fx = (xi << 2) + nx;
+                    let fy = (yi << 2) + ny;
+                    let ix = fx >> 2;
+                    let iy = fy >> 2;
+                    if ix < -hm || ix + wi > ref_w + hm || iy < -hm || iy + hi > ref_h + hm {
+                        all_ok = false;
+                        break;
+                    }
+                    let xf = (fx & 3) as usize;
+                    let yf = (fy & 3) as usize;
+                    cands[k] = cand;
+                    pidxs[k] = (((yf >> 1) << 1) | (xf >> 1)) as u8;
+                    r_offs[k] = ((iy + margin) as usize) * r_stride + ((ix + margin) as usize);
+                }
+                if all_ok {
+                    let sads = if use_hpel_u8 {
+                        sad_x4_u8(
+                            &orig_pic.y_buf_u8[o_base..],
+                            o_stride,
+                            [
+                                &hpel_plane_u8(ref_pic, pidxs[0])[r_offs[0]..],
+                                &hpel_plane_u8(ref_pic, pidxs[1])[r_offs[1]..],
+                                &hpel_plane_u8(ref_pic, pidxs[2])[r_offs[2]..],
+                                &hpel_plane_u8(ref_pic, pidxs[3])[r_offs[3]..],
+                            ],
+                            r_stride,
+                            w,
+                            h,
+                        )
+                    } else {
+                        sad_x4_u16(
+                            &orig_pic.y_buf[o_base..],
+                            o_stride,
+                            [
+                                &hpel_plane_u16(ref_pic, pidxs[0])[r_offs[0]..],
+                                &hpel_plane_u16(ref_pic, pidxs[1])[r_offs[1]..],
+                                &hpel_plane_u16(ref_pic, pidxs[2])[r_offs[2]..],
+                                &hpel_plane_u16(ref_pic, pidxs[3])[r_offs[3]..],
+                            ],
+                            r_stride,
+                            w,
+                            h,
+                        )
+                    };
+                    for k in 0..4 {
+                        let c = (sads[k] as u64) + mv_rate_cost(cands[k], mvp, lambda_mv);
+                        if c < best_cost {
+                            best_cost = c;
+                            best_mv = cands[k];
+                        }
+                    }
+                    continue;
+                }
+                for &(ox, oy) in chunk {
+                    let nx = center.x as i32 + ox * 2;
+                    let ny = center.y as i32 + oy * 2;
+                    if !(-32768..=32767).contains(&nx) || !(-32768..=32767).contains(&ny) {
+                        continue;
+                    }
+                    let cand = Mv::new(nx as i16, ny as i16);
+                    if !mv_respects_max_ref_x(x, w, cand, max_ref_x) {
+                        continue;
+                    }
+                    let c = sad_subpel_fast(orig_pic, ref_pic, x, y, w, h, cand, bit_depth, scratch)
+                        + mv_rate_cost(cand, mvp, lambda_mv);
+                    if c < best_cost {
+                        best_cost = c;
+                        best_mv = cand;
+                    }
+                }
             }
-            let cand = Mv::new(nx as i16, ny as i16);
-            if !mv_respects_max_ref_x(x, w, cand, max_ref_x) {
-                continue;
-            }
-            mc_luma_uni_with_tmp(
-                ref_pic,
-                x,
-                y,
-                w,
-                h,
-                cand,
-                bit_depth,
-                &mut scratch.pred_buf[..area],
-                w,
-                &mut scratch.tmp_mc,
-            );
-            let c = sad_block_pic_buf(orig_pic, x, y, &scratch.pred_buf[..area], w, h)
-                + mv_rate_cost(cand, mvp, lambda_mv);
-            if c < best_cost {
-                best_cost = c;
-                best_mv = cand;
+        } else {
+            for &(ox, oy) in offsets {
+                let nx = center.x as i32 + ox * scale;
+                let ny = center.y as i32 + oy * scale;
+                if !(-32768..=32767).contains(&nx) || !(-32768..=32767).contains(&ny) {
+                    continue;
+                }
+                let cand = Mv::new(nx as i16, ny as i16);
+                if !mv_respects_max_ref_x(x, w, cand, max_ref_x) {
+                    continue;
+                }
+                let c = sad_subpel_fast(orig_pic, ref_pic, x, y, w, h, cand, bit_depth, scratch)
+                    + mv_rate_cost(cand, mvp, lambda_mv);
+                if c < best_cost {
+                    best_cost = c;
+                    best_mv = cand;
+                }
             }
         }
     }
@@ -3588,21 +4079,124 @@ pub fn me_search_uni(
     )
 }
 
+enum BiCand<'a> {
+    Cached(&'a [Pel], usize),
+    InBuf,
+}
+
 #[inline]
-fn bi_pred_sad_scratch(
+fn copy_strided_to_contig(src: &[Pel], src_stride: usize, dst: &mut [Pel], w: usize, h: usize) {
+    for j in 0..h {
+        let s0 = j * src_stride;
+        let d0 = j * w;
+        dst[d0..d0 + w].copy_from_slice(&src[s0..s0 + w]);
+    }
+}
+
+/// Resolve a luma bi-pred candidate block with zero-copy cached integer/half-pel slices,
+/// fast `avg_pel_u16` Qpel midpoint synthesis into `cand_buf`, or exact 8-tap fallback.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn resolve_bi_cand<'a>(
+    ref_pic: &'a Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+    bit_depth: i32,
+    cand_buf: &mut [Pel],
+    tmp_mc: &mut [i32],
+) -> BiCand<'a> {
+    let fx = ((x as i32) << 2) + (mv.x as i32);
+    let fy = ((y as i32) << 2) + (mv.y as i32);
+    let ix = fx >> 2;
+    let iy = fy >> 2;
+    let xf = (fx & 3) as usize;
+    let yf = (fy & 3) as usize;
+    let margin = ref_pic.margin_y as i32;
+    let ref_w = ref_pic.coded_w as i32;
+    let ref_h = ref_pic.coded_h as i32;
+    let r_stride = ref_pic.stride_y;
+
+    if xf == 0 && yf == 0 {
+        if ix >= -margin
+            && ix + (w as i32) <= ref_w + margin
+            && iy >= -margin
+            && iy + (h as i32) <= ref_h + margin
+        {
+            let base = ((iy + margin) as usize) * r_stride + ((ix + margin) as usize);
+            return BiCand::Cached(&ref_pic.y_buf[base..], r_stride);
+        }
+    } else if ref_pic.has_hpel() {
+        let hm = ref_pic.hpel_margin as i32;
+        if (xf & 1) == 0 && (yf & 1) == 0 {
+            if ix >= -hm
+                && ix + (w as i32) <= ref_w + hm
+                && iy >= -hm
+                && iy + (h as i32) <= ref_h + hm
+            {
+                let pidx = (((yf >> 1) << 1) | (xf >> 1)) as u8;
+                let base = ((iy + margin) as usize) * r_stride + ((ix + margin) as usize);
+                return BiCand::Cached(&hpel_plane_u16(ref_pic, pidx)[base..], r_stride);
+            }
+        } else if ix >= -hm
+            && ix + (w as i32) + 1 <= ref_w + hm
+            && iy >= -hm
+            && iy + (h as i32) + 1 <= ref_h + hm
+        {
+            let (pa, dxa, dya, pb, dxb, dyb) = QPEL_MIDPOINT[(yf << 2) | xf];
+            let bx = (ix + margin) as usize;
+            let by = (iy + margin) as usize;
+            let off_a = (by + dya) * r_stride + (bx + dxa);
+            let off_b = (by + dyb) * r_stride + (bx + dxb);
+            let area = w * h;
+            avg_pel_u16(
+                &mut cand_buf[..area],
+                w,
+                &hpel_plane_u16(ref_pic, pa)[off_a..],
+                r_stride,
+                &hpel_plane_u16(ref_pic, pb)[off_b..],
+                r_stride,
+                w,
+                h,
+            );
+            return BiCand::InBuf;
+        }
+    }
+
+    let area = w * h;
+    mc_luma_uni_with_tmp(
+        ref_pic,
+        x,
+        y,
+        w,
+        h,
+        mv,
+        bit_depth,
+        &mut cand_buf[..area],
+        w,
+        tmp_mc,
+    );
+    BiCand::InBuf
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn bi_pred_sad_strided(
     orig_pic: &Avs3Pic,
     x: usize,
     y: usize,
     p0: &[Pel],
+    s0: usize,
     p1: &[Pel],
+    s1: usize,
     w: usize,
     h: usize,
-    bi_tmp: &mut [Pel],
 ) -> u64 {
-    let area = w * h;
-    bi_tmp[..area].copy_from_slice(&p0[..area]);
-    bi_pred_avg(&mut bi_tmp[..area], w, &p1[..area], w, w, h);
-    sad_block_pic_buf(orig_pic, x, y, &bi_tmp[..area], w, h)
+    let o_stride = orig_pic.stride_y;
+    let o_base = orig_pic.y_origin + y * o_stride + x;
+    bi_pred_sad_u16(&orig_pic.y_buf[o_base..], o_stride, p0, s0, p1, s1, w, h) as u64
 }
 
 /// Zero-allocation bi-prediction alternating half-pel / quarter-pel refinement.
@@ -3633,7 +4227,7 @@ pub fn me_refine_bi_fast(
     let mut mv0 = *mv0_io;
     let mut mv1 = *mv1_io;
 
-    mc_luma_uni_with_tmp(
+    match resolve_bi_cand(
         ref0,
         x,
         y,
@@ -3642,10 +4236,12 @@ pub fn me_refine_bi_fast(
         mv0,
         bit_depth,
         &mut scratch.pred0[..area],
-        w,
         &mut scratch.tmp_mc,
-    );
-    mc_luma_uni_with_tmp(
+    ) {
+        BiCand::Cached(src, ss) => copy_strided_to_contig(src, ss, &mut scratch.pred0[..area], w, h),
+        BiCand::InBuf => {}
+    }
+    match resolve_bi_cand(
         ref1,
         x,
         y,
@@ -3654,19 +4250,22 @@ pub fn me_refine_bi_fast(
         mv1,
         bit_depth,
         &mut scratch.pred1[..area],
-        w,
         &mut scratch.tmp_mc,
-    );
+    ) {
+        BiCand::Cached(src, ss) => copy_strided_to_contig(src, ss, &mut scratch.pred1[..area], w, h),
+        BiCand::InBuf => {}
+    }
 
-    let mut best_cost = bi_pred_sad_scratch(
+    let mut best_cost = bi_pred_sad_strided(
         orig_pic,
         x,
         y,
         &scratch.pred0[..area],
+        w,
         &scratch.pred1[..area],
         w,
+        w,
         h,
-        &mut scratch.bi_tmp[..area],
     ) + mv_rate_cost(mv0, mvp0, lambda_mv)
         + mv_rate_cost(mv1, mvp1, lambda_mv);
 
@@ -3676,6 +4275,7 @@ pub fn me_refine_bi_fast(
         let mut any_improved = false;
         for scale in [2i32, 1i32] {
             let c0 = mv0;
+            let r1_cost = mv_rate_cost(mv1, mvp1, lambda_mv);
             for &(ox, oy) in &OFFS {
                 let nx = c0.x as i32 + ox * scale;
                 let ny = c0.y as i32 + oy * scale;
@@ -3686,7 +4286,7 @@ pub fn me_refine_bi_fast(
                 if !mv_respects_max_ref_x(x, w, nmv, max_ref_x) {
                     continue;
                 }
-                mc_luma_uni_with_tmp(
+                let cand = resolve_bi_cand(
                     ref0,
                     x,
                     y,
@@ -3695,29 +4295,50 @@ pub fn me_refine_bi_fast(
                     nmv,
                     bit_depth,
                     &mut scratch.cand_buf[..area],
-                    w,
                     &mut scratch.tmp_mc,
                 );
-                let cost = bi_pred_sad_scratch(
-                    orig_pic,
-                    x,
-                    y,
-                    &scratch.cand_buf[..area],
-                    &scratch.pred1[..area],
-                    w,
-                    h,
-                    &mut scratch.bi_tmp[..area],
-                ) + mv_rate_cost(nmv, mvp0, lambda_mv)
-                    + mv_rate_cost(mv1, mvp1, lambda_mv);
+                let sad = match cand {
+                    BiCand::Cached(src, ss) => bi_pred_sad_strided(
+                        orig_pic,
+                        x,
+                        y,
+                        src,
+                        ss,
+                        &scratch.pred1[..area],
+                        w,
+                        w,
+                        h,
+                    ),
+                    BiCand::InBuf => bi_pred_sad_strided(
+                        orig_pic,
+                        x,
+                        y,
+                        &scratch.cand_buf[..area],
+                        w,
+                        &scratch.pred1[..area],
+                        w,
+                        w,
+                        h,
+                    ),
+                };
+                let cost = sad + mv_rate_cost(nmv, mvp0, lambda_mv) + r1_cost;
                 if cost < best_cost {
                     best_cost = cost;
                     mv0 = nmv;
-                    scratch.pred0[..area].copy_from_slice(&scratch.cand_buf[..area]);
+                    match cand {
+                        BiCand::Cached(src, ss) => {
+                            copy_strided_to_contig(src, ss, &mut scratch.pred0[..area], w, h);
+                        }
+                        BiCand::InBuf => {
+                            std::mem::swap(&mut scratch.pred0, &mut scratch.cand_buf);
+                        }
+                    }
                     any_improved = true;
                 }
             }
 
             let c1 = mv1;
+            let r0_cost = mv_rate_cost(mv0, mvp0, lambda_mv);
             for &(ox, oy) in &OFFS {
                 let nx = c1.x as i32 + ox * scale;
                 let ny = c1.y as i32 + oy * scale;
@@ -3728,7 +4349,7 @@ pub fn me_refine_bi_fast(
                 if !mv_respects_max_ref_x(x, w, nmv, max_ref_x) {
                     continue;
                 }
-                mc_luma_uni_with_tmp(
+                let cand = resolve_bi_cand(
                     ref1,
                     x,
                     y,
@@ -3737,24 +4358,44 @@ pub fn me_refine_bi_fast(
                     nmv,
                     bit_depth,
                     &mut scratch.cand_buf[..area],
-                    w,
                     &mut scratch.tmp_mc,
                 );
-                let cost = bi_pred_sad_scratch(
-                    orig_pic,
-                    x,
-                    y,
-                    &scratch.pred0[..area],
-                    &scratch.cand_buf[..area],
-                    w,
-                    h,
-                    &mut scratch.bi_tmp[..area],
-                ) + mv_rate_cost(mv0, mvp0, lambda_mv)
-                    + mv_rate_cost(nmv, mvp1, lambda_mv);
+                let sad = match cand {
+                    BiCand::Cached(src, ss) => bi_pred_sad_strided(
+                        orig_pic,
+                        x,
+                        y,
+                        &scratch.pred0[..area],
+                        w,
+                        src,
+                        ss,
+                        w,
+                        h,
+                    ),
+                    BiCand::InBuf => bi_pred_sad_strided(
+                        orig_pic,
+                        x,
+                        y,
+                        &scratch.pred0[..area],
+                        w,
+                        &scratch.cand_buf[..area],
+                        w,
+                        w,
+                        h,
+                    ),
+                };
+                let cost = sad + r0_cost + mv_rate_cost(nmv, mvp1, lambda_mv);
                 if cost < best_cost {
                     best_cost = cost;
                     mv1 = nmv;
-                    scratch.pred1[..area].copy_from_slice(&scratch.cand_buf[..area]);
+                    match cand {
+                        BiCand::Cached(src, ss) => {
+                            copy_strided_to_contig(src, ss, &mut scratch.pred1[..area], w, h);
+                        }
+                        BiCand::InBuf => {
+                            std::mem::swap(&mut scratch.pred1, &mut scratch.cand_buf);
+                        }
+                    }
                     any_improved = true;
                 }
             }
@@ -3849,7 +4490,7 @@ pub fn me_search_smvd_fast(
         {
             return None;
         }
-        mc_luma_uni_with_tmp(
+        let c0 = resolve_bi_cand(
             ref0,
             x,
             y,
@@ -3858,10 +4499,9 @@ pub fn me_search_smvd_fast(
             mv0,
             bit_depth,
             &mut sc.pred0[..area],
-            w,
             &mut sc.tmp_mc,
         );
-        mc_luma_uni_with_tmp(
+        let c1 = resolve_bi_cand(
             ref1,
             x,
             y,
@@ -3870,19 +4510,17 @@ pub fn me_search_smvd_fast(
             mv1,
             bit_depth,
             &mut sc.pred1[..area],
-            w,
             &mut sc.tmp_mc,
         );
-        let sad = bi_pred_sad_scratch(
-            orig_pic,
-            x,
-            y,
-            &sc.pred0[..area],
-            &sc.pred1[..area],
-            w,
-            h,
-            &mut sc.bi_tmp[..area],
-        );
+        let (p0, s0) = match c0 {
+            BiCand::Cached(src, ss) => (src, ss),
+            BiCand::InBuf => (&sc.pred0[..area], w),
+        };
+        let (p1, s1) = match c1 {
+            BiCand::Cached(src, ss) => (src, ss),
+            BiCand::InBuf => (&sc.pred1[..area], w),
+        };
+        let sad = bi_pred_sad_strided(orig_pic, x, y, p0, s0, p1, s1, w, h);
         let bits = estimate_mvd_bits_comp(dx0) + estimate_mvd_bits_comp(dy0);
         let rate = (lambda_mv * (bits as f64) + 0.5) as u64;
         Some((mv0, mv1, sad + rate))
@@ -4557,5 +5195,190 @@ mod tests {
         assert_eq!(pu[0 * 8 + 4], 100); // right half untouched
         assert_eq!(pu[0 * 8 + 0], 106); // left half blended!
         assert_eq!(pv[0 * 8 + 0], 106);
+    }
+
+    #[test]
+    fn test_512_hpel_planes_bit_exact_and_me_simd_parity() {
+        /* 0. Branchless estimate_mvd_bits_comp exact parity with reference loop */
+        let ref_mvd_bits = |mvd: i32| -> i32 {
+            let a = mvd.abs();
+            if a == 0 {
+                return 1;
+            }
+            let mut bits = 2;
+            let mut v = (a + 1) as u32;
+            while v > 1 {
+                v >>= 1;
+                bits += 2;
+            }
+            bits
+        };
+        for &v in &[0i32, 1, -1, 2, -2, 3, 4, 6, 7, 8, 15, 16, 255, 256, -4096, 32767, -32768] {
+            assert_eq!(estimate_mvd_bits_comp(v), ref_mvd_bits(v), "mvd_bits mismatch for {v}");
+        }
+
+        let mut scratch = MeScratch::new();
+
+        for &bd in &[8i32, 10i32] {
+            let max_pel = (1i32 << bd) - 1;
+            let make_pic = |w: usize, h: usize, seed: usize| -> Avs3Pic {
+                let mut pic = Avs3Pic::new(w, h, 128, bd, false);
+                for y in 0..h {
+                    let row = pic.y_row_mut(y as isize);
+                    for x in 0..w {
+                        let v = ((x * 17 + y * 31 + seed * 13) ^ ((x + seed) * (y + 3))) as i32;
+                        row[x] = (v & max_pel) as Pel;
+                    }
+                }
+                pic
+            };
+
+            let mut ref0 = make_pic(128, 96, 1);
+            let mut ref1 = make_pic(128, 96, 5);
+            let mut orig = make_pic(128, 96, 3);
+            pic_pad_border(&mut ref0);
+            pic_pad_border(&mut ref1);
+            if bd == 8 {
+                orig.sync_y_u8();
+            }
+
+            /* Clone ref0 BEFORE building Hpel so we have a clean reference with hpel_valid=false */
+            let ref0_no_hpel = ref0.clone();
+            assert!(!ref0_no_hpel.has_hpel());
+            build_pic_hpel_planes(&mut ref0);
+            build_pic_hpel_planes(&mut ref1);
+            assert!(ref0.has_hpel());
+            assert_eq!(ref0.has_hpel_u8(), bd == 8);
+
+            /* 1. Verify hpel_y[0..3] & hpel_u8[0..3] 0-LSB exact against 8-tap mc_luma_uni_with_tmp
+             *    at interior AND negative/beyond-frame border coordinates within hpel_margin. */
+            let hm = ref0.hpel_margin as i32;
+            let margin = ref0.margin_y as i32;
+            let stride = ref0.stride_y;
+            let check_positions = [
+                (0usize, 0usize, Mv::new((-hm * 4) as i16, (-hm * 4) as i16)), // exact top-left -hm
+                (0, 0, Mv::new(-28, -20)),                                     // negative border overlap
+                (32, 24, Mv::new(12, -8)),                                     // interior
+                (112, 80, Mv::new((hm * 4) as i16, (hm * 4) as i16)),          // exact bottom-right +hm
+            ];
+            let mut ref_blk = vec![0 as Pel; 16 * 16];
+            for &(bx, by, base_mv) in &check_positions {
+                for &(pidx, fx, fy) in &[(0usize, 2i16, 0i16), (1, 0, 2), (2, 2, 2)] {
+                    let mv = Mv::new(base_mv.x + fx, base_mv.y + fy);
+                    mc_luma_uni_with_tmp(
+                        &ref0_no_hpel,
+                        bx,
+                        by,
+                        16,
+                        16,
+                        mv,
+                        bd,
+                        &mut ref_blk,
+                        16,
+                        &mut scratch.tmp_mc,
+                    );
+                    let ix = (((bx as i32) << 2) + (mv.x as i32)) >> 2;
+                    let iy = (((by as i32) << 2) + (mv.y as i32)) >> 2;
+                    for j in 0..16 {
+                        for i in 0..16 {
+                            let off = ((iy + margin + j as i32) as usize) * stride
+                                + ((ix + margin + i as i32) as usize);
+                            assert_eq!(
+                                ref0.hpel_y[pidx][off],
+                                ref_blk[j * 16 + i],
+                                "hpel_y[{pidx}] mismatch bd={bd} bx={bx} by={by} mv={mv:?} ({i},{j})"
+                            );
+                            if bd == 8 {
+                                assert_eq!(
+                                    ref0.hpel_u8[pidx][off] as Pel,
+                                    ref_blk[j * 16 + i],
+                                    "hpel_u8[{pidx}] mismatch bx={bx} by={by} mv={mv:?} ({i},{j})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* 2. Verify mc_luma_uni_with_tmp hpel_valid=true vs false across ALL 16 phases */
+            let mut out_hpel = vec![0 as Pel; 32 * 16];
+            let mut out_raw = vec![0 as Pel; 32 * 16];
+            for &(bx, by, base_mv) in &[(0usize, 0usize, Mv::new(-16, -12)), (24, 16, Mv::new(20, -16))] {
+                for fy in 0..4i16 {
+                    for fx in 0..4i16 {
+                        let mv = Mv::new(base_mv.x + fx, base_mv.y + fy);
+                        mc_luma_uni_with_tmp(
+                            &ref0, bx, by, 32, 16, mv, bd, &mut out_hpel, 32, &mut scratch.tmp_mc,
+                        );
+                        mc_luma_uni_with_tmp(
+                            &ref0_no_hpel, bx, by, 32, 16, mv, bd, &mut out_raw, 32, &mut scratch.tmp_mc,
+                        );
+                        assert_eq!(
+                            out_hpel, out_raw,
+                            "mc_luma_uni_with_tmp hpel vs raw mismatch bd={bd} fx={fx} fy={fy}"
+                        );
+                    }
+                }
+            }
+
+            /* 3. Verify me_search_uni_fast, me_refine_bi_fast, me_search_smvd_fast SIMD == Scalar
+             *    with Hpel enabled across Half4/Qpel4/Qpel8, hierarchical_me, and PIR max_ref_x. */
+            let uni_cases = [
+                (16usize, 16usize, 32usize, 32usize, Mv::new(5, -3), MeSubpel::Half4, false, None),
+                (16, 16, 32, 32, Mv::new(7, 6), MeSubpel::Qpel4, true, None),
+                (32, 16, 16, 16, Mv::new(-6, 9), MeSubpel::Qpel8, true, Some(64)),
+                (0, 0, 8, 8, Mv::new(-40, -28), MeSubpel::Qpel8, false, None),
+            ];
+            for &(bx, by, bw, bh, mvp, subpel, hier, pir) in &uni_cases {
+                set_simd_enabled(true);
+                let r_simd = me_search_uni_fast(
+                    &orig, &ref0, bx, by, bw, bh, mvp, &[Mv::new(16, -12)], bd, 2.5, 48,
+                    subpel, hier, pir, &mut scratch,
+                );
+                set_simd_enabled(false);
+                let r_scal = me_search_uni_fast(
+                    &orig, &ref0, bx, by, bw, bh, mvp, &[Mv::new(16, -12)], bd, 2.5, 48,
+                    subpel, hier, pir, &mut scratch,
+                );
+                set_simd_enabled(true);
+                assert_eq!(r_simd, r_scal, "me_search_uni_fast SIMD!=scalar bd={bd} {subpel:?}");
+                assert!(mv_respects_max_ref_x(bx, bw, r_simd.0, pir));
+            }
+
+            // me_refine_bi_fast SIMD == Scalar
+            let mut m0_s1 = Mv::new(6, -5);
+            let mut m1_s1 = Mv::new(-8, 7);
+            set_simd_enabled(true);
+            let c_bi_s1 = me_refine_bi_fast(
+                &orig, &ref0, &ref1, 16, 16, 16, 16, Mv::new(4, -4), Mv::new(-4, 4),
+                &mut m0_s1, &mut m1_s1, bd, 2.0, 2, Some(80), &mut scratch,
+            );
+            let mut m0_s0 = Mv::new(6, -5);
+            let mut m1_s0 = Mv::new(-8, 7);
+            set_simd_enabled(false);
+            let c_bi_s0 = me_refine_bi_fast(
+                &orig, &ref0, &ref1, 16, 16, 16, 16, Mv::new(4, -4), Mv::new(-4, 4),
+                &mut m0_s0, &mut m1_s0, bd, 2.0, 2, Some(80), &mut scratch,
+            );
+            set_simd_enabled(true);
+            assert_eq!((m0_s1, m1_s1, c_bi_s1), (m0_s0, m1_s0, c_bi_s0), "me_refine_bi_fast SIMD!=scalar bd={bd}");
+
+            // me_search_smvd_fast SIMD == Scalar
+            let seeds = [(2, -1), (-3, 2)];
+            for amvr in [0u8, 1, 2] {
+                set_simd_enabled(true);
+                let s1 = me_search_smvd_fast(
+                    &orig, &ref0, &ref1, 16, 16, 16, 16, Mv::new(4, -4), Mv::new(-4, 4),
+                    amvr, &seeds, bd, 2.0, 2, Some(80), &mut scratch,
+                );
+                set_simd_enabled(false);
+                let s0 = me_search_smvd_fast(
+                    &orig, &ref0, &ref1, 16, 16, 16, 16, Mv::new(4, -4), Mv::new(-4, 4),
+                    amvr, &seeds, bd, 2.0, 2, Some(80), &mut scratch,
+                );
+                set_simd_enabled(true);
+                assert_eq!(s1, s0, "me_search_smvd_fast SIMD!=scalar bd={bd} amvr={amvr}");
+            }
+        }
     }
 }

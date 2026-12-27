@@ -11,10 +11,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::bitstream::Bitstream;
 use crate::cabac_syntax::{
     awp_index_max_val, cabac_encode_cu_with_isc_full, cabac_encode_intra_chroma_mode,
-    cabac_encode_intra_luma_mode, cabac_encode_lcu_end, cabac_encode_lcu_hdr,
-    cabac_encode_lcu_loop_filter_flags, cabac_encode_split, child_size_occur4, cudqp_on_node,
-    get_allowed_splits, need_cons_pred_mode, sbt_dir, sbt_info_pack, sbt_is_enabled, sbt_pos,
-    sbt_quad, smvd_apply_flag, CudqpState,
+    cabac_encode_lcu_end, cabac_encode_lcu_hdr, cabac_encode_lcu_loop_filter_flags,
+    cabac_encode_split, child_size_occur4, cudqp_on_node, get_allowed_splits,
+    need_cons_pred_mode, sbt_dir, sbt_info_pack, sbt_is_enabled, sbt_pos, sbt_quad,
+    smvd_apply_flag, CudqpState, IntraLumaModeCostCache,
 };
 use crate::deblock::{
     dbf_hor_edge_ranges, dbf_ver_band_ranges, deblock_chroma_hor_band, deblock_chroma_ver_band,
@@ -25,8 +25,8 @@ use crate::loop_filter::{
     esao_encode_picture, esao_encode_picture_par,
 };
 use crate::dpb::{
-    dpb_build_rpl_ldp, dpb_build_rpl_rab, dpb_init, dpb_insert_pic, dpb_pop_output,
-    dpb_take_free_slot, dpb_update_before_pic,
+    dpb_build_rpl_ldp, dpb_init, dpb_insert_pic, dpb_pop_output, dpb_take_free_slot,
+    dpb_update_before_pic,
 };
 use crate::hls::{
     patch_hdr_init, pic_hdr_init, sqh_init, write_inter_pic_hdr, write_intra_pic_hdr,
@@ -43,8 +43,8 @@ use crate::isc::{
 };
 use crate::inter_mc::{
     apply_bgc_block, apply_bio_block, apply_obmc_block, awp_blend_chroma, awp_blend_luma,
-    awp_weights_lut, bi_pred_avg_bgc, inter_pred_cu_scratch, mc_affine_block,
-    mc_affine_block_bgc, mc_chroma_uni_with_tmp, mc_dmvr_block, mc_luma_bio_grad,
+    awp_weights_lut, bi_pred_avg_bgc, build_pic_hpel_planes, inter_pred_cu_scratch,
+    mc_affine_block, mc_affine_block_bgc, mc_chroma_uni_with_tmp, mc_dmvr_block, mc_luma_bio_grad,
     mc_luma_uni_with_tmp, me_refine_bi_fast, me_search_smvd_fast, me_search_uni_fast,
     mv_respects_max_ref_x, refs_dmvr_symmetric, refs_opposite_sides, MeScratch,
 };
@@ -63,7 +63,7 @@ use crate::mvp::{
     store_cu_motion, store_cu_motion_affine, store_cu_motion_awp, AwpMotion, HmvpTable,
     MotionCand, ObmcUniMotion,
 };
-use crate::preset::{resolve_threads, Preset, PresetParams, RdoqMode};
+use crate::preset::{resolve_threads, MeSubpel, Preset, PresetParams, RdoqMode};
 use crate::quant::{
     dequant_block_wq, quant_block_rdoq_wq, quant_block_wq, recon_block, satd, sse, sub_block,
     tq_block_with_scratch_wq,
@@ -84,6 +84,7 @@ use crate::types::{
 use crate::yuv_io::{pic_pad_border, pic_pad_coded_area};
 
 const MAX_GOP_BUF: usize = 16;
+const MAX_READY_Q: usize = 32;
 const MAX_PLAN_RECS: usize = 4096;
 const MAX_PLAN_DEPTH: usize = 8;
 
@@ -107,6 +108,7 @@ struct GopSlot {
     qp_offset: i32,
     wave_id: u32,
     leaf_tid: u8,
+    force_keyframe: bool,
     lookahead_cplx: Option<f64>,
     cutree_qp_off: Arc<Vec<i8>>,
 }
@@ -121,84 +123,85 @@ impl GopSlot {
             qp_offset: 0,
             wave_id: 0,
             leaf_tid: 255,
+            force_keyframe: false,
             lookahead_cplx: None,
             cutree_qp_off: Arc::new(Vec::new()),
         }
     }
 }
 
-/// Half-resolution frame entry buffered in `LookaheadQueue` for CRF complexity
-/// estimation and backward Cutree temporal propagation.
-struct LookaheadFrame {
-    pic: Arc<Avs3Pic>,
-    poi: i32,
-    half_y: Vec<u8>,
-    intra_cost: Vec<u32>,
-    inter_cost: Vec<u32>,
-    mv_x: Vec<i16>,
-    mv_y: Vec<i16>,
-    frame_cplx: f64,
-    cutree_qp_off: Arc<Vec<i8>>,
+/// Deterministic half-resolution scenecut statistics (0-LSB `SIMD == Scalar`).
+#[derive(Clone, Copy, Default)]
+struct ScenecutStats {
+    total_intra: u64,
+    total_inter: u64,
+    intra_win_cnt: usize,
+    nb: usize,
+    has_prev: bool,
 }
 
-struct LookaheadQueue {
-    depth: usize,
-    cutree_enable: bool,
+/// Deterministic scenecut decision matching `eval_scenecut` specification.
+#[inline]
+fn eval_scenecut(st: ScenecutStats, dist: i32, ip: i32, sc_thresh: u32) -> bool {
+    if sc_thresh == 0 || !st.has_prev || st.nb == 0 || st.total_intra < (st.nb as u64) * 64 {
+        return false;
+    }
+    let min_keyint = if ip > 0 { (ip / 10).clamp(1, 8) } else { 4 };
+    if dist < min_keyint {
+        return false;
+    }
+    let p_ratio = (st.total_inter as f64) / (st.total_intra.max(1) as f64);
+    let intra_frac = (st.intra_win_cnt as f64) / (st.nb as f64);
+    let thresh = (sc_thresh.min(100) as f64) * 0.01;
+    let dist_ratio = if ip > 0 {
+        ((dist as f64) / (ip as f64)).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cutoff = 1.0 - thresh * (0.25 + 0.75 * dist_ratio);
+    p_ratio > cutoff && (intra_frac >= 0.45 || p_ratio > 0.90)
+}
+
+/// Reusable zero-per-frame-allocation half-resolution luma analysis core shared by
+/// `LookaheadQueue` and zero-lookahead scenecut detection (`eff_la_depth == 0`).
+struct HalfResAnalyzer {
     hw: usize,
     hh: usize,
     bw: usize,
     bh: usize,
-    queue: VecDeque<LookaheadFrame>,
+    cur_half_y: Vec<u8>,
     prev_half_y: Vec<u8>,
     has_prev_half: bool,
-    prop_scratch: Vec<Vec<f64>>,
 }
 
-impl LookaheadQueue {
-    fn new(depth: usize, cutree_enable: bool, coded_w: usize, coded_h: usize) -> Self {
+impl HalfResAnalyzer {
+    fn new(coded_w: usize, coded_h: usize, allocate: bool) -> Self {
         let hw = (coded_w >> 1).max(16);
         let hh = (coded_h >> 1).max(16);
         let bw = (coded_w + 31) >> 5;
         let bh = (coded_h + 31) >> 5;
+        let len = if allocate { hw * hh } else { 0 };
         Self {
-            depth,
-            cutree_enable,
             hw,
             hh,
             bw,
             bh,
-            queue: VecDeque::with_capacity(depth + 2),
-            prev_half_y: vec![0u8; hw * hh],
+            cur_half_y: vec![0u8; len],
+            prev_half_y: vec![0u8; len],
             has_prev_half: false,
-            prop_scratch: Vec::new(),
         }
     }
 
-    #[inline]
-    fn is_active(&self) -> bool {
-        self.depth > 0
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    fn downsample_half_y(&self, src: &Avs3Pic, dst: &mut [u8]) {
+    fn downsample_half_y(hw: usize, hh: usize, src: &Avs3Pic, dst: &mut [u8]) {
         let shift = (src.bit_depth - 8).max(0) as u32;
         let y_orig = src.y_origin;
         let stride = src.stride_y;
         let y_buf = &src.y_buf;
-        for hy in 0..self.hh {
+        for hy in 0..hh {
             let r0 = y_orig + (hy << 1) * stride;
             let r1 = r0 + stride;
-            let d0 = hy * self.hw;
-            for hx in 0..self.hw {
+            let d0 = hy * hw;
+            for hx in 0..hw {
                 let x2 = hx << 1;
                 let s = (y_buf[r0 + x2] as u32)
                     + (y_buf[r0 + x2 + 1] as u32)
@@ -231,28 +234,36 @@ impl LookaheadQueue {
         )
     }
 
-    fn push_frame(&mut self, src: &Avs3Pic, lcu_size: usize) {
-        let mut pic = Avs3Pic::new(src.width, src.height, lcu_size, src.bit_depth, false);
-        copy_pic_pixels(&mut pic, src);
-        pic.poi = src.poi;
+    fn analyze_frame(
+        &mut self,
+        src: &Avs3Pic,
+        mut out_intra: Option<&mut [u32]>,
+        mut out_inter: Option<&mut [u32]>,
+        mut out_mvx: Option<&mut [i16]>,
+        mut out_mvy: Option<&mut [i16]>,
+    ) -> (ScenecutStats, f64) {
+        let hw = self.hw;
+        let hh = self.hh;
+        let bw = self.bw;
+        let bh = self.bh;
+        let nb = bw * bh;
+        Self::downsample_half_y(hw, hh, src, &mut self.cur_half_y);
 
-        let mut half_y = vec![0u8; self.hw * self.hh];
-        self.downsample_half_y(&pic, &mut half_y);
+        let cur = &self.cur_half_y;
+        let prev = &self.prev_half_y;
+        let has_prev = self.has_prev_half;
 
-        let nb = self.bw * self.bh;
-        let mut intra_cost = vec![0u32; nb];
-        let mut inter_cost = vec![0u32; nb];
-        let mut mv_x = vec![0i16; nb];
-        let mut mv_y = vec![0i16; nb];
+        let mut total_intra = 0u64;
+        let mut total_inter = 0u64;
+        let mut intra_win_cnt = 0usize;
 
-        let mut sum_cost = 0u64;
-        for by in 0..self.bh {
+        for by in 0..bh {
             let cy = by * 16;
-            let bh_px = (self.hh - cy).min(16);
-            for bx in 0..self.bw {
+            let bh_px = (hh - cy).min(16);
+            for bx in 0..bw {
                 let cx = bx * 16;
-                let bw_px = (self.hw - cx).min(16);
-                let idx = by * self.bw + bx;
+                let bw_px = (hw - cx).min(16);
+                let idx = by * bw + bx;
 
                 /* Fast half-res Intra cost: min(DC, Hor, Ver) SAD */
                 let dc_val: i32 = if bx == 0 && by == 0 {
@@ -261,15 +272,15 @@ impl LookaheadQueue {
                     let mut acc = 0u32;
                     let mut cnt = 0u32;
                     if by > 0 {
-                        let r = (cy - 1) * self.hw + cx;
+                        let r = (cy - 1) * hw + cx;
                         for i in 0..bw_px {
-                            acc += half_y[r + i] as u32;
+                            acc += cur[r + i] as u32;
                         }
                         cnt += bw_px as u32;
                     }
                     if bx > 0 {
                         for j in 0..bh_px {
-                            acc += half_y[(cy + j) * self.hw + (cx - 1)] as u32;
+                            acc += cur[(cy + j) * hw + (cx - 1)] as u32;
                         }
                         cnt += bh_px as u32;
                     }
@@ -280,16 +291,16 @@ impl LookaheadQueue {
                 let mut sad_h = 0u32;
                 let mut sad_v = 0u32;
                 for j in 0..bh_px {
-                    let r = (cy + j) * self.hw + cx;
+                    let r = (cy + j) * hw + cx;
                     let left_p = if bx > 0 {
-                        half_y[(cy + j) * self.hw + (cx - 1)] as i32
+                        cur[(cy + j) * hw + (cx - 1)] as i32
                     } else {
                         dc_val
                     };
                     for i in 0..bw_px {
-                        let p = half_y[r + i] as i32;
+                        let p = cur[r + i] as i32;
                         let top_p = if by > 0 {
-                            half_y[(cy - 1) * self.hw + cx + i] as i32
+                            cur[(cy - 1) * hw + cx + i] as i32
                         } else {
                             dc_val
                         };
@@ -299,25 +310,19 @@ impl LookaheadQueue {
                     }
                 }
                 let ic = sad_dc.min(sad_h).min(sad_v).max(16);
-                intra_cost[idx] = ic;
+                total_intra += ic as u64;
+                if let Some(ref mut v) = out_intra {
+                    v[idx] = ic;
+                }
 
-                if self.has_prev_half {
+                if has_prev {
                     /* Fast coarse diamond ME vs previous half-res frame (range +/-16 half-pel = +/-32 full) */
                     let mut best_dx = 0i32;
                     let mut best_dy = 0i32;
-                    let mut best_sad = Self::half_sad_16x16(
-                        &half_y,
-                        &self.prev_half_y,
-                        self.hw,
-                        cx,
-                        cy,
-                        cx,
-                        cy,
-                        bw_px,
-                        bh_px,
-                    );
-                    let max_rx = (self.hw - bw_px) as i32;
-                    let max_ry = (self.hh - bh_px) as i32;
+                    let mut best_sad =
+                        Self::half_sad_16x16(cur, prev, hw, cx, cy, cx, cy, bw_px, bh_px);
+                    let max_rx = (hw - bw_px) as i32;
+                    let max_ry = (hh - bh_px) as i32;
                     for &step in &[8i32, 4, 2, 1] {
                         let c_dx = best_dx;
                         let c_dy = best_dy;
@@ -329,9 +334,9 @@ impl LookaheadQueue {
                             let adx = rx - cx as i32;
                             let ady = ry - cy as i32;
                             let s = Self::half_sad_16x16(
-                                &half_y,
-                                &self.prev_half_y,
-                                self.hw,
+                                cur,
+                                prev,
+                                hw,
                                 cx,
                                 cy,
                                 rx as usize,
@@ -346,30 +351,152 @@ impl LookaheadQueue {
                             }
                         }
                     }
-                    inter_cost[idx] = best_sad;
-                    mv_x[idx] = best_dx as i16;
-                    mv_y[idx] = best_dy as i16;
-                    sum_cost += best_sad.min(ic) as u64;
+                    let capped_inter = best_sad.min(ic);
+                    total_inter += capped_inter as u64;
+                    if best_sad >= ic {
+                        intra_win_cnt += 1;
+                    }
+                    if let Some(ref mut v) = out_inter {
+                        v[idx] = best_sad;
+                    }
+                    if let Some(ref mut v) = out_mvx {
+                        v[idx] = best_dx as i16;
+                    }
+                    if let Some(ref mut v) = out_mvy {
+                        v[idx] = best_dy as i16;
+                    }
                 } else {
-                    inter_cost[idx] = ic;
-                    sum_cost += ic as u64;
+                    total_inter += ic as u64;
+                    if let Some(ref mut v) = out_inter {
+                        v[idx] = ic;
+                    }
                 }
             }
         }
 
-        let frame_cplx = (sum_cost as f64) / (nb.max(1) as f64);
-        self.prev_half_y.copy_from_slice(&half_y);
+        let stats = ScenecutStats {
+            total_intra,
+            total_inter,
+            intra_win_cnt,
+            nb,
+            has_prev,
+        };
+        let frame_cplx = (total_inter as f64) / (nb.max(1) as f64);
+        std::mem::swap(&mut self.prev_half_y, &mut self.cur_half_y);
         self.has_prev_half = true;
+        (stats, frame_cplx)
+    }
+
+    #[inline]
+    fn analyze_scenecut_only(&mut self, src: &Avs3Pic) -> ScenecutStats {
+        self.analyze_frame(src, None, None, None, None).0
+    }
+}
+
+/// Half-resolution frame entry buffered in `LookaheadQueue` for CRF complexity
+/// estimation, scenecut detection, and backward Cutree temporal propagation.
+struct LookaheadFrame {
+    pic: Arc<Avs3Pic>,
+    poi: i32,
+    intra_cost: Vec<u32>,
+    inter_cost: Vec<u32>,
+    mv_x: Vec<i16>,
+    mv_y: Vec<i16>,
+    frame_cplx: f64,
+    sc_stats: ScenecutStats,
+    raw_scenecut: bool,
+    cutree_qp_off: Arc<Vec<i8>>,
+}
+
+struct LookaheadQueue {
+    depth: usize,
+    cutree_enable: bool,
+    sc_thresh: u32,
+    analyzer: HalfResAnalyzer,
+    queue: VecDeque<LookaheadFrame>,
+    prop_scratch: Vec<Vec<f64>>,
+}
+
+impl LookaheadQueue {
+    fn new(
+        depth: usize,
+        cutree_enable: bool,
+        sc_thresh: u32,
+        coded_w: usize,
+        coded_h: usize,
+    ) -> Self {
+        Self {
+            depth,
+            cutree_enable,
+            sc_thresh,
+            analyzer: HalfResAnalyzer::new(coded_w, coded_h, depth > 0),
+            queue: VecDeque::with_capacity(if depth > 0 { depth + 2 } else { 0 }),
+            prop_scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn bw(&self) -> usize {
+        self.analyzer.bw
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn push_frame(&mut self, src: &Avs3Pic, lcu_size: usize) {
+        let mut pic = Avs3Pic::new(src.width, src.height, lcu_size, src.bit_depth, false);
+        copy_pic_pixels(&mut pic, src);
+        pic.poi = src.poi;
+
+        let nb = self.analyzer.bw * self.analyzer.bh;
+        let mut intra_cost = vec![0u32; nb];
+        let mut inter_cost = vec![0u32; nb];
+        let mut mv_x = vec![0i16; nb];
+        let mut mv_y = vec![0i16; nb];
+
+        let (sc_stats, frame_cplx) = self.analyzer.analyze_frame(
+            &pic,
+            Some(&mut intra_cost),
+            Some(&mut inter_cost),
+            Some(&mut mv_x),
+            Some(&mut mv_y),
+        );
+
+        let raw_scenecut = if self.sc_thresh > 0
+            && sc_stats.has_prev
+            && sc_stats.nb > 0
+            && sc_stats.total_intra >= (sc_stats.nb as u64) * 64
+        {
+            let p_ratio = (sc_stats.total_inter as f64) / (sc_stats.total_intra.max(1) as f64);
+            let intra_frac = (sc_stats.intra_win_cnt as f64) / (sc_stats.nb as f64);
+            let thresh = (self.sc_thresh.min(100) as f64) * 0.01;
+            p_ratio > 1.0 - thresh * 0.6 && (intra_frac >= 0.45 || p_ratio > 0.90)
+        } else {
+            false
+        };
 
         self.queue.push_back(LookaheadFrame {
             pic: Arc::new(pic),
             poi: src.poi,
-            half_y,
             intra_cost,
             inter_cost,
             mv_x,
             mv_y,
             frame_cplx,
+            sc_stats,
+            raw_scenecut,
             cutree_qp_off: Arc::new(Vec::new()),
         });
     }
@@ -381,7 +508,9 @@ impl LookaheadQueue {
         if qlen == 0 {
             return None;
         }
-        let nb = self.bw * self.bh;
+        let bw = self.analyzer.bw;
+        let bh = self.analyzer.bh;
+        let nb = bw * bh;
 
         if self.cutree_enable && nb > 0 {
             while self.prop_scratch.len() < qlen {
@@ -394,12 +523,16 @@ impl LookaheadQueue {
                 self.prop_scratch[t].fill(0.0);
             }
 
-            /* Backward propagation along coarse half-res MVs from tail to head */
+            /* Backward propagation along coarse half-res MVs from tail to head
+             * (blocked across scene cuts so propagation never crosses scenes). */
             for t in (1..qlen).rev() {
                 let f = &self.queue[t];
-                for by in 0..self.bh {
-                    for bx in 0..self.bw {
-                        let idx = by * self.bw + bx;
+                if f.raw_scenecut {
+                    continue;
+                }
+                for by in 0..bh {
+                    for bx in 0..bw {
+                        let idx = by * bw + bx;
                         let intra = f.intra_cost[idx].max(16) as f64;
                         let inter = f.inter_cost[idx].min(f.intra_cost[idx]) as f64;
                         if inter >= intra * 0.98 {
@@ -411,14 +544,14 @@ impl LookaheadQueue {
                         /* Bilinear overlap onto up to 4 16x16 blocks in frame t-1 */
                         let rx = (bx as i32) * 16 + (f.mv_x[idx] as i32);
                         let ry = (by as i32) * 16 + (f.mv_y[idx] as i32);
-                        let rx_c = rx.clamp(0, ((self.bw as i32) - 1) * 16);
-                        let ry_c = ry.clamp(0, ((self.bh as i32) - 1) * 16);
+                        let rx_c = rx.clamp(0, ((bw as i32) - 1) * 16);
+                        let ry_c = ry.clamp(0, ((bh as i32) - 1) * 16);
                         let bx0 = (rx_c >> 4) as usize;
                         let by0 = (ry_c >> 4) as usize;
                         let ox = (rx_c & 15) as f64 / 16.0;
                         let oy = (ry_c & 15) as f64 / 16.0;
-                        let bx1 = (bx0 + 1).min(self.bw - 1);
-                        let by1 = (by0 + 1).min(self.bh - 1);
+                        let bx1 = (bx0 + 1).min(bw - 1);
+                        let by1 = (by0 + 1).min(bh - 1);
 
                         let w00 = (1.0 - ox) * (1.0 - oy);
                         let w10 = ox * (1.0 - oy);
@@ -426,10 +559,10 @@ impl LookaheadQueue {
                         let w11 = ox * oy;
 
                         let dst = &mut self.prop_scratch[t - 1];
-                        dst[by0 * self.bw + bx0] += amount * w00;
-                        dst[by0 * self.bw + bx1] += amount * w10;
-                        dst[by1 * self.bw + bx0] += amount * w01;
-                        dst[by1 * self.bw + bx1] += amount * w11;
+                        dst[by0 * bw + bx0] += amount * w00;
+                        dst[by0 * bw + bx1] += amount * w10;
+                        dst[by1 * bw + bx0] += amount * w01;
+                        dst[by1 * bw + bx1] += amount * w11;
                     }
                 }
             }
@@ -456,7 +589,6 @@ impl LookaheadQueue {
             }
         }
 
-        let _ = &self.queue.front().map(|f| f.half_y.len());
         self.queue.pop_front()
     }
 }
@@ -1242,6 +1374,8 @@ pub struct Avs3Encoder {
     core: EncCore,
     next_doi: i32,
     next_wave_id: u32,
+    has_ingested_first: bool,
+    last_keyframe_poi: i32,
     gop_buf: Vec<GopSlot>,
     gop_cnt: usize,
     ready_q: Vec<GopSlot>,
@@ -1249,6 +1383,7 @@ pub struct Avs3Encoder {
     ready_cnt: usize,
     fpp_cache: VecDeque<FppReadyFrame>,
     la_queue: LookaheadQueue,
+    sc_analyzer: Option<HalfResAnalyzer>,
 }
 
 /* =========================================================================
@@ -4932,6 +5067,54 @@ fn select_chroma_intra_mode(
     best_mode
 }
 
+/// All 62 EIPM angular modes ordered monotonically by true geometric prediction angle
+/// (from steep top-right through `VER=12`, diagonal `18`, `HOR=24`, to steep bottom-left `32`).
+const EIPM_ANG_ORDER: [u8; 62] = [
+    3, 34, 4, 35, 5, 36, 6, 37, 7, 38, 8, 39, 9, 40, 10, 41, 11, 42, 43, 12,
+    44, 45, 13, 46, 14, 47, 15, 48, 16, 49, 17, 50, 18, 51, 19, 52, 20, 53,
+    21, 54, 22, 55, 23, 56, 57, 24, 58, 59, 25, 60, 26, 61, 27, 62, 28, 63,
+    29, 64, 30, 65, 31, 32,
+];
+
+/// Compile-time inverse map from EIPM mode id (`0..66`) to index in [`EIPM_ANG_ORDER`] (`0..62`),
+/// or `-1` for non-angular modes (`INTRA_DC`, `INTRA_PLANE`, `INTRA_BI`, `INTRA_PCM`).
+const EIPM_ANG_POS: [i8; NUM_INTRA_MODES] = {
+    let mut pos = [-1i8; NUM_INTRA_MODES];
+    let mut i = 0usize;
+    while i < EIPM_ANG_ORDER.len() {
+        pos[EIPM_ANG_ORDER[i] as usize] = i as i8;
+        i += 1;
+    }
+    pos
+};
+
+#[inline(always)]
+fn rmd_insert_top<const N: usize>(
+    modes: &mut [u8; N],
+    costs: &mut [f64; N],
+    cnt: &mut usize,
+    cap: usize,
+    mode: u8,
+    cost: f64,
+) {
+    if *cnt < cap || cost < costs[*cnt - 1] {
+        let mut pos = if *cnt < cap {
+            let p = *cnt;
+            *cnt += 1;
+            p
+        } else {
+            cap - 1
+        };
+        modes[pos] = mode;
+        costs[pos] = cost;
+        while pos > 0 && costs[pos] < costs[pos - 1] {
+            costs.swap(pos, pos - 1);
+            modes.swap(pos, pos - 1);
+            pos -= 1;
+        }
+    }
+}
+
 /// Build deduplicated list of EIPM luma modes to test in Stage-1 RMD per preset.
 fn build_rmd_mode_list(
     max_rmd_modes: usize,
@@ -5058,50 +5241,213 @@ fn search_intra_cu(
     }
 
     if !rmd_cache_hit {
-        let mut rmd_modes = [0u8; NUM_INTRA_MODES];
-        let n_rmd = build_rmd_mode_list(fw.params.intra_rmd_modes, area_y, mpm, &mut rmd_modes);
+        let max_rmd_modes = fw.params.intra_rmd_modes;
         let fast_bits = fw.params.fast_rmd_bits;
+        let mode_cost_cache = if !fast_bits {
+            Some(IntraLumaModeCostCache::new(ae_rdo, sqh, mpm))
+        } else {
+            None
+        };
 
-        for &mode in &rmd_modes[..n_rmd] {
+        let mut score_mode = |mode: u8| -> f64 {
             pred_luma_with_ref(&luma_ref, mode, mipf, &mut scratch.pred_y[..area_y], w);
             let d = satd(orig_y, fw.orig_pic.stride_y, &scratch.pred_y[..area_y], w, w, h);
-
-            let bits = if fast_bits {
-                if mode == mpm[0] {
-                    1.5
-                } else if mode == mpm[1] {
-                    2.5
-                } else {
-                    6.0
+            let bits = match mode_cost_cache {
+                Some(ref cache) => cache.bits_q8(mode) as f64 * (1.0 / 256.0),
+                None => {
+                    if mode == mpm[0] {
+                        1.5
+                    } else if mode == mpm[1] {
+                        2.5
+                    } else {
+                        6.0
+                    }
                 }
-            } else {
-                ae_rdo.rdo_restore(&rdo_mark);
-                let b0 = ae_rdo.bits_q8();
-                cabac_encode_intra_luma_mode(ae_rdo, sqh, mode, mpm);
-                (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0)
             };
-            let cost = d as f64 + fw.lambda_sad * bits;
+            d as f64 + fw.lambda_sad * bits
+        };
 
-            if top_cnt < max_rmd || cost < top_costs[top_cnt - 1] {
-                let mut pos = if top_cnt < max_rmd {
-                    let p = top_cnt;
-                    top_cnt += 1;
-                    p
-                } else {
-                    max_rmd - 1
-                };
-                top_modes[pos] = mode;
-                top_costs[pos] = cost;
-                while pos > 0 && top_costs[pos] < top_costs[pos - 1] {
-                    top_costs.swap(pos, pos - 1);
-                    top_modes.swap(pos, pos - 1);
-                    pos -= 1;
+        if (20..65).contains(&max_rmd_modes) {
+            /* 5.1.3 Two-stage coarse-to-fine true-angle RMD (medium=25 / slow=33 / veryslow=49).
+             * Track top-3 angular candidates independently of DC/Plane/Bi so strong directional
+             * edges are always refined even when a planar/DC mode leads overall. */
+            const MAX_ANG_TOP: usize = 3;
+            let mut seen = [false; NUM_INTRA_MODES];
+            let mut best_ang_modes = [0u8; MAX_ANG_TOP];
+            let mut best_ang_costs = [1e30_f64; MAX_ANG_TOP];
+            let mut best_ang_cnt = 0usize;
+
+            let mut eval_cand = |mode: u8,
+                                 seen: &mut [bool; NUM_INTRA_MODES],
+                                 top_modes: &mut [u8; MAX_RMD_CAP],
+                                 top_costs: &mut [f64; MAX_RMD_CAP],
+                                 top_cnt: &mut usize,
+                                 best_ang_modes: &mut [u8; MAX_ANG_TOP],
+                                 best_ang_costs: &mut [f64; MAX_ANG_TOP],
+                                 best_ang_cnt: &mut usize| {
+                let idx = mode as usize;
+                if idx >= NUM_INTRA_MODES || mode == INTRA_PCM || seen[idx] {
+                    return;
                 }
-            }
-        }
+                seen[idx] = true;
+                let cost = score_mode(mode);
+                rmd_insert_top(top_modes, top_costs, top_cnt, max_rmd, mode, cost);
+                if EIPM_ANG_POS[idx] >= 0 {
+                    rmd_insert_top(
+                        best_ang_modes,
+                        best_ang_costs,
+                        best_ang_cnt,
+                        MAX_ANG_TOP,
+                        mode,
+                        cost,
+                    );
+                }
+            };
 
-        if !fast_bits {
-            ae_rdo.rdo_restore(&rdo_mark);
+            /* Stage 1A: non-angular + cardinal + MPMs + coarse true-angle grid */
+            for m in [INTRA_DC, INTRA_PLANE, INTRA_BI, INTRA_VER, INTRA_HOR, mpm[0], mpm[1]] {
+                eval_cand(
+                    m,
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+            }
+            let coarse_step = if max_rmd_modes >= 40 {
+                3usize
+            } else if max_rmd_modes >= 30 {
+                4usize
+            } else {
+                5usize
+            };
+            let mut ang_idx = 0usize;
+            while ang_idx < EIPM_ANG_ORDER.len() {
+                eval_cand(
+                    EIPM_ANG_ORDER[ang_idx],
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+                ang_idx += coarse_step;
+            }
+
+            /* Stage 1B: fine true-angle refinement around top angular seeds */
+            let mut refine_pass = |seed_cnt: usize,
+                                   seeds: [u8; MAX_ANG_TOP],
+                                   delta: isize,
+                                   seen: &mut [bool; NUM_INTRA_MODES],
+                                   top_modes: &mut [u8; MAX_RMD_CAP],
+                                   top_costs: &mut [f64; MAX_RMD_CAP],
+                                   top_cnt: &mut usize,
+                                   best_ang_modes: &mut [u8; MAX_ANG_TOP],
+                                   best_ang_costs: &mut [f64; MAX_ANG_TOP],
+                                   best_ang_cnt: &mut usize| {
+                for &seed in &seeds[..seed_cnt] {
+                    let p = EIPM_ANG_POS[seed as usize] as isize;
+                    if p < 0 {
+                        continue;
+                    }
+                    for d in [-delta, delta] {
+                        let np = p + d;
+                        if np >= 0 && (np as usize) < EIPM_ANG_ORDER.len() {
+                            eval_cand(
+                                EIPM_ANG_ORDER[np as usize],
+                                seen,
+                                top_modes,
+                                top_costs,
+                                top_cnt,
+                                best_ang_modes,
+                                best_ang_costs,
+                                best_ang_cnt,
+                            );
+                        }
+                    }
+                }
+            };
+
+            if max_rmd_modes >= 40 {
+                /* veryslow: ±1 around top 3 angular modes */
+                refine_pass(
+                    best_ang_cnt.min(3),
+                    best_ang_modes,
+                    1,
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+            } else if max_rmd_modes >= 30 {
+                /* slow: ±2 around top 2 angular modes, then ±1 around updated top 2 */
+                refine_pass(
+                    best_ang_cnt.min(2),
+                    best_ang_modes,
+                    2,
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+                refine_pass(
+                    best_ang_cnt.min(2),
+                    best_ang_modes,
+                    1,
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+            } else {
+                /* medium: ±2 around top 2 angular modes, then ±1 around updated top 1 */
+                refine_pass(
+                    best_ang_cnt.min(2),
+                    best_ang_modes,
+                    2,
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+                refine_pass(
+                    best_ang_cnt.min(1),
+                    best_ang_modes,
+                    1,
+                    &mut seen,
+                    &mut top_modes,
+                    &mut top_costs,
+                    &mut top_cnt,
+                    &mut best_ang_modes,
+                    &mut best_ang_costs,
+                    &mut best_ang_cnt,
+                );
+            }
+        } else {
+            /* Single-pass RMD for ultrafast..fast (<=17) and exhaustive placebo (>=65) */
+            let mut rmd_modes = [0u8; NUM_INTRA_MODES];
+            let n_rmd = build_rmd_mode_list(max_rmd_modes, area_y, mpm, &mut rmd_modes);
+            for &mode in &rmd_modes[..n_rmd] {
+                let cost = score_mode(mode);
+                rmd_insert_top(&mut top_modes, &mut top_costs, &mut top_cnt, max_rmd, mode, cost);
+            }
         }
 
         /* Ensure MPM[0] is always checked in Stage 2 when K >= 2 */
@@ -11541,6 +11887,7 @@ fn build_rpl_rab_hierarchical(
     leaf_tid: u8,
     max_refs_l0: usize,
     max_refs_l1: usize,
+    reorder_delay: i32,
     extra_keep_refs: &[(i32, i32)],
 ) -> (Rpl, Rpl, usize, usize) {
     let mut rpl0 = Rpl::default();
@@ -11548,7 +11895,9 @@ fn build_rpl_rab_hierarchical(
 
     let cap = dpb.max_dpb_size.saturating_sub(1).min(AVS3_MAX_REFS).max(1);
     let t0_cap = if cur_tid == 0 {
-        let reserve = if leaf_tid >= 3 && dpb.max_dpb_size >= 8 {
+        let reserve = if leaf_tid >= 4 && reorder_delay >= 8 {
+            10
+        } else if leaf_tid >= 3 && dpb.max_dpb_size >= 8 {
             6
         } else {
             5
@@ -11622,18 +11971,26 @@ fn build_rpl_rab_hierarchical(
         rpl.num_ref_pic += 1;
     };
 
-    /* Deterministic DPB-slot guard for tight max_dpb_size (< 10):
-     * pictures with `poi <= cur_doi - 5` are already output (output_reorder_delay = 4),
-     * so capping their count to `max_dpb_size - 5` guarantees zero DPB overflow while
-     * remaining 100% independent of `p.is_output` (0B ST == FPP MT exact). */
-    let extra_out_budget = if dpb.max_dpb_size < 10 {
+    /* Deterministic DPB-slot guard parameterized by `output_reorder_delay`:
+     * pictures with `poi <= cur_doi - (reorder_delay + 1)` are already output,
+     * so capping their count guarantees zero DPB overflow across GOP-4/8/16 and
+     * arbitrary dynamic Mini-GOPs while remaining 100% independent of `p.is_output`
+     * (0B ST == FPP MT exact). */
+    let unout_limit = reorder_delay + 1;
+    let extra_out_budget = if reorder_delay >= 8 {
+        if dpb.max_dpb_size < 16 {
+            dpb.max_dpb_size.saturating_sub(10)
+        } else {
+            AVS3_MAX_DPB_SIZE
+        }
+    } else if dpb.max_dpb_size < 10 {
         dpb.max_dpb_size.saturating_sub(5)
     } else {
         AVS3_MAX_DPB_SIZE
     };
     let mut used_out_dois: Vec<i32> = Vec::with_capacity(AVS3_MAX_DPB_SIZE);
     let mut try_allow_ref = |poi: i32, doi: i32, force_non_empty: bool| -> bool {
-        if poi > cur_doi - 5 {
+        if poi > cur_doi - unout_limit {
             return true;
         }
         if used_out_dois.contains(&doi) {
@@ -12127,6 +12484,23 @@ fn replay_single_patch_with_lf(
  * Single Frame Encoding Pipeline
  * ========================================================================= */
 
+#[inline]
+fn need_hpel_for_pic(
+    cfg: &Avs3Cfg,
+    pp: &PresetParams,
+    pic_type: PicType,
+    temporal_id: u8,
+    leaf_tid: u8,
+) -> bool {
+    if pp.me_subpel == MeSubpel::None || cfg.intra_period == 1 {
+        return false;
+    }
+    if pic_type == PicType::B && temporal_id >= leaf_tid {
+        return false;
+    }
+    true
+}
+
 impl EncCore {
     #[allow(clippy::too_many_arguments)]
     fn encode_frame<F: FnMut(usize, &[u8])>(
@@ -12173,46 +12547,21 @@ impl EncCore {
                 ph_raw.num_ref_active_minus1[1] = 0;
             }
             PicType::B => {
-                if leaf_tid < 255 {
-                    let (rpl0, rpl1, act0, act1) = build_rpl_rab_hierarchical(
-                        &self.dpb,
-                        doi,
-                        poi,
-                        temporal_id,
-                        leaf_tid,
-                        self.params.max_refs_l0,
-                        self.params.max_refs_l1,
-                        &[],
-                    );
-                    ph_raw.rpl[0] = rpl0;
-                    ph_raw.rpl[1] = rpl1;
-                    ph_raw.num_ref_active[0] = act0;
-                    ph_raw.num_ref_active[1] = act1;
-                } else {
-                    let dpb_cap = self.sqh.max_dpb_size.saturating_sub(1).max(1);
-                    let max_refs = self
-                        .params
-                        .max_refs_l0
-                        .max(self.params.max_refs_l1)
-                        .max(2)
-                        .min(dpb_cap)
-                        .min(4);
-                    let (rpl0, rpl1) = dpb_build_rpl_rab(&self.dpb, doi, poi, max_refs);
-                    ph_raw.rpl[0] = rpl0;
-                    ph_raw.rpl[1] = rpl1;
-                    ph_raw.num_ref_active[0] = self
-                        .params
-                        .max_refs_l0
-                        .max(1)
-                        .min(ph_raw.rpl[0].num_ref_pic)
-                        .max(1);
-                    ph_raw.num_ref_active[1] = self
-                        .params
-                        .max_refs_l1
-                        .max(1)
-                        .min(ph_raw.rpl[1].num_ref_pic)
-                        .max(1);
-                }
+                let (rpl0, rpl1, act0, act1) = build_rpl_rab_hierarchical(
+                    &self.dpb,
+                    doi,
+                    poi,
+                    temporal_id,
+                    leaf_tid,
+                    self.params.max_refs_l0,
+                    self.params.max_refs_l1,
+                    self.sqh.output_reorder_delay as i32,
+                    &[],
+                );
+                ph_raw.rpl[0] = rpl0;
+                ph_raw.rpl[1] = rpl1;
+                ph_raw.num_ref_active[0] = act0;
+                ph_raw.num_ref_active[1] = act1;
                 let def0 = self.sqh.num_ref_default_active_minus1[0] + 1;
                 let def1 = self.sqh.num_ref_default_active_minus1[1] + 1;
                 ph_raw.num_ref_active_override_flag =
@@ -12816,9 +13165,11 @@ impl EncCore {
             None
         };
 
-        /* Pad border margins for subsequent Inter MC and refresh 8-bit u8 shadow plane */
+        /* Pad border margins (also refreshes 8-bit y_buf_u8) and build Hpel cache if referenced */
         pic_pad_border(&mut rec_pic);
-        rec_pic.sync_y_u8();
+        if need_hpel_for_pic(&self.cfg, &self.params, ph.pic_type, ph.temporal_id, leaf_tid) {
+            build_pic_hpel_planes(&mut rec_pic);
+        }
 
         /* Insert reconstructed picture back into DPB */
         dpb_insert_pic(
@@ -12884,6 +13235,7 @@ impl EncCore {
         struct FppJobFrame {
             orig_pic: Arc<Avs3Pic>,
             ph: Arc<Avs3PicHdr>,
+            leaf_tid: u8,
             view_dpb: Arc<Dpb>,
             patch_hdrs: Vec<Avs3PatchHdr>,
             lambda_sse: f64,
@@ -12912,6 +13264,7 @@ impl EncCore {
                 f.leaf_tid,
                 self.params.max_refs_l0,
                 self.params.max_refs_l1,
+                self.sqh.output_reorder_delay as i32,
                 &peer_keep_refs,
             );
             ph.rpl[0] = rpl0;
@@ -12958,6 +13311,7 @@ impl EncCore {
             job_frames.push(FppJobFrame {
                 orig_pic: Arc::clone(&f.orig_pic),
                 ph: Arc::new(ph),
+                leaf_tid: f.leaf_tid,
                 view_dpb,
                 patch_hdrs,
                 lambda_sse,
@@ -13138,6 +13492,7 @@ impl EncCore {
                 raw_bs: Vec<u8>,
                 after_pic_hdr_len: usize,
                 patch_ranges: Vec<(usize, usize)>,
+                build_hpel: bool,
                 out_ready: Option<FppReadyFrame>,
             }
 
@@ -13156,13 +13511,21 @@ impl EncCore {
                     let e = fbs.byte_count();
                     pranges.push((s, e));
                 }
-                items.push(Mutex::new(PostDirectItem {
+                    let build_hpel = need_hpel_for_pic(
+                        &self.cfg,
+                        &self.params,
+                        ph.pic_type,
+                        ph.temporal_id,
+                        jf.leaf_tid,
+                    );
+                    items.push(Mutex::new(PostDirectItem {
                     rec_pic: rpic,
                     ph,
                     view_dpb: jf.view_dpb,
                     raw_bs: fbs.as_slice().to_vec(),
                     after_pic_hdr_len: after_hdr,
                     patch_ranges: pranges,
+                    build_hpel,
                     out_ready: None,
                 }));
             }
@@ -13181,6 +13544,7 @@ impl EncCore {
                         ref raw_bs,
                         after_pic_hdr_len,
                         ref mut patch_ranges,
+                        build_hpel,
                         ..
                     } = *it;
 
@@ -13196,7 +13560,9 @@ impl EncCore {
                     };
 
                     pic_pad_border(rec_pic);
-                    rec_pic.sync_y_u8();
+                    if build_hpel {
+                        build_pic_hpel_planes(rec_pic);
+                    }
 
                     let mut pkt_bytes =
                         Vec::with_capacity(raw_bs.len() + md5_bytes.as_ref().map_or(0, Vec::len));
@@ -13339,7 +13705,15 @@ impl EncCore {
                     None
                 };
                 pic_pad_border(&mut r_owned);
-                r_owned.sync_y_u8();
+                if need_hpel_for_pic(
+                    &self.cfg,
+                    &self.params,
+                    ph_arc.pic_type,
+                    ph_arc.temporal_id,
+                    jf.leaf_tid,
+                ) {
+                    build_pic_hpel_planes(&mut r_owned);
+                }
                 final_recs.push(r_owned);
                 final_phs.push(ph_arc);
                 final_patch_hdrs.push(jf.patch_hdrs);
@@ -13354,6 +13728,7 @@ impl EncCore {
                 view_dpb: Arc<Dpb>,
                 patch_hdrs: Vec<Avs3PatchHdr>,
                 lambda_sse: f64,
+                build_hpel: bool,
                 md5_bytes: Option<Vec<u8>>,
             }
 
@@ -13362,6 +13737,13 @@ impl EncCore {
                 .zip(rec_pics.into_iter())
                 .map(|(jf, rpic)| {
                     let ph = Arc::try_unwrap(jf.ph).ok().expect("unique ph");
+                    let build_hpel = need_hpel_for_pic(
+                        &self.cfg,
+                        &self.params,
+                        ph.pic_type,
+                        ph.temporal_id,
+                        jf.leaf_tid,
+                    );
                     Mutex::new(PostLfItem {
                         orig_pic: jf.orig_pic,
                         rec_pic: rpic,
@@ -13369,6 +13751,7 @@ impl EncCore {
                         view_dpb: jf.view_dpb,
                         patch_hdrs: jf.patch_hdrs,
                         lambda_sse: jf.lambda_sse,
+                        build_hpel,
                         md5_bytes: None,
                     })
                 })
@@ -13387,6 +13770,7 @@ impl EncCore {
                         ref mut ph,
                         ref view_dpb,
                         lambda_sse,
+                        build_hpel,
                         ref mut md5_bytes,
                         ..
                     } = *it;
@@ -13425,7 +13809,9 @@ impl EncCore {
                         *md5_bytes = Some(ubs.as_slice().to_vec());
                     }
                     pic_pad_border(rec_pic);
-                    rec_pic.sync_y_u8();
+                    if build_hpel {
+                        build_pic_hpel_planes(rec_pic);
+                    }
                 }),
             );
 
@@ -13617,12 +14003,27 @@ impl Avs3Encoder {
             cfg.lookahead.min(40)
         };
         let eff_cutree = cfg.cutree && eff_la_depth > 0 && cfg.cudqp_enable;
+        let eff_sc_thresh = if cfg.intra_period == 1 || cfg.intra_refresh {
+            0
+        } else {
+            cfg.scenecut_thresh
+        };
         let la_queue = LookaheadQueue::new(
             eff_la_depth,
             eff_cutree,
+            eff_sc_thresh,
             sqh.pic_width_in_luma,
             sqh.pic_height_in_luma,
         );
+        let sc_analyzer = if eff_la_depth == 0 && eff_sc_thresh > 0 {
+            Some(HalfResAnalyzer::new(
+                sqh.pic_width_in_luma,
+                sqh.pic_height_in_luma,
+                true,
+            ))
+        } else {
+            None
+        };
 
         let num_slots = if sqh.low_delay != 0 { 1 } else { MAX_GOP_BUF };
         let gop_buf = (0..num_slots)
@@ -13638,7 +14039,7 @@ impl Avs3Encoder {
         let ready_q = if sqh.low_delay != 0 {
             Vec::new()
         } else {
-            (0..num_slots)
+            (0..MAX_READY_Q)
                 .map(|_| {
                     GopSlot::new(
                         sqh.horizontal_size as usize,
@@ -13677,6 +14078,8 @@ impl Avs3Encoder {
             },
             next_doi: 0,
             next_wave_id: 1,
+            has_ingested_first: false,
+            last_keyframe_poi: 0,
             gop_buf,
             gop_cnt: 0,
             ready_q,
@@ -13684,6 +14087,7 @@ impl Avs3Encoder {
             ready_cnt: 0,
             fpp_cache: VecDeque::new(),
             la_queue,
+            sc_analyzer,
         })
     }
 
@@ -13709,7 +14113,7 @@ impl Avs3Encoder {
         wave_id: u32,
         leaf_tid: u8,
     ) {
-        let pos = (self.ready_head + self.ready_cnt) % MAX_GOP_BUF;
+        let pos = (self.ready_head + self.ready_cnt) % MAX_READY_Q;
         let dst = &mut self.ready_q[pos];
         let src = &mut self.gop_buf[gop_idx];
 
@@ -13723,40 +14127,139 @@ impl Avs3Encoder {
         dst.qp_offset = qp_offset;
         dst.wave_id = wave_id;
         dst.leaf_tid = leaf_tid;
+        dst.force_keyframe = false;
         dst.lookahead_cplx = src.lookahead_cplx;
         self.ready_cnt += 1;
     }
 
-    fn schedule_gop_buffer(&mut self) {
+    fn emit_dyadic(
+        lo: usize,
+        hi: usize,
+        tid: u8,
+        leaf_tid: u8,
+        out: &mut Vec<(usize, u8, i32)>,
+    ) {
+        if lo > hi {
+            return;
+        }
+        if lo == hi {
+            let qpo = (leaf_tid as i32 + 1).min(5);
+            out.push((lo, leaf_tid, qpo));
+            return;
+        }
+        let mid = (lo + hi) / 2;
+        let cur_tid = tid.min(leaf_tid - 1);
+        let qpo = (cur_tid as i32 + 1).min(4);
+        out.push((mid, cur_tid, qpo));
+        if mid > lo {
+            Self::emit_dyadic(lo, mid - 1, cur_tid + 1, leaf_tid, out);
+        }
+        if mid < hi {
+            Self::emit_dyadic(mid + 1, hi, cur_tid + 1, leaf_tid, out);
+        }
+    }
+
+    fn schedule_gop_buffer(&mut self, force_no_internal_i: bool) {
         let n = self.gop_cnt;
         if n == 0 {
             return;
         }
         let ip = self.core.cfg.intra_period;
+        let sc_thresh = if self.core.cfg.intra_period == 1 || self.core.cfg.intra_refresh {
+            0
+        } else {
+            self.core.cfg.scenecut_thresh
+        };
+        let dyn_gop = self.core.cfg.dynamic_gop;
 
-        if n == 4 {
-            /* Hierarchical GOP-4 coding order: [3 (T0), 1 (T1), {0 (T2), 2 (T2)} wave] */
-            const ORD4: [usize; 4] = [3, 1, 0, 2];
-            const TID4: [u8; 4] = [0, 1, 2, 2];
-            const QPO4: [i32; 4] = [1, 2, 3, 3];
-            let mut pts = [PicType::B; 4];
-            for i in 0..4 {
-                let p_poi = self.gop_buf[ORD4[i]].poi;
-                if ip > 0 && (p_poi % ip) == 0 {
-                    pts[i] = PicType::I;
-                }
+        let is_internal_i = |gop_buf: &[GopSlot], gi: usize| -> bool {
+            if force_no_internal_i {
+                return false;
             }
-            let leaf_wave = if pts[2] == PicType::B && pts[3] == PicType::B {
-                self.alloc_wave_id()
+            if sc_thresh == 0 {
+                ip > 0 && (gop_buf[gi].poi % ip) == 0
+            } else if dyn_gop {
+                false
             } else {
-                0
-            };
-            let wids = [0, 0, leaf_wave, leaf_wave];
-            for i in 0..4 {
-                let gi = ORD4[i];
-                let pt = pts[i];
-                let qpo = if pt == PicType::I { 0 } else { QPO4[i] };
-                self.enqueue_ready_from_gop(gi, pt, TID4[i], qpo, wids[i], 2);
+                gop_buf[gi].force_keyframe
+            }
+        };
+
+        if n == 16 {
+            if self.core.sqh.max_dpb_size >= 11 && self.core.sqh.output_reorder_delay >= 8 {
+                /* Level-order Hierarchical GOP-16 (2-way -> 4-way -> 8-way lossless FPP):
+                 * [15(T0), 7(T1), {3,11}(T2), {1,5,9,13}(T3), {0,2,4,6,8,10,12,14}(T4)] */
+                const ORD16: [usize; 16] =
+                    [15, 7, 3, 11, 1, 5, 9, 13, 0, 2, 4, 6, 8, 10, 12, 14];
+                const TID16: [u8; 16] = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+                const QPO16: [i32; 16] = [1, 2, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5];
+                let mut pts = [PicType::B; 16];
+                for i in 0..16 {
+                    if is_internal_i(&self.gop_buf, ORD16[i]) {
+                        pts[i] = PicType::I;
+                    }
+                }
+                let w2 = if pts[2] == PicType::B && pts[3] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let w3 = if pts[4..8].iter().all(|&p| p == PicType::B) {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let w4 = if pts[8..16].iter().all(|&p| p == PicType::B) {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let wids = [0, 0, w2, w2, w3, w3, w3, w3, w4, w4, w4, w4, w4, w4, w4, w4];
+                for i in 0..16 {
+                    let gi = ORD16[i];
+                    let pt = pts[i];
+                    let qpo = if pt == PicType::I { 0 } else { QPO16[i] };
+                    self.enqueue_ready_from_gop(gi, pt, TID16[i], qpo, wids[i], 4);
+                }
+            } else {
+                /* Tight-DPB subtree-divided GOP-16 (max(doi - poi) <= 4, four 2-way leaf waves) */
+                const ORD16_SM: [usize; 16] =
+                    [15, 7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10, 13, 12, 14];
+                const TID16_SM: [u8; 16] = [0, 1, 2, 3, 4, 4, 3, 4, 4, 2, 3, 4, 4, 3, 4, 4];
+                const QPO16_SM: [i32; 16] = [1, 2, 3, 4, 5, 5, 4, 5, 5, 3, 4, 5, 5, 4, 5, 5];
+                let mut pts = [PicType::B; 16];
+                for i in 0..16 {
+                    if is_internal_i(&self.gop_buf, ORD16_SM[i]) {
+                        pts[i] = PicType::I;
+                    }
+                }
+                let w0 = if pts[4] == PicType::B && pts[5] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let w1 = if pts[7] == PicType::B && pts[8] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let w2 = if pts[11] == PicType::B && pts[12] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let w3 = if pts[14] == PicType::B && pts[15] == PicType::B {
+                    self.alloc_wave_id()
+                } else {
+                    0
+                };
+                let wids = [0, 0, 0, 0, w0, w0, 0, w1, w1, 0, 0, w2, w2, 0, w3, w3];
+                for i in 0..16 {
+                    let gi = ORD16_SM[i];
+                    let pt = pts[i];
+                    let qpo = if pt == PicType::I { 0 } else { QPO16_SM[i] };
+                    self.enqueue_ready_from_gop(gi, pt, TID16_SM[i], qpo, wids[i], 4);
+                }
             }
         } else if n == 8 {
             if self.core.sqh.max_dpb_size >= 8 {
@@ -13766,8 +14269,7 @@ impl Avs3Encoder {
                 const QPO8: [i32; 8] = [1, 2, 3, 3, 4, 4, 4, 4];
                 let mut pts = [PicType::B; 8];
                 for i in 0..8 {
-                    let p_poi = self.gop_buf[ORD8[i]].poi;
-                    if ip > 0 && (p_poi % ip) == 0 {
+                    if is_internal_i(&self.gop_buf, ORD8[i]) {
                         pts[i] = PicType::I;
                     }
                 }
@@ -13776,11 +14278,7 @@ impl Avs3Encoder {
                 } else {
                     0
                 };
-                let w3 = if pts[4] == PicType::B
-                    && pts[5] == PicType::B
-                    && pts[6] == PicType::B
-                    && pts[7] == PicType::B
-                {
+                let w3 = if pts[4..8].iter().all(|&p| p == PicType::B) {
                     self.alloc_wave_id()
                 } else {
                     0
@@ -13799,8 +14297,7 @@ impl Avs3Encoder {
                 const QPO8_SM: [i32; 8] = [1, 2, 3, 4, 4, 3, 4, 4];
                 let mut pts = [PicType::B; 8];
                 for i in 0..8 {
-                    let p_poi = self.gop_buf[ORD8_SM[i]].poi;
-                    if ip > 0 && (p_poi % ip) == 0 {
+                    if is_internal_i(&self.gop_buf, ORD8_SM[i]) {
                         pts[i] = PicType::I;
                     }
                 }
@@ -13822,35 +14319,197 @@ impl Avs3Encoder {
                     self.enqueue_ready_from_gop(gi, pt, TID8_SM[i], qpo, wids[i], 3);
                 }
             }
-        } else {
-            /* Partial trailing GOP: encode last frame first as anchor, then remaining in display order */
-            let last = n - 1;
-            let last_poi = self.gop_buf[last].poi;
-            let lpt = if ip > 0 && (last_poi % ip) == 0 {
+        } else if n == 4 {
+            /* Hierarchical GOP-4 coding order: [3 (T0), 1 (T1), {0 (T2), 2 (T2)} wave] */
+            const ORD4: [usize; 4] = [3, 1, 0, 2];
+            const TID4: [u8; 4] = [0, 1, 2, 2];
+            const QPO4: [i32; 4] = [1, 2, 3, 3];
+            let mut pts = [PicType::B; 4];
+            for i in 0..4 {
+                if is_internal_i(&self.gop_buf, ORD4[i]) {
+                    pts[i] = PicType::I;
+                }
+            }
+            let leaf_wave = if pts[2] == PicType::B && pts[3] == PicType::B {
+                self.alloc_wave_id()
+            } else {
+                0
+            };
+            let wids = [0, 0, leaf_wave, leaf_wave];
+            for i in 0..4 {
+                let gi = ORD4[i];
+                let pt = pts[i];
+                let qpo = if pt == PicType::I { 0 } else { QPO4[i] };
+                self.enqueue_ready_from_gop(gi, pt, TID4[i], qpo, wids[i], 2);
+            }
+        } else if n == 1 {
+            let pt = if is_internal_i(&self.gop_buf, 0) {
                 PicType::I
             } else {
                 PicType::B
             };
-            self.enqueue_ready_from_gop(last, lpt, 0, if lpt == PicType::I { 0 } else { 1 }, 0, 255);
-            for i in 0..last {
-                let p_poi = self.gop_buf[i].poi;
-                let pt = if ip > 0 && (p_poi % ip) == 0 {
+            self.enqueue_ready_from_gop(0, pt, 0, if pt == PicType::I { 0 } else { 1 }, 0, 255);
+        } else if n == 2 {
+            let p1 = if is_internal_i(&self.gop_buf, 1) {
+                PicType::I
+            } else {
+                PicType::B
+            };
+            let p0 = if is_internal_i(&self.gop_buf, 0) {
+                PicType::I
+            } else {
+                PicType::B
+            };
+            self.enqueue_ready_from_gop(1, p1, 0, if p1 == PicType::I { 0 } else { 1 }, 0, 1);
+            self.enqueue_ready_from_gop(0, p0, 1, if p0 == PicType::I { 0 } else { 2 }, 0, 1);
+        } else if n == 3 {
+            for &(gi, tid, qpo) in &[(2usize, 0u8, 1i32), (1, 1, 2), (0, 2, 3)] {
+                let pt = if is_internal_i(&self.gop_buf, gi) {
+                    PicType::I
+                } else {
+                    PicType::B
+                };
+                self.enqueue_ready_from_gop(gi, pt, tid, if pt == PicType::I { 0 } else { qpo }, 0, 2);
+            }
+        } else {
+            /* Dynamic / trailing hierarchical dyadic Mini-GOP for n in {5..=7, 9..=15}:
+             * anchor (n - 1) first as T0, then left-first DFS bisection over [0..=n-2]
+             * guaranteeing max(doi - poi) <= 4 and strict tid < child_tid. */
+            let leaf_tid: u8 = if n >= 9 { 4 } else { 3 };
+            let last = n - 1;
+            let lpt = if is_internal_i(&self.gop_buf, last) {
+                PicType::I
+            } else {
+                PicType::B
+            };
+            self.enqueue_ready_from_gop(
+                last,
+                lpt,
+                0,
+                if lpt == PicType::I { 0 } else { 1 },
+                0,
+                leaf_tid,
+            );
+            let mut seq: Vec<(usize, u8, i32)> = Vec::with_capacity(n - 1);
+            Self::emit_dyadic(0, n - 2, 1, leaf_tid, &mut seq);
+            for (gi, tid, qpo) in seq {
+                let pt = if is_internal_i(&self.gop_buf, gi) {
                     PicType::I
                 } else {
                     PicType::B
                 };
                 self.enqueue_ready_from_gop(
-                    i,
+                    gi,
                     pt,
-                    1,
-                    if pt == PicType::I { 0 } else { 2 },
+                    tid,
+                    if pt == PicType::I { 0 } else { qpo },
                     0,
-                    255,
+                    leaf_tid,
                 );
             }
         }
 
         self.gop_cnt = 0;
+    }
+
+    fn ingest_rab_frame(
+        &mut self,
+        la_frame: Option<LookaheadFrame>,
+        direct_pic: Option<&Avs3Pic>,
+        gop_size: usize,
+    ) {
+        if !self.has_ingested_first {
+            let pos = (self.ready_head + self.ready_cnt) % MAX_READY_Q;
+            let poi = if let Some(mut lf) = la_frame {
+                let dst = &mut self.ready_q[pos];
+                std::mem::swap(&mut dst.pic, &mut lf.pic);
+                dst.poi = lf.poi;
+                dst.lookahead_cplx = Some(lf.frame_cplx);
+                dst.cutree_qp_off = lf.cutree_qp_off;
+                lf.poi
+            } else if let Some(pic) = direct_pic {
+                let dst = &mut self.ready_q[pos];
+                copy_pic_pixels(Arc::get_mut(&mut dst.pic).expect("unique ready_q pic"), pic);
+                dst.poi = pic.poi;
+                dst.lookahead_cplx = None;
+                Arc::get_mut(&mut dst.cutree_qp_off)
+                    .expect("unique cutree_qp_off")
+                    .clear();
+                if let Some(ref mut an) = self.sc_analyzer {
+                    let _ = an.analyze_scenecut_only(&dst.pic);
+                }
+                pic.poi
+            } else {
+                return;
+            };
+            let dst = &mut self.ready_q[pos];
+            dst.temporal_id = 0;
+            dst.pic_type = PicType::I;
+            dst.qp_offset = 0;
+            dst.wave_id = 0;
+            dst.leaf_tid = 255;
+            dst.force_keyframe = false;
+            self.ready_cnt += 1;
+            self.has_ingested_first = true;
+            self.last_keyframe_poi = poi;
+            return;
+        }
+
+        let cur_idx = self.gop_cnt;
+        let (poi, sc_stats) = if let Some(mut lf) = la_frame {
+            let slot = &mut self.gop_buf[cur_idx];
+            std::mem::swap(&mut slot.pic, &mut lf.pic);
+            slot.poi = lf.poi;
+            slot.lookahead_cplx = Some(lf.frame_cplx);
+            slot.cutree_qp_off = lf.cutree_qp_off;
+            slot.force_keyframe = false;
+            (lf.poi, lf.sc_stats)
+        } else if let Some(pic) = direct_pic {
+            let slot = &mut self.gop_buf[cur_idx];
+            copy_pic_pixels(Arc::get_mut(&mut slot.pic).expect("unique gop_buf pic"), pic);
+            slot.poi = pic.poi;
+            slot.lookahead_cplx = None;
+            Arc::get_mut(&mut slot.cutree_qp_off)
+                .expect("unique cutree_qp_off")
+                .clear();
+            slot.force_keyframe = false;
+            let st = if let Some(ref mut an) = self.sc_analyzer {
+                an.analyze_scenecut_only(&slot.pic)
+            } else {
+                ScenecutStats::default()
+            };
+            (pic.poi, st)
+        } else {
+            return;
+        };
+
+        let ip = self.core.cfg.intra_period;
+        let sc_thresh = if self.core.cfg.intra_period == 1 || self.core.cfg.intra_refresh {
+            0
+        } else {
+            self.core.cfg.scenecut_thresh
+        };
+        let dist = poi - self.last_keyframe_poi;
+        let is_periodic = ip == 1 || (ip > 1 && dist >= ip);
+        let is_sc = !is_periodic && eval_scenecut(sc_stats, dist, ip, sc_thresh);
+
+        if self.core.cfg.dynamic_gop && (is_sc || (sc_thresh > 0 && is_periodic)) {
+            if self.gop_cnt > 0 {
+                self.schedule_gop_buffer(true);
+            }
+            self.enqueue_ready_from_gop(cur_idx, PicType::I, 0, 0, 0, 255);
+            self.last_keyframe_poi = poi;
+        } else {
+            let is_kf = sc_thresh > 0 && (is_sc || is_periodic);
+            self.gop_buf[cur_idx].force_keyframe = is_kf;
+            if is_kf {
+                self.last_keyframe_poi = poi;
+            }
+            self.gop_cnt += 1;
+            if self.gop_cnt >= gop_size {
+                self.schedule_gop_buffer(false);
+            }
+        }
     }
 
     /// Encode one input picture (or pass `None` to flush reordered RA-B frames),
@@ -13880,38 +14539,63 @@ impl Avs3Encoder {
                 (None, in_pic)
             };
 
-            let (poi, la_cplx, cutree_opt): (i32, Option<f64>, Option<&Arc<Vec<i8>>>) =
-                if let Some(ref mut lf) = la_frame_opt {
-                    std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
-                    let ct = if lf.cutree_qp_off.is_empty() {
-                        None
-                    } else {
-                        Some(&lf.cutree_qp_off)
-                    };
-                    (lf.poi, Some(lf.frame_cplx), ct)
-                } else if let Some(pic) = direct_pic_opt {
-                    copy_pic_pixels(
-                        Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
-                        pic,
-                    );
-                    (pic.poi, None, None)
+            let (poi, la_cplx, cutree_opt, sc_stats): (
+                i32,
+                Option<f64>,
+                Option<&Arc<Vec<i8>>>,
+                ScenecutStats,
+            ) = if let Some(ref mut lf) = la_frame_opt {
+                std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
+                let ct = if lf.cutree_qp_off.is_empty() {
+                    None
                 } else {
-                    return Ok(None);
+                    Some(&lf.cutree_qp_off)
                 };
+                (lf.poi, Some(lf.frame_cplx), ct, lf.sc_stats)
+            } else if let Some(pic) = direct_pic_opt {
+                copy_pic_pixels(
+                    Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
+                    pic,
+                );
+                let st = if let Some(ref mut an) = self.sc_analyzer {
+                    an.analyze_scenecut_only(&self.gop_buf[0].pic)
+                } else {
+                    ScenecutStats::default()
+                };
+                (pic.poi, None, None, st)
+            } else {
+                return Ok(None);
+            };
 
             let doi = self.next_doi;
             self.next_doi += 1;
             let ip = self.core.cfg.intra_period;
+            let sc_thresh = if ip == 1 || self.core.cfg.intra_refresh {
+                0
+            } else {
+                self.core.cfg.scenecut_thresh
+            };
+            let dist = poi - self.last_keyframe_poi;
             let pt = if doi == 0 {
                 PicType::I
             } else if self.core.cfg.intra_refresh {
                 /* Periodic Intra Refresh: Frame 0 is I, all subsequent frames are P with rolling intra column */
                 PicType::P
-            } else if ip == 1 || (ip > 1 && (poi % ip) == 0) {
-                PicType::I
             } else {
-                PicType::P
+                let periodic_i = if sc_thresh == 0 {
+                    ip == 1 || (ip > 1 && (poi % ip) == 0)
+                } else {
+                    ip == 1 || (ip > 1 && dist >= ip)
+                };
+                if periodic_i || eval_scenecut(sc_stats, dist, ip, sc_thresh) {
+                    PicType::I
+                } else {
+                    PicType::P
+                }
             };
+            if pt == PicType::I {
+                self.last_keyframe_poi = poi;
+            }
             let qp = self.core.cfg.qp + if pt == PicType::P { 1 } else { 0 };
             let stat = self.core.encode_frame(
                 &self.gop_buf[0].pic,
@@ -13923,17 +14607,18 @@ impl Avs3Encoder {
                 qp,
                 la_cplx,
                 cutree_opt,
-                self.la_queue.bw,
+                self.la_queue.bw(),
                 out_buf,
                 on_patch,
             )?;
             return Ok(Some(stat));
         }
 
-        /* RA-B Reordering Path (with optional LookaheadQueue prefix + Lossless FPP waves) */
+        /* RA-B Reordering Path (with optional LookaheadQueue prefix + Scenecut Dynamic Mini-GOP + Lossless FPP waves) */
         let gop_size = match self.core.cfg.gop_size {
             4 => 4usize,
             8 => 8usize,
+            16 => 16usize,
             _ => 4usize,
         };
 
@@ -13942,139 +14627,27 @@ impl Avs3Encoder {
             if let Some(pic) = in_pic {
                 self.la_queue.push_frame(pic, self.core.sqh.lcu_size);
                 if self.la_queue.len() > self.la_queue.depth {
-                    if let Some(mut lf) = self.la_queue.pop_analyzed() {
-                        if self.next_doi == 0
-                            && self.gop_cnt == 0
-                            && self.ready_cnt == 0
-                            && self.fpp_cache.is_empty()
-                        {
-                            std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
-                            let doi = self.next_doi;
-                            self.next_doi += 1;
-                            let qp = self.core.cfg.qp;
-                            let ct = if lf.cutree_qp_off.is_empty() {
-                                None
-                            } else {
-                                Some(&lf.cutree_qp_off)
-                            };
-                            let stat = self.core.encode_frame(
-                                &self.gop_buf[0].pic,
-                                PicType::I,
-                                doi,
-                                lf.poi,
-                                0,
-                                255,
-                                qp,
-                                Some(lf.frame_cplx),
-                                ct,
-                                self.la_queue.bw,
-                                out_buf,
-                                on_patch,
-                            )?;
-                            return Ok(Some(stat));
-                        }
-                        let slot = &mut self.gop_buf[self.gop_cnt];
-                        std::mem::swap(&mut slot.pic, &mut lf.pic);
-                        slot.poi = lf.poi;
-                        slot.lookahead_cplx = Some(lf.frame_cplx);
-                        slot.cutree_qp_off = lf.cutree_qp_off;
-                        self.gop_cnt += 1;
-                        if self.gop_cnt >= gop_size {
-                            self.schedule_gop_buffer();
-                        }
+                    if let Some(lf) = self.la_queue.pop_analyzed() {
+                        self.ingest_rab_frame(Some(lf), None, gop_size);
                     }
                 }
             } else if self.fpp_cache.is_empty() && self.ready_cnt == 0 {
-                /* Flush: drain remaining la_queue frames into gop_buf, then schedule */
-                while self.gop_cnt < gop_size && !self.la_queue.is_empty() {
-                    if let Some(mut lf) = self.la_queue.pop_analyzed() {
-                        if self.next_doi == 0 && self.gop_cnt == 0 {
-                            std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
-                            let doi = self.next_doi;
-                            self.next_doi += 1;
-                            let qp = self.core.cfg.qp;
-                            let ct = if lf.cutree_qp_off.is_empty() {
-                                None
-                            } else {
-                                Some(&lf.cutree_qp_off)
-                            };
-                            let stat = self.core.encode_frame(
-                                &self.gop_buf[0].pic,
-                                PicType::I,
-                                doi,
-                                lf.poi,
-                                0,
-                                255,
-                                qp,
-                                Some(lf.frame_cplx),
-                                ct,
-                                self.la_queue.bw,
-                                out_buf,
-                                on_patch,
-                            )?;
-                            return Ok(Some(stat));
-                        }
-                        let slot = &mut self.gop_buf[self.gop_cnt];
-                        std::mem::swap(&mut slot.pic, &mut lf.pic);
-                        slot.poi = lf.poi;
-                        slot.lookahead_cplx = Some(lf.frame_cplx);
-                        slot.cutree_qp_off = lf.cutree_qp_off;
-                        self.gop_cnt += 1;
+                /* Flush: drain la_queue until at least one scheduled batch enters ready_q,
+                 * avoiding dropped frames or queue overflow on trailing scenecuts. */
+                while self.ready_cnt == 0 && !self.la_queue.is_empty() {
+                    if let Some(lf) = self.la_queue.pop_analyzed() {
+                        self.ingest_rab_frame(Some(lf), None, gop_size);
                     }
                 }
-                if self.gop_cnt > 0 {
-                    self.schedule_gop_buffer();
+                if self.ready_cnt == 0 && self.gop_cnt > 0 {
+                    self.schedule_gop_buffer(false);
                 }
             }
         } else if let Some(pic) = in_pic {
-            if self.next_doi == 0
-                && self.gop_cnt == 0
-                && self.ready_cnt == 0
-                && self.fpp_cache.is_empty()
-            {
-                /* Frame 0: encode immediately as I-frame */
-                copy_pic_pixels(
-                    Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
-                    pic,
-                );
-                let doi = self.next_doi;
-                self.next_doi += 1;
-                let qp = self.core.cfg.qp;
-                let stat = self.core.encode_frame(
-                    &self.gop_buf[0].pic,
-                    PicType::I,
-                    doi,
-                    pic.poi,
-                    0,
-                    255,
-                    qp,
-                    None,
-                    None,
-                    0,
-                    out_buf,
-                    on_patch,
-                )?;
-                return Ok(Some(stat));
-            }
-
-            /* Buffer incoming frame into current GOP */
-            copy_pic_pixels(
-                Arc::get_mut(&mut self.gop_buf[self.gop_cnt].pic).expect("unique gop_buf pic"),
-                pic,
-            );
-            self.gop_buf[self.gop_cnt].poi = pic.poi;
-            self.gop_buf[self.gop_cnt].lookahead_cplx = None;
-            Arc::get_mut(&mut self.gop_buf[self.gop_cnt].cutree_qp_off)
-                .expect("unique cutree_qp_off")
-                .clear();
-            self.gop_cnt += 1;
-
-            if self.gop_cnt >= gop_size {
-                self.schedule_gop_buffer();
-            }
+            self.ingest_rab_frame(None, Some(pic), gop_size);
         } else if self.fpp_cache.is_empty() && self.ready_cnt == 0 && self.gop_cnt > 0 {
             /* Flush: schedule any partial trailing GOP */
-            self.schedule_gop_buffer();
+            self.schedule_gop_buffer(false);
         }
 
         /* Step 2: Emit next already-encoded FPP wave frame in strict DOI order */
@@ -14098,7 +14671,7 @@ impl Avs3Encoder {
             if w_id != 0 {
                 let mut wave_len = 0usize;
                 while wave_len < self.ready_cnt {
-                    let pos = (self.ready_head + wave_len) % MAX_GOP_BUF;
+                    let pos = (self.ready_head + wave_len) % MAX_READY_Q;
                     let s = &self.ready_q[pos];
                     if s.wave_id == w_id && s.pic_type == PicType::B {
                         wave_len += 1;
@@ -14129,11 +14702,11 @@ impl Avs3Encoder {
                             lookahead_cplx: slot.lookahead_cplx,
                             cutree_qp_off: ct,
                         });
-                        self.ready_head = (self.ready_head + 1) % MAX_GOP_BUF;
+                        self.ready_head = (self.ready_head + 1) % MAX_READY_Q;
                         self.ready_cnt -= 1;
                     }
                     let mut ready_frames =
-                        self.core.encode_fpp_wave(&wave_inputs, self.la_queue.bw)?;
+                        self.core.encode_fpp_wave(&wave_inputs, self.la_queue.bw())?;
                     drop(wave_inputs);
                     let mut it = ready_frames.drain(..);
                     let first = it.next().expect("non-empty FPP wave");
@@ -14167,11 +14740,11 @@ impl Avs3Encoder {
             qp,
             slot.lookahead_cplx,
             ct,
-            self.la_queue.bw,
+            self.la_queue.bw(),
             out_buf,
             on_patch,
         )?;
-        self.ready_head = (self.ready_head + 1) % MAX_GOP_BUF;
+        self.ready_head = (self.ready_head + 1) % MAX_READY_Q;
         self.ready_cnt -= 1;
         Ok(Some(stat))
     }
@@ -14718,16 +15291,25 @@ mod tests {
             pic
         };
 
-        for &(gop_size, low_delay) in &[(1i32, true), (4i32, false), (8i32, false)] {
-            for &n_frames in &[1usize, 2, 4, 5, 6, 9, 10] {
+        let cases: &[(i32, bool, usize, &[usize])] = &[
+            (1, true, 0, &[1, 2, 4, 5, 6, 9, 10]),
+            (4, false, 0, &[1, 2, 4, 5, 6, 9, 10]),
+            (8, false, 0, &[1, 2, 4, 5, 6, 9, 10]),
+            (16, false, 0, &[1, 5, 16, 17, 25, 33]),
+            (16, false, 8, &[1, 5, 16, 17, 25, 33]),
+        ];
+
+        for &(gop_size, low_delay, max_dpb, frame_counts) in cases {
+            for &n_frames in frame_counts {
                 let mut cfg = Avs3Cfg::default();
                 cfg.width = 64;
                 cfg.height = 64;
                 cfg.lcu_size = 64;
                 apply_preset_to_cfg(&mut cfg, Preset::Ultrafast, Tune::Default);
-                cfg.intra_period = 32;
+                cfg.intra_period = 64;
                 cfg.gop_size = gop_size;
                 cfg.low_delay = low_delay;
+                cfg.max_dpb_size = max_dpb;
                 cfg.crf = Some(28.0);
                 cfg.cutree = true;
                 cfg.lookahead = 8;
@@ -14735,6 +15317,13 @@ mod tests {
                 cfg.threads = 1;
 
                 let mut enc = Avs3Encoder::new(&cfg).expect("create lookahead flush enc");
+                if gop_size == 16 && !low_delay {
+                    if max_dpb == 8 {
+                        assert_eq!(enc.sqh().output_reorder_delay, 4);
+                    } else {
+                        assert_eq!(enc.sqh().output_reorder_delay, 8);
+                    }
+                }
                 let mut out = Vec::new();
                 let mut coded = 0usize;
                 let mut recon_pois = Vec::new();
@@ -14765,12 +15354,12 @@ mod tests {
 
                 assert_eq!(
                     coded, n_frames,
-                    "encoded frame count mismatch for gop={gop_size} low_delay={low_delay} N={n_frames}"
+                    "encoded frame count mismatch for gop={gop_size} dpb={max_dpb} low_delay={low_delay} N={n_frames}"
                 );
                 let expected_pois: Vec<i32> = (0..n_frames as i32).collect();
                 assert_eq!(
                     recon_pois, expected_pois,
-                    "recon POI sequence mismatch for gop={gop_size} low_delay={low_delay} N={n_frames}"
+                    "recon POI sequence mismatch for gop={gop_size} dpb={max_dpb} low_delay={low_delay} N={n_frames}"
                 );
             }
         }
@@ -16845,5 +17434,297 @@ mod tests {
         let (zu2, zur2) = run_evs(8, Preset::ZlUltrafast, false, 2, 2, true);
         assert_eq!(zu1, zu2, "EVS zl-ultrafast MT vs ST bitstream mismatch");
         assert_eq!(zur1, zur2, "EVS zl-ultrafast MT vs ST recon mismatch");
+    }
+
+    #[test]
+    fn test_513_eipm_ang_order_bijection_and_intra_rmd_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        /* 1. Verify EIPM_ANG_ORDER <-> EIPM_ANG_POS is an exact 62-mode bijection,
+         * and all 4 non-angular modes (DC, PLANE, BI, PCM) map to -1. */
+        assert_eq!(EIPM_ANG_ORDER.len(), 62);
+        assert_eq!(EIPM_ANG_POS[INTRA_DC as usize], -1);
+        assert_eq!(EIPM_ANG_POS[INTRA_PLANE as usize], -1);
+        assert_eq!(EIPM_ANG_POS[INTRA_BI as usize], -1);
+        assert_eq!(EIPM_ANG_POS[INTRA_PCM as usize], -1);
+
+        let mut seen = [false; NUM_INTRA_MODES];
+        for (i, &m) in EIPM_ANG_ORDER.iter().enumerate() {
+            let idx = m as usize;
+            assert!(idx < NUM_INTRA_MODES, "mode {m} out of range");
+            assert!(
+                m != INTRA_DC && m != INTRA_PLANE && m != INTRA_BI && m != INTRA_PCM,
+                "non-angular mode {m} found in EIPM_ANG_ORDER"
+            );
+            assert!(!seen[idx], "duplicate angular mode {m} in EIPM_ANG_ORDER");
+            seen[idx] = true;
+            assert_eq!(
+                EIPM_ANG_POS[idx], i as i8,
+                "EIPM_ANG_POS[{m}] inverse mismatch"
+            );
+        }
+        for m in 0..NUM_INTRA_MODES {
+            let mu8 = m as u8;
+            let is_non_ang =
+                mu8 == INTRA_DC || mu8 == INTRA_PLANE || mu8 == INTRA_BI || mu8 == INTRA_PCM;
+            if is_non_ang {
+                assert!(!seen[m]);
+                assert_eq!(EIPM_ANG_POS[m], -1);
+            } else {
+                assert!(seen[m], "missing angular mode {m} in EIPM_ANG_ORDER");
+                let p = EIPM_ANG_POS[m];
+                assert!((0..62).contains(&p));
+                assert_eq!(EIPM_ANG_ORDER[p as usize], mu8);
+            }
+        }
+
+        /* 2. Verify 0B SIMD==scalar and ST==MT parity on medium/slow/veryslow AI
+         * (exercises all 3 coarse-to-fine RMD tiers + IntraLumaModeCostCache). */
+        let run_ai = |preset: Preset, threads: usize, simd: bool| -> Vec<u8> {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 64;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, preset, Tune::Default);
+            cfg.qp = 30;
+            cfg.intra_period = 1;
+            cfg.gop_size = 1;
+            cfg.low_delay = true;
+            cfg.lookahead = 0;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.1.3 AI enc");
+            let mut pic = make_pattern_pic(128, 64, 8, 7);
+            pic.poi = 0;
+            let mut out = Vec::new();
+            let st = enc.encode(Some(&pic), &mut out).unwrap().unwrap();
+            assert!(st.has_pkt && !out.is_empty());
+            set_simd_enabled(true);
+            out
+        };
+
+        for preset in [Preset::Medium, Preset::Slow, Preset::Veryslow] {
+            let b_st = run_ai(preset, 1, true);
+            let b_mt = run_ai(preset, 2, true);
+            let b_sc = run_ai(preset, 1, false);
+            assert_eq!(b_st, b_mt, "5.1.3 {preset:?} AI MT vs ST mismatch");
+            assert_eq!(b_st, b_sc, "5.1.3 {preset:?} AI SIMD vs scalar mismatch");
+        }
+    }
+
+    #[test]
+    fn test_521_scenecut_dynamic_minigop_and_gop16_fpp_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        /* 24-frame two-scene synthetic sequence with an abrupt scene cut at frame 11:
+         * - Scene A (0..11): bright textured horizontal/diagonal bands drifting smoothly (+2, +1)
+         * - Scene B (11..24): dark high-contrast vertical/checkerboard pattern drifting (-2, +1) */
+        let make_two_scene_frame = |t: usize| -> Avs3Pic {
+            let w = 128usize;
+            let h = 128usize;
+            let mut pic = Avs3Pic::new(w, h, 64, 8, false);
+            if t < 11 {
+                let dx = t * 2;
+                let dy = t;
+                for y in 0..h {
+                    let row = pic.y_row_mut(y as isize);
+                    let sy = (y + dy) & 127;
+                    for x in 0..w {
+                        let sx = (x + dx) & 127;
+                        let band = if (sy / 16) % 2 == 0 { 195i32 } else { 145i32 };
+                        let tex = (((sx * 3 + sy * 2) & 31) as i32) - 16;
+                        let box_pat = if ((sx + 8) / 32 + sy / 32) % 2 == 0 { 22 } else { -22 };
+                        row[x] = (band + tex + box_pat).clamp(16, 240) as Pel;
+                    }
+                }
+                for y in 0..(h >> 1) {
+                    pic.u_row_mut(y as isize)[..(w >> 1)].fill(112);
+                    pic.v_row_mut(y as isize)[..(w >> 1)].fill(148);
+                }
+            } else {
+                let k = t - 11;
+                let dx = (128 - (k * 2) % 128) % 128;
+                let dy = k;
+                for y in 0..h {
+                    let row = pic.y_row_mut(y as isize);
+                    let sy = (y + dy) & 127;
+                    for x in 0..w {
+                        let sx = (x + dx) & 127;
+                        let stripe = if (sx / 8) % 2 == 0 { 36i32 } else { 112i32 };
+                        let chk = if ((sx / 16) ^ (sy / 16)) & 1 != 0 { 30 } else { -18 };
+                        let wave = (((sx * 5) ^ (sy * 7)) & 31) as i32;
+                        row[x] = (stripe + chk + wave).clamp(16, 235) as Pel;
+                    }
+                }
+                for y in 0..(h >> 1) {
+                    pic.u_row_mut(y as isize)[..(w >> 1)].fill(152);
+                    pic.v_row_mut(y as isize)[..(w >> 1)].fill(104);
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        let run_seq = |n_frames: usize,
+                       gop_size: i32,
+                       low_delay: bool,
+                       sc_thresh: u32,
+                       dynamic_gop: bool,
+                       lookahead: usize,
+                       threads: usize,
+                       simd: bool,
+                       use_two_scene: bool|
+         -> (Vec<u8>, Vec<Pel>, Vec<i32>, Vec<i32>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 128;
+            cfg.height = 128;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Veryfast, Tune::Default);
+            cfg.qp = 28;
+            cfg.intra_period = 60;
+            cfg.gop_size = gop_size;
+            cfg.low_delay = low_delay;
+            cfg.scenecut_thresh = sc_thresh;
+            cfg.dynamic_gop = dynamic_gop;
+            cfg.lookahead = lookahead;
+            cfg.cutree = lookahead > 0;
+            cfg.cudqp_enable = lookahead > 0;
+            cfg.dbf_enable = true;
+            cfg.esao_enable = false;
+            cfg.alf_enable = false;
+            cfg.ccsao_enable = false;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 1;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.2.1 enc");
+            let mut out = Vec::new();
+            let mut bs = Vec::new();
+            let mut recons = Vec::new();
+            let mut recon_pois = Vec::new();
+            let mut i_pois = Vec::new();
+
+            let mut collect = |e: &mut Avs3Encoder, force: bool| {
+                while let Some(rec) = e.pop_recon(force) {
+                    recon_pois.push(rec.poi);
+                    for y in 0..rec.height {
+                        recons.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            };
+
+            for t in 0..n_frames {
+                let p = if use_two_scene {
+                    make_two_scene_frame(t)
+                } else {
+                    let mut mp = make_pattern_pic(128, 128, 8, t * 4 + 1);
+                    mp.poi = t as i32;
+                    mp
+                };
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    assert!(st.has_pkt && !out.is_empty());
+                    bs.extend_from_slice(&out);
+                    if st.pic_type == PicType::I {
+                        i_pois.push(st.poi);
+                    }
+                }
+                collect(&mut enc, false);
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => {
+                        bs.extend_from_slice(&out);
+                        if st.pic_type == PicType::I {
+                            i_pois.push(st.poi);
+                        }
+                    }
+                    _ => break,
+                }
+                collect(&mut enc, false);
+            }
+            collect(&mut enc, true);
+            set_simd_enabled(true);
+            (bs, recons, recon_pois, i_pois)
+        };
+
+        let expected_24: Vec<i32> = (0..24).collect();
+
+        /* 1. Scenecut detection & dynamic Mini-GOP on RA-B (GOP-8 & GOP-16) and LD-P (LA=0 & LA=8) */
+        for &(gop_size, low_delay, la) in &[
+            (8i32, false, 8usize),
+            (16i32, false, 8usize),
+            (1i32, true, 0usize),
+            (1i32, true, 8usize),
+        ] {
+            let (bs_off, _, pois_off, i_off) =
+                run_seq(24, gop_size, low_delay, 0, true, la, 1, true, true);
+            let (bs_on, _, pois_on, i_on) =
+                run_seq(24, gop_size, low_delay, 40, true, la, 1, true, true);
+            assert_eq!(pois_off, expected_24);
+            assert_eq!(pois_on, expected_24);
+            assert_eq!(
+                i_off,
+                vec![0],
+                "scenecut=0 should only emit frame 0 as I (gop={gop_size}, ld={low_delay}, la={la})"
+            );
+            assert_eq!(
+                i_on,
+                vec![0, 11],
+                "scenecut=40 must insert I-frame precisely at poi=11 (gop={gop_size}, ld={low_delay}, la={la})"
+            );
+            assert!(
+                bs_on.len() < bs_off.len(),
+                "scenecut=40 ({} B) should reduce total bytes vs scenecut=0 ({} B) on gop={gop_size}, ld={low_delay}, la={la}",
+                bs_on.len(),
+                bs_off.len()
+            );
+        }
+
+        /* 2a. Full GOP-16 (8-way FPP wave) 0B parity: 1T vs 4T vs 8T and SIMD vs scalar */
+        let (g16_t1, g16_r1, g16_p1, _) =
+            run_seq(17, 16, false, 0, false, 0, 1, true, false);
+        let (g16_t4, g16_r4, g16_p4, _) =
+            run_seq(17, 16, false, 0, false, 0, 4, true, false);
+        let (g16_t8, g16_r8, g16_p8, _) =
+            run_seq(17, 16, false, 0, false, 0, 8, true, false);
+        let (g16_sc, g16_rs, _, _) =
+            run_seq(17, 16, false, 0, false, 0, 1, false, false);
+        let expected_17: Vec<i32> = (0..17).collect();
+        assert_eq!(g16_p1, expected_17);
+        assert_eq!(g16_p4, expected_17);
+        assert_eq!(g16_p8, expected_17);
+        assert_eq!(g16_t1, g16_t4, "GOP-16 FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(g16_r1, g16_r4, "GOP-16 FPP 4T vs 1T recon mismatch");
+        assert_eq!(g16_t1, g16_t8, "GOP-16 8-way FPP 8T vs 1T bitstream mismatch");
+        assert_eq!(g16_r1, g16_r8, "GOP-16 8-way FPP 8T vs 1T recon mismatch");
+        assert_eq!(g16_t1, g16_sc, "GOP-16 SIMD vs scalar bitstream mismatch");
+        assert_eq!(g16_r1, g16_rs, "GOP-16 SIMD vs scalar recon mismatch");
+
+        /* 2b. Scenecut + Dynamic Mini-GOP + Cutree 0B parity: 1T vs 4T vs 8T and SIMD vs scalar */
+        let (sc_t1, sc_r1, _, sc_i1) =
+            run_seq(24, 16, false, 40, true, 8, 1, true, true);
+        let (sc_t4, sc_r4, _, sc_i4) =
+            run_seq(24, 16, false, 40, true, 8, 4, true, true);
+        let (sc_t8, sc_r8, _, sc_i8) =
+            run_seq(24, 16, false, 40, true, 8, 8, true, true);
+        let (sc_s0, sc_rs, _, sc_is) =
+            run_seq(24, 16, false, 40, true, 8, 1, false, true);
+        assert_eq!(sc_i1, vec![0, 11]);
+        assert_eq!(sc_i4, vec![0, 11]);
+        assert_eq!(sc_i8, vec![0, 11]);
+        assert_eq!(sc_is, vec![0, 11]);
+        assert_eq!(sc_t1, sc_t4, "Scenecut+DynGOP 4T vs 1T bitstream mismatch");
+        assert_eq!(sc_r1, sc_r4, "Scenecut+DynGOP 4T vs 1T recon mismatch");
+        assert_eq!(sc_t1, sc_t8, "Scenecut+DynGOP 8T vs 1T bitstream mismatch");
+        assert_eq!(sc_r1, sc_r8, "Scenecut+DynGOP 8T vs 1T recon mismatch");
+        assert_eq!(sc_t1, sc_s0, "Scenecut+DynGOP SIMD vs scalar bitstream mismatch");
+        assert_eq!(sc_r1, sc_rs, "Scenecut+DynGOP SIMD vs scalar recon mismatch");
     }
 }

@@ -132,10 +132,7 @@ pub const CTX_ISC_STR_LEN_PREFIX: usize = 425; // 3:   425..427
  * Normative MAEC Constants (Section 8.3.2.1 & 8.3.3.3.5)
  * ========================================================================= */
 
-const MAEC_BASE_WIN: usize = 5;
-const MAEC_DIFF_WIN0: usize = 1;
-const MAEC_DIFF_WIN1: usize = 1;
-
+#[cfg(test)]
 const CWR2LGS: [u16; 10] = [427, 427, 427, 197, 95, 46, 23, 12, 6, 3];
 
 /// Precomputed `-log2(1 - 2^(-lgPmps/256)) * 256` for RDO Q8 bit estimation.
@@ -228,14 +225,12 @@ impl MaecCtx {
         (self.0 >> 21) as u8
     }
 
-    /// Dual-window combined Q8 MPS bit-cost (`1..=256`).
+    /// Dual-window combined Q8 MPS bit-cost (`1..=255`).
     #[inline(always)]
     pub const fn lg_pmps_q8(self) -> usize {
         let s = (((self.0 & 0x3FF) + ((self.0 >> 10) & 0x3FF) + 1) >> 3) as usize;
         if s == 0 {
             1
-        } else if s > 256 {
-            256
         } else {
             s
         }
@@ -470,6 +465,23 @@ impl MaecEncoder {
         self.undo_log.len()
     }
 
+    /// Batch-snapshot contiguous contexts `base..base + len` onto the RDO undo trail
+    /// when `undo_depth > 0` (amortizes per-bin undo push for multi-bin SRCC blocks).
+    #[inline]
+    pub fn push_undo_range(&mut self, base: usize, len: usize) {
+        debug_assert!(base + len <= NUM_CTX);
+        if self.undo_depth > 0 {
+            self.undo_log.reserve(len);
+            let slice = &self.ctx[base..base + len];
+            for (i, &old) in slice.iter().enumerate() {
+                self.undo_log.push(MaecUndoEntry {
+                    ctx_idx: (base + i) as u16,
+                    old,
+                });
+            }
+        }
+    }
+
     /// Query accumulated fractional bits in Q8 fixed-point (1.0 bit = 256).
     #[inline]
     pub fn bits_q8(&self) -> u32 {
@@ -491,7 +503,7 @@ impl MaecEncoder {
         let ctx = self.ctx[ctx_idx];
         let lg_pmps = ctx.lg_pmps_q8();
         let mps_cost = lg_pmps as u32;
-        let lps_cost = LPS_BITS_Q8[lg_pmps] as u32;
+        let lps_cost = LPS_BITS_Q8[lg_pmps & 0xFF] as u32;
         if b == ctx.mps() {
             mps_cost
         } else {
@@ -507,7 +519,7 @@ impl MaecEncoder {
         let ctx = self.ctx[ctx_idx];
         let lg_pmps = ctx.lg_pmps_q8();
         let mps_cost = lg_pmps as u32;
-        let lps_cost = LPS_BITS_Q8[lg_pmps] as u32;
+        let lps_cost = LPS_BITS_Q8[lg_pmps & 0xFF] as u32;
         if ctx.mps() == 0 {
             (mps_cost, lps_cost)
         } else {
@@ -523,7 +535,7 @@ impl MaecEncoder {
         for (dst, &ctx) in out.iter_mut().zip(src.iter()) {
             let lg_pmps = ctx.lg_pmps_q8();
             let mps_cost = lg_pmps as u32;
-            let lps_cost = LPS_BITS_Q8[lg_pmps] as u32;
+            let lps_cost = LPS_BITS_Q8[lg_pmps & 0xFF] as u32;
             *dst = if ctx.mps() == 0 {
                 (mps_cost, lps_cost)
             } else {
@@ -537,21 +549,44 @@ impl MaecEncoder {
      * ===================================================================== */
 
     /// Context-coded bin (Section 8.3.3.3.2 + 8.3.3.3.5).
-    #[inline]
+    /// Hot RDO path executes branchless `maec_rdo_bin_step` inline; real arithmetic coder is cold.
+    #[inline(always)]
     pub fn encode_bin(&mut self, bin_val: u32, ctx_idx: usize) {
         debug_assert!(ctx_idx < NUM_CTX);
-        let b = u8::from(bin_val != 0);
-        let ctx = self.ctx[ctx_idx];
+        let b = u32::from(bin_val != 0);
+        let old = self.ctx[ctx_idx];
         if self.undo_depth > 0 {
             self.undo_log.push(MaecUndoEntry {
                 ctx_idx: ctx_idx as u16,
-                old: ctx,
+                old,
             });
         }
-        let pred_mps = ctx.mps();
-        let lg_pmps = ctx.lg_pmps_q8() as u32;
-        self.encode_prob(b, pred_mps, lg_pmps);
-        update_ctx(
+        if self.is_rdo {
+            self.frac_bits_q8 += maec_rdo_bin_step(
+                &mut self.ctx[ctx_idx],
+                b,
+                self.counter_thr1,
+                self.counter_thr2,
+            );
+        } else {
+            self.encode_bin_real(ctx_idx, b as u8, old);
+        }
+    }
+
+    /// Specialized RDO-only context-coded bin (skips `is_rdo` check).
+    #[inline(always)]
+    pub fn encode_bin_rdo(&mut self, bin_val: u32, ctx_idx: usize) {
+        debug_assert!(self.is_rdo);
+        debug_assert!(ctx_idx < NUM_CTX);
+        let b = u32::from(bin_val != 0);
+        if self.undo_depth > 0 {
+            let old = self.ctx[ctx_idx];
+            self.undo_log.push(MaecUndoEntry {
+                ctx_idx: ctx_idx as u16,
+                old,
+            });
+        }
+        self.frac_bits_q8 += maec_rdo_bin_step(
             &mut self.ctx[ctx_idx],
             b,
             self.counter_thr1,
@@ -559,15 +594,28 @@ impl MaecEncoder {
         );
     }
 
+    #[cold]
+    #[inline(never)]
+    fn encode_bin_real(&mut self, ctx_idx: usize, b: u8, old: MaecCtx) {
+        let pred_mps = old.mps();
+        let lg_pmps = old.lg_pmps_q8() as u32;
+        self.encode_prob(b, pred_mps, lg_pmps);
+        self.ctx[ctx_idx] = update_ctx_val(old, b as u32, self.counter_thr1, self.counter_thr2);
+    }
+
     /// Equal-probability bypass bin (Section 8.3.3.3.4: lgPmps = 1024 >> 2 = 256, mps = 0).
     /// Specialized algebraic simplification of `encode_prob(b, 0, 256)`: since `r_t1 <= 255 < 256`,
     /// `s_flag` is always `true`, `r_t2 == r_t1`, `r_t1` is invariant, and no LPS renorm loop runs.
-    #[inline]
+    #[inline(always)]
     pub fn encode_ep(&mut self, bin_val: u32) {
         self.frac_bits_q8 += 256;
-        if self.is_rdo {
-            return;
+        if !self.is_rdo {
+            self.encode_ep_real(bin_val);
         }
+    }
+
+    #[inline(always)]
+    fn encode_ep_bit_only(&mut self, bin_val: u32) {
         self.shift_out_1();
         if bin_val != 0 {
             self.low += 256 + (self.r_t1 as u32);
@@ -578,15 +626,26 @@ impl MaecEncoder {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn encode_ep_real(&mut self, bin_val: u32) {
+        self.encode_ep_bit_only(bin_val);
+    }
+
     /// Write `nbits` MSB-first bypass bins.
-    #[inline]
+    #[inline(always)]
     pub fn encode_ep_bins(&mut self, val: u32, nbits: u32) {
-        if self.is_rdo {
-            self.frac_bits_q8 += nbits << 8;
-            return;
+        self.frac_bits_q8 += nbits << 8;
+        if !self.is_rdo {
+            self.encode_ep_bins_real(val, nbits);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn encode_ep_bins_real(&mut self, val: u32, nbits: u32) {
         for i in (0..nbits).rev() {
-            self.encode_ep((val >> i) & 1);
+            self.encode_ep_bit_only((val >> i) & 1);
         }
     }
 
@@ -716,61 +775,129 @@ const fn thresholds_for(pic_type: PicType) -> (u8, u8) {
     }
 }
 
-/// Normative MAEC dual-window probability update (Section 8.3.3.3.5).
-/// Preserves M1 verified fix: when `long_update == true`, flip shared `mps`
-/// whenever either window crosses 1023 (`p0 > 1023 || p1 > 1023`).
-#[inline]
-fn update_ctx(ctx: &mut MaecCtx, bin_val: u8, thr1: u8, thr2: u8) {
-    const A: usize = MAEC_BASE_WIN - MAEC_DIFF_WIN0; // 4
-    const B: usize = MAEC_BASE_WIN + MAEC_DIFF_WIN1; // 6
+/// Branchless normative MAEC dual-window probability update (Section 8.3.3.3.5).
+/// Uses compile-time constants (`A=4, B=6, CWR2LGS[3]=197, CWR2LGS[4]=95, CWR2LGS[6]=23`)
+/// and CMOV selection; preserves M1 verified fix (`p0 > 1023 || p1 > 1023` flips `mps`).
+#[inline(always)]
+pub fn update_ctx_val(old: MaecCtx, bin_val: u32, thr1: u8, thr2: u8) -> MaecCtx {
+    let raw = old.0;
+    let p0 = raw & 0x3FF;
+    let p1 = (raw >> 10) & 0x3FF;
+    let mps = (raw >> 20) & 1;
+    let cycno = raw >> 21;
 
-    let raw = ctx.0;
-    let p0_old = raw & 0x3FF;
-    let p1_old = (raw >> 10) & 0x3FF;
-    let mut mps = ((raw >> 20) & 1) as u8;
-    let mut cycno = (raw >> 21) as u8;
+    let b = u32::from(bin_val != 0);
+    let is_mps = b == mps;
+    let thr1_u32 = thr1 as u32;
+    let thr2_u32 = thr2 as u32;
+    let short_cwr = cycno < thr1_u32;
+    let long_update = cycno >= thr2_u32;
 
-    let cwr = if cycno < thr1 { A - 1 } else { A };
-    let long_update = cycno >= thr2;
-
-    if bin_val != mps {
-        if cycno < thr2 {
-            cycno += 1;
-        } else {
-            cycno = thr2;
-        }
-    } else if cycno == 0 {
-        cycno = 1;
-    }
-
-    let (p0_new, p1_new) = if bin_val == mps {
-        let p0_n = p0_old - (p0_old >> cwr) - (p0_old >> (cwr + 2));
-        let p1_n = if long_update {
-            p1_old - (p1_old >> B) - (p1_old >> (B + 2))
-        } else {
-            p0_n
-        };
-        (p0_n, p1_n)
+    let p0_mps = if short_cwr {
+        p0 - (p0 >> 3) - (p0 >> 5)
     } else {
-        let mut p0 = p0_old + (CWR2LGS[cwr] as u32);
-        let mut p1 = if long_update {
-            p1_old + (CWR2LGS[B] as u32)
-        } else {
-            p0
-        };
-        if p0 > 1023 || p1 > 1023 {
-            mps ^= 1;
-        }
-        if p0 > 1023 {
-            p0 = 2047 - p0;
-        }
-        if p1 > 1023 {
-            p1 = 2047 - p1;
-        }
-        (p0, p1)
+        p0 - (p0 >> 4) - (p0 >> 6)
+    };
+    let p1_mps = if long_update {
+        p1 - (p1 >> 6) - (p1 >> 8)
+    } else {
+        p0_mps
     };
 
-    ctx.0 = p0_new | (p1_new << 10) | ((mps as u32) << 20) | ((cycno as u32) << 21);
+    let lgs0 = if short_cwr { 197u32 } else { 95u32 };
+    let p0_lps_raw = p0 + lgs0;
+    let p1_lps_raw = if long_update { p1 + 23 } else { p0_lps_raw };
+    let flip = (p0_lps_raw > 1023) | (p1_lps_raw > 1023);
+    let p0_lps = if p0_lps_raw > 1023 {
+        2047 - p0_lps_raw
+    } else {
+        p0_lps_raw
+    };
+    let p1_lps = if p1_lps_raw > 1023 {
+        2047 - p1_lps_raw
+    } else {
+        p1_lps_raw
+    };
+
+    let p0_new = if is_mps { p0_mps } else { p0_lps };
+    let p1_new = if is_mps { p1_mps } else { p1_lps };
+    let mps_new = mps ^ u32::from(!is_mps & flip);
+    let cycno_new = if is_mps {
+        if cycno == 0 { 1 } else { cycno }
+    } else if cycno < thr2_u32 {
+        cycno + 1
+    } else {
+        thr2_u32
+    };
+
+    MaecCtx(p0_new | (p1_new << 10) | (mps_new << 20) | (cycno_new << 21))
+}
+
+/// Branchless fused RDO bin cost + dual-window context update (single `ctx.0` unpack).
+#[inline(always)]
+pub fn maec_rdo_bin_step(ctx: &mut MaecCtx, bin_val: u32, thr1: u8, thr2: u8) -> u32 {
+    let raw = ctx.0;
+    let p0 = raw & 0x3FF;
+    let p1 = (raw >> 10) & 0x3FF;
+    let mps = (raw >> 20) & 1;
+    let cycno = raw >> 21;
+
+    let b = u32::from(bin_val != 0);
+    let is_mps = b == mps;
+    let lg_pmps = ((p0 + p1 + 1) >> 3).max(1);
+    let lps_cost = LPS_BITS_Q8[(lg_pmps as usize) & 0xFF] as u32;
+    let cost = if is_mps { lg_pmps } else { lps_cost };
+
+    let thr1_u32 = thr1 as u32;
+    let thr2_u32 = thr2 as u32;
+    let short_cwr = cycno < thr1_u32;
+    let long_update = cycno >= thr2_u32;
+
+    let p0_mps = if short_cwr {
+        p0 - (p0 >> 3) - (p0 >> 5)
+    } else {
+        p0 - (p0 >> 4) - (p0 >> 6)
+    };
+    let p1_mps = if long_update {
+        p1 - (p1 >> 6) - (p1 >> 8)
+    } else {
+        p0_mps
+    };
+
+    let lgs0 = if short_cwr { 197u32 } else { 95u32 };
+    let p0_lps_raw = p0 + lgs0;
+    let p1_lps_raw = if long_update { p1 + 23 } else { p0_lps_raw };
+    let flip = (p0_lps_raw > 1023) | (p1_lps_raw > 1023);
+    let p0_lps = if p0_lps_raw > 1023 {
+        2047 - p0_lps_raw
+    } else {
+        p0_lps_raw
+    };
+    let p1_lps = if p1_lps_raw > 1023 {
+        2047 - p1_lps_raw
+    } else {
+        p1_lps_raw
+    };
+
+    let p0_new = if is_mps { p0_mps } else { p0_lps };
+    let p1_new = if is_mps { p1_mps } else { p1_lps };
+    let mps_new = mps ^ u32::from(!is_mps & flip);
+    let cycno_new = if is_mps {
+        if cycno == 0 { 1 } else { cycno }
+    } else if cycno < thr2_u32 {
+        cycno + 1
+    } else {
+        thr2_u32
+    };
+
+    ctx.0 = p0_new | (p1_new << 10) | (mps_new << 20) | (cycno_new << 21);
+    cost
+}
+
+#[cfg(test)]
+#[inline]
+fn update_ctx(ctx: &mut MaecCtx, bin_val: u8, thr1: u8, thr2: u8) {
+    *ctx = update_ctx_val(*ctx, bin_val as u32, thr1, thr2);
 }
 
 /* =========================================================================
@@ -1342,5 +1469,160 @@ mod tests {
         assert_eq!(ae_undo.rdo_undo_len(), 0);
         assert_eq!(ae_undo.ctx, ae_snap.ctx);
         assert_eq!(ae_undo.bits_q8(), ae_snap.bits_q8());
+    }
+
+    #[test]
+    fn test_511_branchless_maec_step_and_push_undo_range_exact() {
+        // 1. Exhaustive comparison of branchless maec_rdo_bin_step & update_ctx_val against
+        //    literal normative dual-window reference across all thresholds, cycno, mps, bin, and
+        //    dense p0/p1 boundary values.
+        let p_vals: [u16; 13] = [
+            0, 1, 6, 7, 511, 826, 827, 928, 929, 1000, 1001, 1022, 1023,
+        ];
+        for &(thr1, thr2) in &[(0u8, 8u8), (3u8, 16u8)] {
+            for cycno in 0..=16u8 {
+                for mps in 0..=1u8 {
+                    for &p0 in &p_vals {
+                        for &p1 in &p_vals {
+                            let init = MaecCtx::new(p0, p1, mps, cycno);
+                            let lg_ref = (((p0 as u32) + (p1 as u32) + 1) >> 3).max(1);
+                            assert_eq!(init.lg_pmps_q8(), lg_ref as usize);
+
+                            for bin in 0..=1u32 {
+                                // Literal normative reference
+                                let cwr = if cycno < thr1 { 3usize } else { 4usize };
+                                let long_upd = cycno >= thr2;
+                                let mut cyc_ref = cycno;
+                                let mut mps_ref = mps;
+                                let (p0_ref, p1_ref) = if bin as u8 == mps {
+                                    if cyc_ref == 0 {
+                                        cyc_ref = 1;
+                                    }
+                                    let q0 = (p0 as u32)
+                                        - ((p0 as u32) >> cwr)
+                                        - ((p0 as u32) >> (cwr + 2));
+                                    let q1 = if long_upd {
+                                        (p1 as u32) - ((p1 as u32) >> 6) - ((p1 as u32) >> 8)
+                                    } else {
+                                        q0
+                                    };
+                                    (q0, q1)
+                                } else {
+                                    cyc_ref = if cyc_ref < thr2 { cyc_ref + 1 } else { thr2 };
+                                    let mut q0 = (p0 as u32) + (CWR2LGS[cwr] as u32);
+                                    let mut q1 = if long_upd {
+                                        (p1 as u32) + (CWR2LGS[6] as u32)
+                                    } else {
+                                        q0
+                                    };
+                                    if q0 > 1023 || q1 > 1023 {
+                                        mps_ref ^= 1;
+                                    }
+                                    if q0 > 1023 {
+                                        q0 = 2047 - q0;
+                                    }
+                                    if q1 > 1023 {
+                                        q1 = 2047 - q1;
+                                    }
+                                    (q0, q1)
+                                };
+                                let expected_ctx =
+                                    MaecCtx::new(p0_ref as u16, p1_ref as u16, mps_ref, cyc_ref);
+                                let expected_cost = if bin as u8 == mps {
+                                    lg_ref
+                                } else {
+                                    LPS_BITS_Q8[lg_ref as usize] as u32
+                                };
+
+                                let got_val = update_ctx_val(init, bin, thr1, thr2);
+                                assert_eq!(
+                                    got_val, expected_ctx,
+                                    "update_ctx_val diff thr=({thr1},{thr2}) cyc={cycno} mps={mps} p=({p0},{p1}) b={bin}"
+                                );
+
+                                let mut step_ctx = init;
+                                let got_cost = maec_rdo_bin_step(&mut step_ctx, bin, thr1, thr2);
+                                assert_eq!(got_ctx_u32(step_ctx), got_ctx_u32(expected_ctx));
+                                assert_eq!(
+                                    got_cost, expected_cost,
+                                    "maec_rdo_bin_step cost diff thr=({thr1},{thr2}) cyc={cycno} mps={mps} p=({p0},{p1}) b={bin}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Verify push_undo_range + direct maec_rdo_bin_step matches nested checkpoints/rollbacks/commits
+        let mut ae_batch = MaecEncoder::new_rdo(PicType::B);
+        let mut ae_ref = MaecEncoder::new_rdo(PicType::B);
+        for i in 0..64u32 {
+            let c = CTX_SIG_FLAG + (i as usize % 60);
+            ae_batch.encode_bin_rdo(i & 1, c);
+            ae_ref.encode_bin(i & 1, c);
+        }
+        assert_eq!(ae_batch.ctx, ae_ref.ctx);
+        assert_eq!(ae_batch.bits_q8(), ae_ref.bits_q8());
+
+        let m0 = ae_batch.rdo_checkpoint();
+        let mut snap0 = MaecRdoState::default();
+        ae_ref.save_rdo(&mut snap0);
+
+        for trial in 0..3u32 {
+            ae_batch.rdo_restore(&m0);
+            ae_ref.load_rdo(&snap0);
+
+            let m1 = ae_batch.rdo_checkpoint();
+            let mut snap1 = MaecRdoState::default();
+            ae_ref.save_rdo(&mut snap1);
+
+            ae_batch.push_undo_range(CTX_SIG_FLAG + 34, 17);
+            ae_batch.push_undo_range(CTX_COEFF_GTX, 17);
+            let mut acc = 0u32;
+            for k in 0..40u32 {
+                let b = (k + trial) & 1;
+                let s_idx = CTX_SIG_FLAG + 34 + (k as usize % 17);
+                let g_idx = CTX_COEFF_GTX + (k as usize % 17);
+                acc += maec_rdo_bin_step(
+                    &mut ae_batch.ctx[s_idx],
+                    b,
+                    ae_batch.counter_thr1,
+                    ae_batch.counter_thr2,
+                );
+                acc += maec_rdo_bin_step(
+                    &mut ae_batch.ctx[g_idx],
+                    b ^ 1,
+                    ae_batch.counter_thr1,
+                    ae_batch.counter_thr2,
+                );
+                ae_ref.encode_bin(b, s_idx);
+                ae_ref.encode_bin(b ^ 1, g_idx);
+            }
+            ae_batch.frac_bits_q8 += acc;
+            assert_eq!(ae_batch.ctx, ae_ref.ctx);
+            assert_eq!(ae_batch.bits_q8(), ae_ref.bits_q8());
+
+            if trial == 1 {
+                ae_batch.rdo_commit(m1);
+            } else {
+                ae_batch.rdo_rollback(m1);
+                ae_ref.load_rdo(&snap1);
+                assert_eq!(ae_batch.ctx, ae_ref.ctx);
+                assert_eq!(ae_batch.bits_q8(), ae_ref.bits_q8());
+            }
+        }
+
+        ae_batch.rdo_rollback(m0);
+        ae_ref.load_rdo(&snap0);
+        assert_eq!(ae_batch.rdo_undo_depth(), 0);
+        assert_eq!(ae_batch.rdo_undo_len(), 0);
+        assert_eq!(ae_batch.ctx, ae_ref.ctx);
+        assert_eq!(ae_batch.bits_q8(), ae_ref.bits_q8());
+    }
+
+    #[inline]
+    fn got_ctx_u32(c: MaecCtx) -> u32 {
+        c.0
     }
 }
