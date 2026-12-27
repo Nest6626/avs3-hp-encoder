@@ -1,6 +1,6 @@
 # AVS3 High Profile 洁净室视频编码器 (v0.2.1 — Rust + AVX2/VNNI + ASM)
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [开发进度与路线图](docs/ROADMAP.md)
 
 > **声明 / 注意事项**：本仓库是一个**实验与测试用途（Experimental / Testing-Only）**的 AVS3 High Profile（`0x30` / `0x32`）洁净室编码器实现，仅用于技术研究、标准一致性测试与性能评估，**不建议直接用于生产环境**。基于 HPM-15.0 的外部一致性验证工具**未包含**在本仓库中。
 
@@ -9,6 +9,7 @@
 本项目完全基于 **T/AI 109.2—2021** 规范从零编写，采用 **Rust 2021** 实现，**零外部 crate 依赖（仅使用 `std`）**。
 
 - **内存安全隔离**：`src/main.rs` 强制启用 `#![forbid(unsafe_code)]`，`src/lib.rs` 强制启用 `#![deny(unsafe_code)]`。所有 `unsafe` 代码（SIMD 内联指令、`AlignedVec<T>` 与 Stage C `global_asm!` 变换内核）均严格隔离在 `src/simd.rs` 中（提供标量回退与 `--simd 0|1` 校验开关）。
+- **开发进度与后续规划**：项目当前公开版本（`v0.2.1`）状态、本地已验证待发布进度及 `5.4` 之后的待定优化路线见 [`docs/ROADMAP.md`](docs/ROADMAP.md)；详细规范索引与验证记录见 `docs/spec/`。
 
 ## 核心特性
 

@@ -1,6 +1,6 @@
 # AVS3 High Profile Clean-Room Video Encoder (v0.2.1 — Rust + AVX2/VNNI + ASM)
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Progress & Roadmap](docs/ROADMAP.md)
 
 > **Notice / Disclaimer**: This repository is an **experimental / testing-only** clean-room implementation of an AVS3 High Profile (`0x30` / `0x32`) encoder written for research, conformance testing, and performance evaluation. It is **not** intended for production deployment. External conformance validation tools (such as HPM-15.0-derived validators) are **not** included in this repository.
 
@@ -80,7 +80,7 @@ A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) 
 | `src/yuv_io.rs` | 8-bit (`uint8`) and 10-bit (`uint16` LE) planar YUV420p I/O, border padding (`y_buf_u8` sync via AVX2 `pack_u16_to_u8`), and PSNR |
 | `src/main.rs` | Pure safe (`#![forbid(unsafe_code)]`) CLI executable (`avs3enc`) with timing/FPS/P99 telemetry and `--verbose` `Config:`/`DSP:` diagnostics |
 
-Normative clause indexes, verified formulas/tables, cross-tool dependencies, and stage-by-stage verification logs are documented in `docs/spec/` (`SPEC_INDEX.md`, `SPEC_KNOWLEDGE.md`, `DEPENDENCIES.md`, `TODO.md`).
+Project progress, unpublished local development items, and the post-`5.4` optimization backlog are tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md). Normative clause indexes, verified formulas/tables, cross-tool dependencies, and stage-by-stage verification logs are documented in `docs/spec/` (`SPEC_INDEX.md`, `SPEC_KNOWLEDGE.md`, `DEPENDENCIES.md`, `TODO.md`).
 
 ## Rebalanced Dual Preset Families (`src/preset.rs`)
 
