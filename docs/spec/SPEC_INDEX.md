@@ -1,7 +1,7 @@
 # AVS3 Specification Index (`T/AI 109.2—2021`)
 
 - **Normative Source PDF**: `AVS3-P2-TAI109.2-2021.pdf` (437 pages, `C:\Users\admin\.gemini\antigravity\brain\a7b5a988-e81e-4c20-9745-4f86f05292d5\.user_uploaded\media_1796278667723_5e36a06b.pdf`)
-- **Last Updated**: 2026-12-16 (Post Route A / M7 — RDOQ, SMVD, ESAO, ALF/EALF, AWP, Affine)
+- **Last Updated**: 2026-12-27 (Post Milestone 9 — Weight Quant, EMVR, ISC EVS/UBVS)
 - **Status Legend**:
   - `[VERIFIED]` — Read from PDF, implemented in encoder, and validated byte-exact (`0 errors, 0 warnings, recon == dec`) via black-box conformance oracle.
   - `[PARTIAL]` — Core subset read & verified; optional/advanced sub-clauses remain unread (details in `TODO.md`).
@@ -29,12 +29,12 @@
 | 7.1.3 / 7.2.3 | 图像头语法与语义（Tables 29–30 I/Inter PicHdr、`bbv_delay` p.125、ESAO/ALF/AWP/Affine） | p.47 / p.125 | `[VERIFIED]` | `src/hls.rs`, `src/rc.rs` (CCSAO pic-hdr optional `[UNREAD]`) |
 | 7.1.4 / 7.2.4 | 片头与 LCU 头语法与语义（Table 33 PatchHdr、ESAO/ALF LCU flags） | p.58 / p.134 | `[VERIFIED]` | `src/hls.rs`, `src/cabac_syntax.rs` |
 | 7.1.5 / 7.2.5 | 编码树定义（Table 34 QT/BT/EQT、边界隐式划分、`CHROMA_NOT_SPLIT`） | p.60 / p.137 | `[VERIFIED]` | `src/cabac_syntax.rs`, `src/encoder.rs` |
-| 7.1.6 / 7.2.6 | 编码单元定义（Table 35 Intra/Inter/Skip/Direct/IBC/AMVR/UMVE/SMVD/AWP/Affine/SBT/CUDQP） | p.65 / p.138 | `[VERIFIED]` | `src/cabac_syntax.rs` (EMVR, ISC/SP optional `[UNREAD]`) |
+| 7.1.6 / 7.2.6 | 编码单元定义（Table 35 Intra/Inter/Skip/Direct/IBC/ISC/AMVR/EMVR/UMVE/SMVD/AWP/Affine/BGC/SBT/CUDQP） | p.65 / p.138 | `[VERIFIED]` | `src/cabac_syntax.rs` |
 | 7.1.7 / 7.2.7 | 变换块定义（Table 36 SRCC 系数编码） | p.77 / p.148 | `[VERIFIED]` | `src/srcc.rs` |
 | 7.1.8 / 7.2.8 | 自适应修正滤波参数定义（ALF / EALF） | p.83 / p.149 | `[VERIFIED]` | `src/hls.rs`, `src/loop_filter.rs` |
 | 7.1.9 / 7.2.9 | 增强样值偏移补偿参数定义（ESAO） | p.85 / p.150 | `[VERIFIED]` | `src/hls.rs`, `src/loop_filter.rs` |
 | 7.1.10 / 7.2.10 | 跨分量样值偏移补偿参数定义（CCSAO） | p.86 / p.151 | `[VERIFIED]` | `src/hls.rs`, `src/loop_filter.rs` |
-| 7.1.11 / 7.2.11 | 串复制帧内预测定义（ISC / SP 普通串 OS `[VERIFIED]`；EVS/UBVS `[UNREAD]`） | p.87 / p.153 | `[PARTIAL]` | `src/isc.rs`, `src/cabac_syntax.rs` |
+| 7.1.11 / 7.2.11 | 串复制帧内预测定义（ISC / SP 普通串 OS Table 40 + 非普通串 EVS/UBVS Tables 41–42） | p.87–101 / p.153–155 | `[VERIFIED]` | `src/isc.rs`, `src/cabac_syntax.rs` |
 
 ---
 
@@ -53,15 +53,15 @@
 
 | Clause | Title | PDF Page | Status | Encoder Module(s) |
 |---|---|---:|---|---|
-| 9.1–9.2 | 序列解码、图像头/RPL/DPB 更新与输出 | p.194–198 | `[VERIFIED]` | `src/dpb.rs`, `src/encoder.rs` (9.2.7 加权量化矩阵 `[UNREAD]`) |
+| 9.1–9.2 | 序列解码、图像头/RPL/DPB 更新与输出、9.2.7 加权量化矩阵导出 | p.194–199 | `[VERIFIED]` | `src/dpb.rs`, `src/encoder.rs`, `src/hls.rs` |
 | 9.3–9.4 | 片解码、LCU 解码（含 LCU 行起始重置 HMVP & Intra-HMVP） | p.199–200 | `[VERIFIED]` | `src/encoder.rs`, `src/mvp.rs`, `src/ibc.rs` |
 | 9.5.1–9.5.5 | CU 解码、QP 推导（Table 86 色度 QP、CUDQP）、CU 类型、邻块、TB 划分（SBT） | p.200–211 | `[VERIFIED]` | `src/tables.rs`, `src/encoder.rs`, `src/cabac_syntax.rs` |
 | 9.5.6 | 帧内预测模式（EIPM 66 模式、MPM、Table 92 色度模式、9.5.6.4/7 IBC HBVP/CBVP/VPDU） | p.212–227 | `[VERIFIED]` | `src/intra_pred.rs`, `src/ibc.rs` |
-| 9.5.7 | 运动信息（Spatial MVP、AMVR、SMVD、TMVP、SbTMVP、HMVP、UMVE、AWP 9.5.7.8.9、Affine 9.5.7.4/6/7/8.7） | p.228–271 | `[VERIFIED]` | `src/mvp.rs` (EMVR/ETMVP/MVAP optional `[UNREAD]`) |
+| 9.5.7 | 运动信息（Spatial MVP、AMVR、EMVR 9.5.7.6.4、SMVD、TMVP、SbTMVP、HMVP、UMVE、AWP、Affine） | p.228–271 | `[VERIFIED]` | `src/mvp.rs`, `src/encoder.rs` (ETMVP/MVAP `[UNREAD]`) |
 | 9.6 | 变换块解码：9.6.2 反量化（Table 100、>=32 清零）、9.6.3 反变换（DCT-II/DST-VII/DCT-VIII） | p.272–279 | `[VERIFIED]` | `src/quant.rs`, `src/transform.rs`, `src/simd.rs` |
 | 9.7.1 | 普通帧内预测（EIPM、MIPF Tables 101–102、Enhanced TSCPM 9.7.1.5.2 f） | p.280–315 | `[VERIFIED]` | `src/intra_pred.rs`, `src/simd.rs` |
 | 9.7.2 | 块复制帧内预测（IBC 亮度/色度 `{32, 32}` Table 109） | p.316–317 | `[VERIFIED]` | `src/ibc.rs` |
-| 9.7.3 | 串复制帧内预测（ISC / SP 普通串 OS 9.7.3.2 `[VERIFIED]`；EVS/UBVS 9.7.3.3 `[UNREAD]`） | p.318–321 | `[PARTIAL]` | `src/isc.rs`, `src/encoder.rs` |
+| 9.7.3 | 串复制帧内预测（ISC / SP 普通串 OS 9.7.3.2 + 非普通串 EVS/UBVS 9.7.3.3） | p.318–322 | `[VERIFIED]` | `src/isc.rs`, `src/encoder.rs` |
 | 9.8 | 帧间预测（8-tap/16-pel 亮度、4-tap/32-pel 色度、SbTMVP、AWP、Affine、BIO、DMVR、OBMC、BGC） | p.322–366 | `[VERIFIED]` | `src/inter_mc.rs`, `src/simd.rs`, `src/encoder.rs` |
 | 9.9 | 预测补偿与重建（`Clip1`） | p.367–368 | `[VERIFIED]` | `src/quant.rs`, `src/simd.rs` |
 | 9.10 | 去块效应滤波（Table 120、Figure 41、标准与增强 `dbf_type=1`） | p.368–374 | `[VERIFIED]` | `src/deblock.rs`, `src/simd.rs` |
@@ -77,7 +77,7 @@
 | 附录 A | 伪起始码方法（`'10'` 防竞争填充，SQH 不填充） | p.392 | `[VERIFIED]` | `src/bitstream.rs` |
 | 附录 B | 档次（`0x30`/`0x32` B.2 必选约束）和级别（Tables B.2–B.23、Table B.3 LCU 上限） | p.393–409 | `[VERIFIED]` | `src/tables.rs`, `src/hls.rs`, `src/encoder.rs` |
 | 附录 C | 位流参考缓冲区管理（BBV 方法一 Eq. C.2 精确 90 kHz `bbv_delay` 与方法二 `0xFFFFFFFF`） | p.410–414 | `[VERIFIED]` | `src/rc.rs`, `src/hls.rs`, `src/encoder.rs` |
-| 附录 D | 加权量化矩阵（4×4 / 8×8 默认矩阵） | p.415 | `[UNREAD]` | *(Not enabled)* |
+| 附录 D | 加权量化矩阵（4×4 / 8×8 默认矩阵） | p.415 | `[VERIFIED]` | `src/tables.rs`, `src/quant.rs` |
 | 附录 E | 扫描表（4×4..64×64） | p.416–418 | `[VERIFIED]` | `src/srcc.rs` |
 | 附录 F | 高级熵编码器解码器参考描述方法（双窗口 MAEC） | p.419–421 | `[VERIFIED]` | `src/maec.rs` |
 | 附录 G | 反变换矩阵（DCT-II 4..64、DCT-VIII 4..16、DST-VII 4..32） | p.422–435 | `[VERIFIED]` | `src/transform.rs` |

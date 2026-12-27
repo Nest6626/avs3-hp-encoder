@@ -7,10 +7,12 @@ use crate::maec::{
     CTX_AWP_MVR_FLAG, CTX_BET_DIR, CTX_BET_SPLIT, CTX_BET_TYPE, CTX_BGC_FLAG, CTX_BGC_IDX,
     CTX_BV_X, CTX_BV_Y, CTX_CBVP_IDX, CTX_CCSAO_LCU_ENABLE, CTX_CHROMA_EIPM, CTX_CTP_U, CTX_CTP_V,
     CTX_CTP_Y, CTX_CTP_ZERO, CTX_CU_QP_DELTA_ABS, CTX_CU_SUBTYPE, CTX_DIRECT_FLAG,
-    CTX_ESAO_LCU_ENABLE, CTX_IBC_FLAG, CTX_INTER_DIR, CTX_INTRA_CHROMA_MODE, CTX_INTRA_CU_FLAG,
-    CTX_INTRA_LUMA_MODE, CTX_ISC_IBC_FLAG, CTX_ISC_MATCH_TYPE, CTX_ISC_NEXT_REM,
-    CTX_ISC_PIXEL_MATCH_TYPE, CTX_ISC_SUBTYPE_FLAG, CTX_ISC_SV_ABOVE_FLAG, CTX_ISC_SV_RECENT_FLAG,
-    CTX_ISC_SV_RECENT_IDX, CTX_ISC_SV_X_NZ, CTX_ISC_SV_Y_ABS, CTX_LCU_QP_DELTA, CTX_LUMA_EIPM,
+    CTX_ESAO_LCU_ENABLE, CTX_EXTEND_MVR, CTX_IBC_FLAG, CTX_INTER_DIR, CTX_INTRA_CHROMA_MODE,
+    CTX_INTRA_CU_FLAG,
+    CTX_INTRA_LUMA_MODE, CTX_ISC_EVS_UPS_NUM, CTX_ISC_IBC_FLAG, CTX_ISC_MATCH_TYPE,
+    CTX_ISC_NEXT_REM, CTX_ISC_PIXEL_MATCH_TYPE, CTX_ISC_STR_LEN_PREFIX, CTX_ISC_SUBTYPE_FLAG,
+    CTX_ISC_SV_ABOVE_FLAG, CTX_ISC_SV_RECENT_FLAG, CTX_ISC_SV_RECENT_IDX, CTX_ISC_SV_X_NZ,
+    CTX_ISC_SV_Y_ABS, CTX_ISC_UPS_MAX_LEN, CTX_ISC_UPS_PRESENT, CTX_LCU_QP_DELTA, CTX_LUMA_EIPM,
     CTX_MVD_X, CTX_MVD_Y, CTX_QT_SPLIT, CTX_REF_IDX, CTX_ROOT_CU_CONS, CTX_SBT_CU, CTX_SBT_DIR,
     CTX_SBT_QUAD, CTX_SKIP_FLAG, CTX_SMVD_FLAG, CTX_UMVE_DIR, CTX_UMVE_MV, CTX_UMVE_STEP,
 };
@@ -18,7 +20,7 @@ use crate::srcc::srcc_encode_block;
 use crate::tables::AVS3_AWP_MAX_VAL_P;
 use crate::types::{
     avs3_log2, Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, Coeff, ConsPred, CuInfo, InterDir,
-    IscPart, Mv, PicType, PredMode, SplitMode, TreeComp, CHROMA_BI, CHROMA_DC, CHROMA_DM,
+    IscEvsCu, IscPart, Mv, PicType, PredMode, SplitMode, TreeComp, CHROMA_BI, CHROMA_DC, CHROMA_DM,
     CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, COMP_Y, INTRA_BI,
     INTRA_DC, INTRA_HOR, INTRA_VER, NUM_INTRA_MODES,
 };
@@ -1138,6 +1140,433 @@ pub fn cabac_encode_isc_os_cu(
     }
 }
 
+/* =========================================================================
+ * ISC EVS/UBVS Submode Syntax (Tables 41 & 42 pp.89–101, Table 60 p.164, Table 62 p.179)
+ * ========================================================================= */
+
+#[inline]
+fn ceil_log2_usize(x: usize) -> usize {
+    if x <= 1 {
+        0
+    } else {
+        (usize::BITS - (x - 1).leading_zeros()) as usize
+    }
+}
+
+#[inline]
+fn encode_isc_str_len_prefix_tu(ae: &mut MaecEncoder, val: usize, max_val: usize) {
+    debug_assert!(val <= max_val);
+    // Table 62: TU maxVal; Table 60: ctx 425..427 ((binIndex + 1) >> 1); Sec 8.3.3.1: bin >= 5 bypass
+    for b in 0..val {
+        if b < 5 {
+            ae.encode_bin(0, CTX_ISC_STR_LEN_PREFIX + ((b + 1) >> 1));
+        } else {
+            ae.encode_ep(0);
+        }
+    }
+    if val < max_val {
+        let b = val;
+        if b < 5 {
+            ae.encode_bin(1, CTX_ISC_STR_LEN_PREFIX + ((b + 1) >> 1));
+        } else {
+            ae.encode_ep(1);
+        }
+    }
+}
+
+/// Encode `str_length_minus1_{prefix,infix,suffix}` for EVS / UPS strings (Table 42 pp.93–100).
+fn encode_isc_evs_ups_str_len(ae: &mut MaecEncoder, len: usize, max_str_len: usize) {
+    debug_assert!(len >= 1 && len <= max_str_len);
+    let val = len - 1;
+    let max_val_prefix = ceil_log2_usize(max_str_len);
+    let prefix = if val == 0 { 0 } else { avs3_log2(val) + 1 };
+    if max_str_len > 1 {
+        encode_isc_str_len_prefix_tu(ae, prefix, max_val_prefix);
+    }
+    if prefix == 0 {
+        return;
+    }
+    let base = 1usize << (prefix - 1);
+    let max_val_infix = (max_str_len - 1 - base).min(base - 1);
+    let n = ceil_log2_usize(max_val_infix + 1);
+    let rem = val - base;
+    if max_val_infix == 0 {
+        return;
+    }
+    let thd = (1usize << n) - max_val_infix - 1;
+    if rem < thd {
+        if n > 1 {
+            ae.encode_ep_bins(rem as u32, (n - 1) as u32);
+        }
+    } else {
+        let t = rem + thd;
+        if n > 1 {
+            ae.encode_ep_bins((t >> 1) as u32, (n - 1) as u32);
+        }
+        ae.encode_ep((t & 1) as u32);
+    }
+}
+
+/// Encode `str_length_minus1_{prefix,infix,suffix}` for UBVS strings (Table 41 pp.90–91).
+/// Differs from Table 42 by merging `val = 0` and `val = 1` into `prefix = 0` with `suffix` bit.
+fn encode_isc_ubvs_str_len(ae: &mut MaecEncoder, len: usize, max_str_len: usize) {
+    debug_assert!(len >= 1 && len <= max_str_len);
+    let val = len - 1;
+    let max_val_prefix = ceil_log2_usize(max_str_len).saturating_sub(1);
+    let (raw_prefix, max_val_infix, rem) = if val <= 1 {
+        (0usize, if max_str_len == 1 { 0 } else { 1 }, val)
+    } else {
+        let p = avs3_log2(val) + 1;
+        let base = 1usize << (p - 1);
+        let mvi = (max_str_len - 1 - base).min(base - 1);
+        (p - 1, mvi, val - base)
+    };
+    if max_str_len > 2 {
+        encode_isc_str_len_prefix_tu(ae, raw_prefix, max_val_prefix);
+    }
+    let n = ceil_log2_usize(max_val_infix + 1);
+    if max_val_infix == 0 {
+        return;
+    }
+    let thd = (1usize << n) - max_val_infix - 1;
+    if rem < thd {
+        if n > 1 {
+            ae.encode_ep_bins(rem as u32, (n - 1) as u32);
+        }
+    } else {
+        let t = rem + thd;
+        if n > 1 {
+            ae.encode_ep_bins((t >> 1) as u32, (n - 1) as u32);
+        }
+        ae.encode_ep((t & 1) as u32);
+    }
+}
+
+/// Encode `isc_evs_ubvs_coding_unit` (T/AI 109.2-2021 Tables 41–42 pp.89–101,
+/// Table 60 ctx `419..=427`, Table 62 p.179, Section 8.3.3.1 pp.159–160).
+pub fn cabac_encode_isc_evs_ubvs_cu(
+    ae: &mut MaecEncoder,
+    cu: &CuInfo,
+    bit_depth: i32,
+    evs: &IscEvsCu,
+    prev_pv_buf_size: usize,
+) {
+    let w = cu.w;
+    let h = cu.h;
+    let num_total_pixel = w * h;
+    let bd = bit_depth as u32;
+    let luma_chroma = cu.tree_comp == TreeComp::LumaChroma;
+    debug_assert!(
+        (4..=32).contains(&w) && (4..=32).contains(&h),
+        "ISC EVS/UBVS CU dimensions must be in 4..=32"
+    );
+
+    // 1. Header flags & PV table reuse signaling (Table 41 pp.89–90)
+    ae.encode_bin(u32::from(evs.ups_present_flag), CTX_ISC_UPS_PRESENT);
+    let num_new_pv = evs.num_new_pv as usize;
+    encode_eg0_ep(ae, num_new_pv as u32);
+
+    let num_reused_pv = if prev_pv_buf_size > 0 && num_new_pv < 15 {
+        encode_eg0_ep(ae, evs.num_reused_pv as u32);
+        evs.num_reused_pv as usize
+    } else {
+        debug_assert_eq!(evs.num_reused_pv, 0);
+        0
+    };
+    debug_assert_eq!(evs.reused_pv_runs.len(), num_reused_pv);
+    for &run in &evs.reused_pv_runs {
+        encode_eg0_ep(ae, run as u32);
+    }
+
+    let ups_present = usize::from(evs.ups_present_flag);
+    // Table 41 p.90: signed MaxValPvAddress may be -1 when reused == 0 && !ups_present.
+    let mut max_val_pv_addr_s = (num_reused_pv + ups_present) as isize - 1;
+    let max_val_pv_addr_upper_s = max_val_pv_addr_s + num_new_pv as isize;
+    if evs.ups_present_flag {
+        let m = evs.ups_max_length_minus1 as usize;
+        debug_assert!(m <= num_total_pixel);
+        // Table 62: maxVal = NumTotalPixel; Table 60: ctx 421..424 (min(binIndex, 3))
+        encode_tu(ae, m, num_total_pixel, CTX_ISC_UPS_MAX_LEN, 3, num_total_pixel);
+    }
+    if num_new_pv > 0 {
+        max_val_pv_addr_s += 1;
+    }
+    let mut max_val_pv_addr = max_val_pv_addr_s.max(0) as usize;
+    let max_val_pv_addr_upper = max_val_pv_addr_upper_s.max(0) as usize;
+
+    // Track pixel-level metadata for TravScan above-row lookup and Pass 2 trailing samples
+    let mut pixel_type = vec![0u8; num_total_pixel]; // 0=UBVS, 1=EVS, 2=UPS
+    let mut pv_addr_map = vec![0usize; num_total_pixel];
+    let mut up_yonly_map = vec![1u8; num_total_pixel];
+
+    let trav_xy = |pos: usize| -> (usize, usize) {
+        let sy = pos / w;
+        let col = pos % w;
+        let sx = if (sy & 1) == 0 { col } else { w - 1 - col };
+        (sx, sy)
+    };
+    let offset_above_at = |sx: usize, sy: usize| -> usize {
+        if (sy & 1) == 0 {
+            2 * sx + 1
+        } else {
+            2 * (w - sx) - 1
+        }
+    };
+
+    let mut pv_num = num_reused_pv;
+    let total_pvs = num_reused_pv + num_new_pv;
+    let mut num_coded = 0usize;
+    let mut str_idx = 0usize;
+    let mut prev_str_type = 0u8;
+
+    let encode_one_evs_ups = |ae: &mut MaecEncoder,
+                              str_entry: &crate::types::IscEvsString,
+                              num_coded: &mut usize,
+                              pv_num: &mut usize,
+                              max_val_pv_addr: &mut usize,
+                              prev_str_type: &mut u8,
+                              pixel_type: &mut [u8],
+                              pv_addr_map: &mut [usize],
+                              up_yonly_map: &mut [u8]| {
+        let slen = str_entry.len as usize;
+        debug_assert!(slen >= 1 && *num_coded + slen <= num_total_pixel);
+
+        if total_pvs == 0 {
+            debug_assert_eq!(str_entry.str_type, 2);
+            let max_str_len = (evs.ups_max_length_minus1 as usize) + 1;
+            encode_isc_evs_ups_str_len(ae, slen, max_str_len);
+            for k in 0..slen {
+                let pos = *num_coded + k;
+                let (sx, sy) = trav_xy(pos);
+                pixel_type[pos] = 2;
+                pv_addr_map[pos] = 0;
+                up_yonly_map[pos] = if luma_chroma && ((sx | sy) & 1) == 0 { 0 } else { 1 };
+            }
+            *prev_str_type = 2;
+            *num_coded += slen;
+            return;
+        }
+
+        // Table 42 pp.94–95: encode pv_address_{prefix,infix,suffix}
+        let target_addr = if str_entry.str_type == 1 {
+            if str_entry.is_new_pv {
+                debug_assert!(*pv_num < total_pvs);
+                *max_val_pv_addr - ups_present
+            } else {
+                debug_assert!((str_entry.pv_addr as usize) < *pv_num);
+                str_entry.pv_addr as usize
+            }
+        } else {
+            debug_assert_eq!(str_entry.str_type, 2);
+            debug_assert!(evs.ups_present_flag);
+            *max_val_pv_addr
+        };
+
+        let mv_addr = *max_val_pv_addr;
+        let max_val = mv_addr.saturating_sub(1);
+        let modulus = mv_addr + 1;
+        let (sx0, sy0) = trav_xy(*num_coded);
+        let off_above = offset_above_at(sx0, sy0);
+
+        let pred_base = if *num_coded > 0 {
+            if *prev_str_type != 0 {
+                pv_addr_map[*num_coded - 1] + 1
+            } else if pixel_type[*num_coded - off_above] != 2 {
+                pv_addr_map[*num_coded - off_above] + 1
+            } else {
+                mv_addr + 1
+            }
+        } else {
+            mv_addr + 1
+        };
+        let pred = pred_base % modulus;
+        let delta = (target_addr + modulus - pred) % modulus;
+
+        let special_cond = (*num_coded == 0
+            || (*prev_str_type == 0 && pixel_type[*num_coded - off_above] == 2))
+            && mv_addr != 0;
+
+        debug_assert!(
+            mv_addr == 0 || special_cond || delta < mv_addr,
+            "Table 42 forbids delta == mv_addr when special_cond is false"
+        );
+
+        let (raw_code, suffix) = if special_cond && delta == mv_addr {
+            (0usize, 1u32)
+        } else {
+            (delta, 0u32)
+        };
+
+        if mv_addr > 0 {
+            let n = ceil_log2_usize(mv_addr + 1);
+            if max_val == 0 {
+                debug_assert_eq!(raw_code, 0);
+            } else {
+                let thd = (1usize << n) - max_val - 1;
+                if raw_code < thd {
+                    if n > 1 {
+                        ae.encode_ep_bins(raw_code as u32, (n - 1) as u32);
+                    }
+                } else {
+                    let t = raw_code + thd;
+                    if n > 1 {
+                        ae.encode_ep_bins((t >> 1) as u32, (n - 1) as u32);
+                    }
+                    ae.encode_ep((t & 1) as u32);
+                }
+            }
+
+            if special_cond && raw_code == 0 {
+                ae.encode_ep(suffix);
+            }
+        }
+
+        if str_entry.str_type == 1 {
+            let max_str_len = num_total_pixel - *num_coded;
+            encode_isc_evs_ups_str_len(ae, slen, max_str_len);
+            let actual_addr = if str_entry.is_new_pv {
+                let a = *pv_num;
+                *pv_num += 1;
+                if *max_val_pv_addr < max_val_pv_addr_upper {
+                    *max_val_pv_addr += 1;
+                }
+                a
+            } else {
+                str_entry.pv_addr as usize
+            };
+            for k in 0..slen {
+                let pos = *num_coded + k;
+                pixel_type[pos] = 1;
+                pv_addr_map[pos] = actual_addr;
+            }
+            *prev_str_type = 1;
+        } else {
+            let max_str_len = (evs.ups_max_length_minus1 as usize) + 1;
+            encode_isc_evs_ups_str_len(ae, slen, max_str_len);
+            for k in 0..slen {
+                let pos = *num_coded + k;
+                let (sx, sy) = trav_xy(pos);
+                pixel_type[pos] = 2;
+                pv_addr_map[pos] = target_addr;
+                up_yonly_map[pos] = if luma_chroma && ((sx | sy) & 1) == 0 { 0 } else { 1 };
+            }
+            *prev_str_type = 2;
+        }
+        *num_coded += slen;
+    };
+
+    // 2. First row: while (NumCodedPixel < width) isc_evs_ups_coding()
+    while num_coded < w {
+        let s = &evs.strings[str_idx];
+        encode_one_evs_ups(
+            ae,
+            s,
+            &mut num_coded,
+            &mut pv_num,
+            &mut max_val_pv_addr,
+            &mut prev_str_type,
+            &mut pixel_type,
+            &mut pv_addr_map,
+            &mut up_yonly_map,
+        );
+        str_idx += 1;
+    }
+
+    // 3. Remaining rows: alternating runs of EVS/UPS strings and UBVS strings (Table 41 pp.90–92)
+    let mut first_string_num_flag = 1usize;
+    let mut run_idx = 0usize;
+    while num_coded < num_total_pixel {
+        let num_val = evs.evs_ups_num_minus1[run_idx] as usize;
+        run_idx += 1;
+        let max_val = num_total_pixel - num_coded + first_string_num_flag - 1;
+        debug_assert!(num_val <= max_val);
+        // Table 62: TU maxVal; Table 60: ctx 420
+        encode_tu(ae, num_val, max_val, CTX_ISC_EVS_UPS_NUM, 0, max_val);
+
+        let string_num = if first_string_num_flag != 0 {
+            first_string_num_flag = 0;
+            num_val
+        } else {
+            num_val + 1
+        };
+
+        for _ in 0..string_num {
+            let s = &evs.strings[str_idx];
+            encode_one_evs_ups(
+                ae,
+                s,
+                &mut num_coded,
+                &mut pv_num,
+                &mut max_val_pv_addr,
+                &mut prev_str_type,
+                &mut pixel_type,
+                &mut pv_addr_map,
+                &mut up_yonly_map,
+            );
+            str_idx += 1;
+        }
+
+        if num_coded < num_total_pixel {
+            let s = &evs.strings[str_idx];
+            debug_assert_eq!(s.str_type, 0);
+            let slen = s.len as usize;
+            let max_str_len = num_total_pixel - num_coded;
+            encode_isc_ubvs_str_len(ae, slen, max_str_len);
+            for k in 0..slen {
+                let pos = num_coded + k;
+                let (sx, sy) = trav_xy(pos);
+                let off_above = offset_above_at(sx, sy);
+                if pixel_type[pos - off_above] == 2 {
+                    pixel_type[pos] = 2;
+                } else {
+                    pixel_type[pos] = 0;
+                    pv_addr_map[pos] = pv_addr_map[pos - off_above];
+                }
+            }
+            prev_str_type = 0;
+            num_coded += slen;
+            str_idx += 1;
+        }
+    }
+    debug_assert_eq!(str_idx, evs.strings.len());
+    debug_assert_eq!(run_idx, evs.evs_ups_num_minus1.len());
+
+    // 4. Pass 2 (Table 41 pp.92–93): trailing bypass raw pixel values
+    let mut pos = 0usize;
+    for s in &evs.strings {
+        let slen = s.len as usize;
+        if s.str_type == 2 {
+            debug_assert_eq!(s.nos_up_y.len(), slen);
+            for k in 0..slen {
+                let yv = s.nos_up_y[k] as u32;
+                debug_assert!(yv < (1u32 << bd));
+                ae.encode_ep_bins(yv, bd);
+                if up_yonly_map[pos + k] == 0 {
+                    let cbv = s.nos_up_cb[k] as u32;
+                    let crv = s.nos_up_cr[k] as u32;
+                    debug_assert!(cbv < (1u32 << bd) && crv < (1u32 << bd));
+                    ae.encode_ep_bins(cbv, bd);
+                    ae.encode_ep_bins(crv, bd);
+                }
+            }
+        } else if s.str_type == 1 {
+            if s.pv_type == 1 || s.pv_type == 3 {
+                debug_assert!((s.fopixel_y as u32) < (1u32 << bd));
+                ae.encode_ep_bins(s.fopixel_y as u32, bd);
+            }
+            if s.pv_type == 2 || s.pv_type == 3 {
+                debug_assert!(
+                    (s.fopixel_cb as u32) < (1u32 << bd) && (s.fopixel_cr as u32) < (1u32 << bd)
+                );
+                ae.encode_ep_bins(s.fopixel_cb as u32, bd);
+                ae.encode_ep_bins(s.fopixel_cr as u32, bd);
+            }
+        }
+        pos += slen;
+    }
+    debug_assert_eq!(pos, num_total_pixel);
+}
+
 /// Encode `amvr_index` (Table 62 TU `maxVal = 4`, Table 60 ctx `118..=121`).
 pub fn cabac_encode_amvr_idx(ae: &mut MaecEncoder, amvr_idx: usize) {
     debug_assert!(amvr_idx <= 4);
@@ -1462,9 +1891,7 @@ pub fn cabac_encode_cu(
 
 /// Full Coding Unit syntax + SRCC residual / ISC OS encoding (Tables 35, 36, 40).
 ///
-/// Supports all `TreeComp` (`LumaChroma`, `Luma`, `Chroma`), all `PredMode`
-/// (`Intra`, `Ibc`, `Isc`, `Skip`, `Direct`, `Inter`), AMVR, Enhanced UMVE, SMVD, AWP,
-/// Affine, BGC, ISC Ordinary String, and both I and P/B pictures.
+/// Compatibility wrapper without EVS/UBVS payload; delegates to [`cabac_encode_cu_with_isc_full`].
 #[allow(clippy::too_many_arguments)]
 pub fn cabac_encode_cu_with_isc(
     ae: &mut MaecEncoder,
@@ -1480,6 +1907,48 @@ pub fn cabac_encode_cu_with_isc(
     cudqp: Option<&mut CudqpState>,
     hbvp_not_empty: bool,
     isc_parts: Option<&[IscPart]>,
+) {
+    cabac_encode_cu_with_isc_full(
+        ae,
+        sqh,
+        ph,
+        pht,
+        pic,
+        patch_id,
+        cu,
+        coeff_y,
+        coeff_u,
+        coeff_v,
+        cudqp,
+        hbvp_not_empty,
+        isc_parts,
+        None,
+        0,
+    );
+}
+
+/// Full Coding Unit syntax + SRCC residual / ISC OS / ISC EVS+UBVS encoding (Tables 35, 36, 40–42).
+///
+/// Supports all `TreeComp` (`LumaChroma`, `Luma`, `Chroma`), all `PredMode`
+/// (`Intra`, `Ibc`, `Isc`, `Skip`, `Direct`, `Inter`), AMVR, EMVR, Enhanced UMVE, SMVD, AWP,
+/// Affine, BGC, ISC Ordinary String, ISC EVS/UBVS, and both I and P/B pictures.
+#[allow(clippy::too_many_arguments)]
+pub fn cabac_encode_cu_with_isc_full(
+    ae: &mut MaecEncoder,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: Option<&Avs3PatchHdr>,
+    pic: Option<&Avs3Pic>,
+    patch_id: u16,
+    cu: &CuInfo,
+    coeff_y: Option<&[Coeff]>,
+    coeff_u: Option<&[Coeff]>,
+    coeff_v: Option<&[Coeff]>,
+    cudqp: Option<&mut CudqpState>,
+    hbvp_not_empty: bool,
+    isc_parts: Option<&[IscPart]>,
+    isc_evs: Option<&IscEvsCu>,
+    evs_prev_pv_buf_size: usize,
 ) {
     let x0 = cu.x;
     let y0 = cu.y;
@@ -1594,11 +2063,12 @@ pub fn cabac_encode_cu_with_isc(
     debug_assert!(
         !isc_cu_flag
             || (pic_isc_en
-                && ph.picture_isc_os_enable_flag != 0
                 && matches!(cu.cons_pred, ConsPred::None | ConsPred::Intra)
                 && w <= 32
-                && h <= 32),
-        "PredMode::Isc violates normative ISC OS eligibility"
+                && h <= 32
+                && ((cu.isc_subtype_flag == 0 && ph.picture_isc_os_enable_flag != 0)
+                    || (cu.isc_subtype_flag == 1 && ph.picture_isc_evs_ubvs_enable_flag != 0))),
+        "PredMode::Isc violates normative ISC OS / EVS+UBVS eligibility"
     );
 
     let sx = (x0 >> 2) as isize;
@@ -1734,11 +2204,16 @@ pub fn cabac_encode_cu_with_isc(
         }
         if isc_cu_flag {
             if ph.picture_isc_evs_ubvs_enable_flag != 0 && ph.picture_isc_os_enable_flag != 0 {
-                // Ordinary String submode = 0 (Table 35 p.69, Table 60 ctx 418)
-                ae.encode_bin(0, CTX_ISC_SUBTYPE_FLAG);
+                // Table 35 p.69, Table 60 ctx 418: 0 = OS, 1 = EVS/UBVS
+                ae.encode_bin(u32::from(cu.isc_subtype_flag != 0), CTX_ISC_SUBTYPE_FLAG);
             }
-            let parts = isc_parts.expect("isc_parts required when pred_mode == PredMode::Isc");
-            cabac_encode_isc_os_cu(ae, sqh, w, h, cu.tree_comp, parts);
+            if cu.isc_subtype_flag == 0 {
+                let parts = isc_parts.expect("isc_parts required for ISC OS");
+                cabac_encode_isc_os_cu(ae, sqh, w, h, cu.tree_comp, parts);
+            } else {
+                let evs = isc_evs.expect("isc_evs required for ISC EVS/UBVS");
+                cabac_encode_isc_evs_ubvs_cu(ae, cu, sqh.bit_depth, evs, evs_prev_pv_buf_size);
+            }
         }
     }
 
@@ -1770,7 +2245,18 @@ pub fn cabac_encode_cu_with_isc(
         if affine_allowed_inter {
             ae.encode_bin(u32::from(affine_inter_flag), CTX_AFFINE_FLAG);
         }
+        let extend_mvr_allowed =
+            sqh.amvr_enable_flag != 0 && sqh.emvr_enable_flag != 0 && !affine_inter_flag;
+        let extend_mvr_flag = extend_mvr_allowed && cu.extend_mvr_flag != 0;
+        debug_assert!(
+            cu.extend_mvr_flag == 0 || extend_mvr_allowed,
+            "CuInfo::extend_mvr_flag set when EMVR is not normatively allowed"
+        );
         if sqh.amvr_enable_flag != 0 {
+            if extend_mvr_allowed {
+                // Table 35 p.71, Table 60 ctx 115, Table 62 1-bit FL
+                ae.encode_bin(u32::from(extend_mvr_flag), CTX_EXTEND_MVR);
+            }
             if affine_inter_flag {
                 cabac_encode_affine_amvr_idx(ae, cu.affine_amvr_idx as usize);
             } else {
@@ -1792,7 +2278,8 @@ pub fn cabac_encode_cu_with_isc(
         let smvd_allowed = sqh.smvd_enable_flag != 0
             && smvd_apply_flag(ph)
             && !affine_inter_flag
-            && cu.inter_dir == InterDir::Bi;
+            && cu.inter_dir == InterDir::Bi
+            && !extend_mvr_flag;
         let smvd_flag = smvd_allowed && cu.smvd_flag;
         debug_assert!(
             !cu.smvd_flag || smvd_allowed,
@@ -4168,5 +4655,981 @@ mod tests {
             assert_eq!(dec.decode_term(), 1);
             assert!(dec.reader.check_patch_end());
         }
+    }
+
+    #[test]
+    fn test_m9_wave1_emvr_roundtrip() {
+        use crate::hls::pic_hdr_init;
+
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.amvr_enable = true;
+        cfg.emvr_enable = true;
+        cfg.smvd_enable = true;
+        cfg.affine_enable = true;
+        cfg.bgc_enable = true;
+        cfg.num_hmvp_cand = 8;
+        let sqh = sqh_init(&cfg).expect("sqh_init emvr");
+        assert_eq!(sqh.amvr_enable_flag, 1);
+        assert_eq!(sqh.emvr_enable_flag, 1);
+        assert_eq!(sqh.smvd_enable_flag, 1);
+        assert_eq!(sqh.affine_enable_flag, 1);
+        assert_eq!(sqh.bgc_enable_flag, 1);
+
+        // 1. Symmetric B-picture: EMVR=1 (amvr 0..=4, skips smvd_flag, coexists with BGC),
+        //    EMVR=0 (amvr 0..=4, codes smvd_flag=0/1), Affine=1 (skips extend_mvr_flag & smvd_flag),
+        //    and small 8x8 Inter (skips affine_flag, codes extend_mvr_flag=1 & amvr=4).
+        {
+            let mut ph_b = pic_hdr_init(&sqh, &cfg, PicType::B, 2, 2, 28);
+            ph_b.fixed_picture_qp_flag = 1;
+            ph_b.num_ref_active = [2, 2];
+            ph_b.rpl[0].num_ref_pic = 2;
+            ph_b.rpl[0].ref_poi[0] = 0;
+            ph_b.rpl[0].ref_poi[1] = 4;
+            ph_b.rpl[1].num_ref_pic = 2;
+            ph_b.rpl[1].ref_poi[0] = 4;
+            ph_b.rpl[1].ref_poi[1] = 0;
+            assert!(smvd_apply_flag(&ph_b));
+
+            let mut bs = Bitstream::with_capacity(8192);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::B, 8192);
+
+            // Group A: Bi 16x16 with extend_mvr_flag=1 across amvr_idx 0..=4 (SMVD MUST be skipped!)
+            for amvr in 0..=4u8 {
+                let cu = CuInfo {
+                    x: (amvr as usize) * 16,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                    pred_mode: PredMode::Inter,
+                    extend_mvr_flag: 1,
+                    amvr_idx: amvr,
+                    inter_dir: InterDir::Bi,
+                    smvd_flag: false,
+                    ref_idx: [(amvr & 1) as i8, ((amvr + 1) & 1) as i8],
+                    mvd: [
+                        Mv::new((amvr as i16) - 2, (amvr as i16) * 3 - 5),
+                        Mv::new(-(amvr as i16) + 1, (amvr as i16) + 2),
+                    ],
+                    bgc_flag: amvr & 1,
+                    bgc_idx: (amvr >> 1) & 1,
+                    ctp_zero_flag: 1,
+                    ..CuInfo::default()
+                };
+                cabac_encode_cu(
+                    &mut ae, &sqh, &ph_b, None, None, 0, &cu, None, None, None, None, false,
+                );
+            }
+
+            // Group B: Bi 16x16 with extend_mvr_flag=0 across amvr_idx 0..=4 (SMVD coded: even=1, odd=0)
+            for amvr in 0..=4u8 {
+                let use_smvd = (amvr & 1) == 0;
+                let cu = CuInfo {
+                    x: (amvr as usize) * 16,
+                    y: 16,
+                    w: 16,
+                    h: 16,
+                    pred_mode: PredMode::Inter,
+                    extend_mvr_flag: 0,
+                    amvr_idx: amvr,
+                    inter_dir: InterDir::Bi,
+                    smvd_flag: use_smvd,
+                    ref_idx: if use_smvd { [0, 0] } else { [1, 0] },
+                    mvd: [
+                        Mv::new((amvr as i16) + 3, -(amvr as i16) - 1),
+                        Mv::new(-(amvr as i16) - 3, (amvr as i16) + 1),
+                    ],
+                    bgc_flag: 0,
+                    ctp_zero_flag: 1,
+                    ..CuInfo::default()
+                };
+                cabac_encode_cu(
+                    &mut ae, &sqh, &ph_b, None, None, 0, &cu, None, None, None, None, false,
+                );
+            }
+
+            // Group C: Affine Inter 16x16 Bi (extend_mvr_flag & smvd_flag MUST BOTH be skipped!)
+            let cu_aff = CuInfo {
+                x: 0,
+                y: 32,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                affine_flag: true,
+                affine_amvr_idx: 2,
+                inter_dir: InterDir::Bi,
+                ref_idx: [1, 0],
+                affine_mvd: [[[2, -3], [4, 0]], [[-1, 5], [0, -2]]],
+                bgc_flag: 0,
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph_b, None, None, 0, &cu_aff, None, None, None, None, false,
+            );
+
+            // Group D: Small 8x8 L0-only with extend_mvr_flag=1, amvr_idx=4 (no affine_flag, no smvd_flag, no bgc_flag)
+            let cu_small = CuInfo {
+                x: 16,
+                y: 32,
+                w: 8,
+                h: 8,
+                pred_mode: PredMode::Inter,
+                extend_mvr_flag: 1,
+                amvr_idx: 4,
+                inter_dir: InterDir::L0,
+                ref_idx: [1, -1],
+                mvd: [Mv::new(-6, 7), Mv::ZERO],
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph_b, None, None, 0, &cu_small, None, None, None, None, false,
+            );
+
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::B, 254);
+
+            // Verify Group A: extend_mvr_flag=1 skips smvd_flag despite SmvdApplyFlag=1 & Bi
+            for amvr in 0..=4u8 {
+                assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+                assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_EXTEND_MVR), 1);
+                assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), amvr as usize);
+                assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+                // NO smvd_flag decoded here!
+                assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), (amvr & 1) as usize);
+                assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), (amvr as i32) - 2);
+                assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), (amvr as i32) * 3 - 5);
+                assert_eq!(
+                    dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2),
+                    ((amvr + 1) & 1) as usize
+                );
+                assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -(amvr as i32) + 1);
+                assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), (amvr as i32) + 2);
+                let bgc_en = dec.decode_bin(CTX_BGC_FLAG);
+                assert_eq!(bgc_en, amvr & 1);
+                if bgc_en != 0 {
+                    assert_eq!(dec.decode_bin(CTX_BGC_IDX), (amvr >> 1) & 1);
+                }
+                assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+            }
+
+            // Verify Group B: extend_mvr_flag=0 codes smvd_flag normally
+            for amvr in 0..=4u8 {
+                let use_smvd = (amvr & 1) == 0;
+                assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+                assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_EXTEND_MVR), 0);
+                assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), amvr as usize);
+                assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+                assert_eq!(dec.decode_bin(CTX_SMVD_FLAG), u8::from(use_smvd));
+                if use_smvd {
+                    assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), (amvr as i32) + 3);
+                    assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -(amvr as i32) - 1);
+                } else {
+                    assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+                    assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), (amvr as i32) + 3);
+                    assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -(amvr as i32) - 1);
+                    assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+                    assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -(amvr as i32) - 3);
+                    assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), (amvr as i32) + 1);
+                }
+                assert_eq!(dec.decode_bin(CTX_BGC_FLAG), 0);
+                assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+            }
+
+            // Verify Group C: affine_flag=1 skips extend_mvr_flag & smvd_flag
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 1);
+            // NO extend_mvr_flag decoded here!
+            assert_eq!(dec_tu(&mut dec, 2, CTX_AFFINE_AMVR, 1, 2), 2);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 1);
+            // NO smvd_flag decoded here!
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 2);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -3);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 4);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 0);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 5);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -2);
+            assert_eq!(dec.decode_bin(CTX_BGC_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // Verify Group D: 8x8 L0-only with extend_mvr_flag=1, amvr_idx=4
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 4), 0);
+            assert_eq!(dec.decode_bin(CTX_EXTEND_MVR), 1);
+            assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 4);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR), 0);
+            assert_eq!(dec.decode_bin(CTX_INTER_DIR + 1), 0);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -6);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 7);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 2. P-picture: extend_mvr_flag=1, extend_mvr_flag=0, and affine_flag=1 (skips extend_mvr_flag)
+        {
+            let mut ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+            ph_p.fixed_picture_qp_flag = 1;
+            ph_p.num_ref_active = [2, 0];
+
+            let mut bs = Bitstream::with_capacity(4096);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::P, 4096);
+
+            let pcu1 = CuInfo {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                extend_mvr_flag: 1,
+                amvr_idx: 3,
+                inter_dir: InterDir::L0,
+                ref_idx: [1, -1],
+                mvd: [Mv::new(5, -4), Mv::ZERO],
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph_p, None, None, 0, &pcu1, None, None, None, None, false,
+            );
+
+            let pcu2 = CuInfo {
+                x: 16,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                extend_mvr_flag: 0,
+                amvr_idx: 1,
+                inter_dir: InterDir::L0,
+                ref_idx: [0, -1],
+                mvd: [Mv::new(-2, 3), Mv::ZERO],
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph_p, None, None, 0, &pcu2, None, None, None, None, false,
+            );
+
+            let pcu3 = CuInfo {
+                x: 32,
+                y: 0,
+                w: 16,
+                h: 16,
+                pred_mode: PredMode::Inter,
+                affine_flag: true,
+                affine_amvr_idx: 1,
+                inter_dir: InterDir::L0,
+                ref_idx: [0, -1],
+                affine_mvd: [[[1, -1], [2, 3]], [[0, 0], [0, 0]]],
+                ctp_zero_flag: 1,
+                ..CuInfo::default()
+            };
+            cabac_encode_cu(
+                &mut ae, &sqh, &ph_p, None, None, 0, &pcu3, None, None, None, None, false,
+            );
+
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::P, 254);
+
+            // P-CU 1: extend_mvr_flag=1, amvr_idx=3
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_EXTEND_MVR), 1);
+            assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 3);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 5);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -4);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // P-CU 2: extend_mvr_flag=0, amvr_idx=1
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_EXTEND_MVR), 0);
+            assert_eq!(dec_tu(&mut dec, 4, CTX_AMVR_IDX, 3, 4), 1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), -2);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 3);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            // P-CU 3: affine_flag=1 -> NO extend_mvr_flag, affine_amvr_idx=1
+            assert_eq!(dec.decode_bin(CTX_SKIP_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_DIRECT_FLAG), 0);
+            assert_eq!(dec.decode_bin(CTX_INTRA_CU_FLAG + 3), 0);
+            assert_eq!(dec.decode_bin(CTX_AFFINE_FLAG), 1);
+            assert_eq!(dec_tu(&mut dec, 2, CTX_AFFINE_AMVR, 1, 2), 1);
+            assert_eq!(dec_tu(&mut dec, 1, CTX_REF_IDX, 2, 2), 0);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), -1);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_X), 2);
+            assert_eq!(dec_mvd_comp(&mut dec, CTX_MVD_Y), 3);
+            assert_eq!(dec.decode_bin(CTX_CTP_ZERO), 1);
+
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+    }
+
+    fn dec_isc_str_len_prefix_tu(dec: &mut RefMaecDecoder<'_>, max_val: usize) -> usize {
+        let mut val = 0usize;
+        while val < max_val {
+            let b = if val < 5 {
+                dec.decode_bin(CTX_ISC_STR_LEN_PREFIX + ((val + 1) >> 1))
+            } else {
+                dec.decode_ep()
+            };
+            if b == 1 {
+                break;
+            }
+            val += 1;
+        }
+        val
+    }
+
+    fn dec_isc_evs_ups_str_len(dec: &mut RefMaecDecoder<'_>, max_str_len: usize) -> usize {
+        let max_val_prefix = ceil_log2_usize(max_str_len);
+        let prefix = if max_str_len > 1 {
+            dec_isc_str_len_prefix_tu(dec, max_val_prefix)
+        } else {
+            0
+        };
+        if prefix == 0 {
+            return 1;
+        }
+        let base = 1usize << (prefix - 1);
+        let max_val_infix = (max_str_len - 1 - base).min(base - 1);
+        let n = ceil_log2_usize(max_val_infix + 1);
+        let infix = if n > 1 {
+            dec_fl_ep(dec, (n - 1) as u32) as usize
+        } else {
+            0
+        };
+        let thd = (1usize << n) - max_val_infix - 1;
+        let (k, suf) = if infix < thd || max_val_infix == 0 {
+            (0usize, 0usize)
+        } else {
+            (1usize, dec.decode_ep() as usize)
+        };
+        base + (infix << k) + suf - thd * k + 1
+    }
+
+    fn dec_isc_ubvs_str_len(dec: &mut RefMaecDecoder<'_>, max_str_len: usize) -> usize {
+        let max_val_prefix = ceil_log2_usize(max_str_len).saturating_sub(1);
+        let raw_prefix = if max_str_len > 2 {
+            dec_isc_str_len_prefix_tu(dec, max_val_prefix)
+        } else {
+            0
+        };
+        let (prefix, max_val_infix) = if raw_prefix == 0 {
+            (0usize, if max_str_len == 1 { 0 } else { 1 })
+        } else {
+            let p = raw_prefix + 1;
+            let base = 1usize << (p - 1);
+            (p, (max_str_len - 1 - base).min(base - 1))
+        };
+        let n = ceil_log2_usize(max_val_infix + 1);
+        let infix = if n > 1 {
+            dec_fl_ep(dec, (n - 1) as u32) as usize
+        } else {
+            0
+        };
+        let thd = (1usize << n) - max_val_infix - 1;
+        let (k, suf) = if infix < thd || max_val_infix == 0 {
+            (0usize, 0usize)
+        } else {
+            (1usize, dec.decode_ep() as usize)
+        };
+        if prefix == 0 {
+            suf + 1
+        } else {
+            (1usize << (prefix - 1)) + (infix << k) + suf - thd * k + 1
+        }
+    }
+
+    /// Literal Table 41 & Table 42 normative decoder for unit-test round-trip verification.
+    fn dec_isc_evs_ubvs_cu(
+        dec: &mut RefMaecDecoder<'_>,
+        w: usize,
+        h: usize,
+        tree_comp: TreeComp,
+        bit_depth: u32,
+        prev_pv_buf_size: usize,
+        expected_pv_types: &[u8],
+    ) -> IscEvsCu {
+        let num_total = w * h;
+        let luma_chroma = tree_comp == TreeComp::LumaChroma;
+        let trav_xy = |pos: usize| -> (usize, usize) {
+            let sy = pos / w;
+            let col = pos % w;
+            (if (sy & 1) == 0 { col } else { w - 1 - col }, sy)
+        };
+        let off_above = |sx: usize, sy: usize| -> usize {
+            if (sy & 1) == 0 { 2 * sx + 1 } else { 2 * (w - sx) - 1 }
+        };
+
+        let ups_present_flag = dec.decode_bin(CTX_ISC_UPS_PRESENT) != 0;
+        let num_new_pv = dec_egk_ep(dec, 0) as usize;
+        let num_reused_pv = if prev_pv_buf_size > 0 && num_new_pv < 15 {
+            dec_egk_ep(dec, 0) as usize
+        } else {
+            0
+        };
+        let mut reused_pv_runs = Vec::with_capacity(num_reused_pv);
+        for _ in 0..num_reused_pv {
+            reused_pv_runs.push(dec_egk_ep(dec, 0) as u8);
+        }
+        let ups_present = usize::from(ups_present_flag);
+        // Table 41 p.90: signed MaxValPvAddress may be -1 when reused == 0 && !ups_present.
+        let mut max_val_pv_addr_s = (num_reused_pv + ups_present) as isize - 1;
+        let max_val_pv_addr_upper_s = max_val_pv_addr_s + num_new_pv as isize;
+        let ups_max_length_minus1 = if ups_present_flag {
+            dec_tu(dec, num_total, CTX_ISC_UPS_MAX_LEN, 3, num_total) as u16
+        } else {
+            0
+        };
+        if num_new_pv > 0 {
+            max_val_pv_addr_s += 1;
+        }
+        let mut max_val_pv_addr = max_val_pv_addr_s.max(0) as usize;
+        let max_val_pv_addr_upper = max_val_pv_addr_upper_s.max(0) as usize;
+
+        let mut pixel_type = vec![0u8; num_total];
+        let mut pv_addr_map = vec![0usize; num_total];
+        let mut up_yonly_map = vec![1u8; num_total];
+        let mut pv_num = num_reused_pv;
+        let total_pvs = num_reused_pv + num_new_pv;
+        let mut num_coded = 0usize;
+        let mut prev_str_type = 0u8;
+        let mut strings = Vec::new();
+        let mut evs_ups_num_minus1 = Vec::new();
+
+        let dec_one = |dec: &mut RefMaecDecoder<'_>,
+                       num_coded: &mut usize,
+                       pv_num: &mut usize,
+                       max_val_pv_addr: &mut usize,
+                       prev_str_type: &mut u8,
+                       pixel_type: &mut [u8],
+                       pv_addr_map: &mut [usize],
+                       up_yonly_map: &mut [u8],
+                       strings: &mut Vec<crate::types::IscEvsString>| {
+            if total_pvs == 0 {
+                let slen = dec_isc_evs_ups_str_len(dec, (ups_max_length_minus1 as usize) + 1);
+                for k in 0..slen {
+                    let pos = *num_coded + k;
+                    let (sx, sy) = trav_xy(pos);
+                    pixel_type[pos] = 2;
+                    up_yonly_map[pos] = if luma_chroma && ((sx | sy) & 1) == 0 { 0 } else { 1 };
+                }
+                strings.push(crate::types::IscEvsString {
+                    str_type: 2,
+                    len: slen as u16,
+                    ..crate::types::IscEvsString::default()
+                });
+                *prev_str_type = 2;
+                *num_coded += slen;
+                return;
+            }
+            let mv_addr = *max_val_pv_addr;
+            let max_val = mv_addr.saturating_sub(1);
+            let n = ceil_log2_usize(mv_addr + 1);
+            let prefix = if n > 1 {
+                dec_fl_ep(dec, (n - 1) as u32) as usize
+            } else {
+                0
+            };
+            let thd = (1usize << n) - max_val - 1;
+            let (k, infix) = if prefix < thd || max_val == 0 {
+                (0usize, 0usize)
+            } else {
+                (1usize, dec.decode_ep() as usize)
+            };
+            let (sx0, sy0) = trav_xy(*num_coded);
+            let oa = off_above(sx0, sy0);
+            let special = (*num_coded == 0
+                || (*prev_str_type == 0 && pixel_type[*num_coded - oa] == 2))
+                && mv_addr != 0;
+            let suffix = if special && prefix == 0 && infix == 0 {
+                dec.decode_ep() as usize
+            } else {
+                0
+            };
+            let delta = ((prefix << k) + infix)
+                .wrapping_sub(thd * k)
+                .wrapping_sub(suffix);
+            let modulus = mv_addr + 1;
+            let pred_base = if *num_coded > 0 {
+                if *prev_str_type != 0 {
+                    pv_addr_map[*num_coded - 1] + 1
+                } else if pixel_type[*num_coded - oa] != 2 {
+                    pv_addr_map[*num_coded - oa] + 1
+                } else {
+                    mv_addr + 1
+                }
+            } else {
+                mv_addr + 1
+            };
+            let pv_addr = (delta + (pred_base % modulus)) % modulus;
+
+            if *pv_num < total_pvs && pv_addr == (mv_addr - ups_present) {
+                let slen = dec_isc_evs_ups_str_len(dec, num_total - *num_coded);
+                let actual = *pv_num;
+                *pv_num += 1;
+                if *max_val_pv_addr < max_val_pv_addr_upper {
+                    *max_val_pv_addr += 1;
+                }
+                for j in 0..slen {
+                    let pos = *num_coded + j;
+                    pixel_type[pos] = 1;
+                    pv_addr_map[pos] = actual;
+                }
+                let idx = strings.len();
+                strings.push(crate::types::IscEvsString {
+                    str_type: 1,
+                    len: slen as u16,
+                    pv_addr: actual as u8,
+                    is_new_pv: true,
+                    pv_type: expected_pv_types[idx],
+                    ..crate::types::IscEvsString::default()
+                });
+                *prev_str_type = 1;
+                *num_coded += slen;
+            } else if pv_addr < *pv_num {
+                let slen = dec_isc_evs_ups_str_len(dec, num_total - *num_coded);
+                for j in 0..slen {
+                    let pos = *num_coded + j;
+                    pixel_type[pos] = 1;
+                    pv_addr_map[pos] = pv_addr;
+                }
+                let idx = strings.len();
+                strings.push(crate::types::IscEvsString {
+                    str_type: 1,
+                    len: slen as u16,
+                    pv_addr: pv_addr as u8,
+                    is_new_pv: false,
+                    pv_type: expected_pv_types[idx],
+                    ..crate::types::IscEvsString::default()
+                });
+                *prev_str_type = 1;
+                *num_coded += slen;
+            } else {
+                let slen = dec_isc_evs_ups_str_len(dec, (ups_max_length_minus1 as usize) + 1);
+                for j in 0..slen {
+                    let pos = *num_coded + j;
+                    let (sx, sy) = trav_xy(pos);
+                    pixel_type[pos] = 2;
+                    pv_addr_map[pos] = pv_addr;
+                    up_yonly_map[pos] = if luma_chroma && ((sx | sy) & 1) == 0 { 0 } else { 1 };
+                }
+                strings.push(crate::types::IscEvsString {
+                    str_type: 2,
+                    len: slen as u16,
+                    ..crate::types::IscEvsString::default()
+                });
+                *prev_str_type = 2;
+                *num_coded += slen;
+            }
+        };
+
+        while num_coded < w {
+            dec_one(
+                dec, &mut num_coded, &mut pv_num, &mut max_val_pv_addr, &mut prev_str_type,
+                &mut pixel_type, &mut pv_addr_map, &mut up_yonly_map, &mut strings,
+            );
+        }
+        let mut first_flag = 1usize;
+        while num_coded < num_total {
+            let max_val = num_total - num_coded + first_flag - 1;
+            let nv = dec_tu(dec, max_val, CTX_ISC_EVS_UPS_NUM, 0, max_val);
+            evs_ups_num_minus1.push(nv as u16);
+            let snum = if first_flag != 0 {
+                first_flag = 0;
+                nv
+            } else {
+                nv + 1
+            };
+            for _ in 0..snum {
+                dec_one(
+                    dec, &mut num_coded, &mut pv_num, &mut max_val_pv_addr, &mut prev_str_type,
+                    &mut pixel_type, &mut pv_addr_map, &mut up_yonly_map, &mut strings,
+                );
+            }
+            if num_coded < num_total {
+                let slen = dec_isc_ubvs_str_len(dec, num_total - num_coded);
+                for j in 0..slen {
+                    let pos = num_coded + j;
+                    let (sx, sy) = trav_xy(pos);
+                    let oa = off_above(sx, sy);
+                    if pixel_type[pos - oa] == 2 {
+                        pixel_type[pos] = 2;
+                    } else {
+                        pixel_type[pos] = 0;
+                        pv_addr_map[pos] = pv_addr_map[pos - oa];
+                    }
+                }
+                strings.push(crate::types::IscEvsString {
+                    str_type: 0,
+                    len: slen as u16,
+                    ..crate::types::IscEvsString::default()
+                });
+                prev_str_type = 0;
+                num_coded += slen;
+            }
+        }
+
+        // Pass 2
+        let mut pos = 0usize;
+        for s in &mut strings {
+            let slen = s.len as usize;
+            if s.str_type == 2 {
+                s.nos_up_y = Vec::with_capacity(slen);
+                s.nos_up_cb = vec![0; slen];
+                s.nos_up_cr = vec![0; slen];
+                for j in 0..slen {
+                    s.nos_up_y.push(dec_fl_ep(dec, bit_depth) as u16);
+                    if up_yonly_map[pos + j] == 0 {
+                        s.nos_up_cb[j] = dec_fl_ep(dec, bit_depth) as u16;
+                        s.nos_up_cr[j] = dec_fl_ep(dec, bit_depth) as u16;
+                    }
+                }
+            } else if s.str_type == 1 {
+                if s.pv_type == 1 || s.pv_type == 3 {
+                    s.fopixel_y = dec_fl_ep(dec, bit_depth) as u16;
+                }
+                if s.pv_type == 2 || s.pv_type == 3 {
+                    s.fopixel_cb = dec_fl_ep(dec, bit_depth) as u16;
+                    s.fopixel_cr = dec_fl_ep(dec, bit_depth) as u16;
+                }
+            }
+            pos += slen;
+        }
+        IscEvsCu {
+            ups_present_flag,
+            num_new_pv: num_new_pv as u8,
+            num_reused_pv: num_reused_pv as u8,
+            reused_pv_runs,
+            ups_max_length_minus1,
+            evs_ups_num_minus1,
+            strings,
+        }
+    }
+
+    #[test]
+    fn test_m9_wave2_isc_evs_ubvs_roundtrip() {
+        use crate::hls::pic_hdr_init;
+        use crate::types::IscEvsString;
+
+        // 1. Exhaustive round-trip of str_length_minus1 (Table 41 UBVS & Table 42 EVS/UPS)
+        {
+            let mut bs = Bitstream::with_capacity(16384);
+            bs.set_emul_prevent(true);
+            let mut ae = MaecEncoder::new(PicType::I, 16384);
+            for max_len in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 64] {
+                for l in 1..=max_len {
+                    encode_isc_evs_ups_str_len(&mut ae, l, max_len);
+                    encode_isc_ubvs_str_len(&mut ae, l, max_len);
+                }
+            }
+            cabac_encode_lcu_end(&mut ae, true);
+            ae.finish(&mut bs);
+            write_patch_end(&mut bs);
+
+            let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::I, 254);
+            for max_len in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 64] {
+                for l in 1..=max_len {
+                    assert_eq!(dec_isc_evs_ups_str_len(&mut dec, max_len), l);
+                    assert_eq!(dec_isc_ubvs_str_len(&mut dec, max_len), l);
+                }
+            }
+            assert_eq!(dec.decode_term(), 1);
+            assert!(dec.reader.check_patch_end());
+        }
+
+        // 2. Full cabac_encode_cu_with_isc_full round-trip on 8-bit & 10-bit:
+        //    - CU1 (8-bit LumaChroma 4x4): num_new_pv=2, num_reused_pv=1, UPS+EVS+UBVS, ups_present=1, pv_type=3/1/2/0
+        //    - CU2 (8-bit LumaChroma 4x4): num_of_pv==0 (UPS-only + UBVS, ups_present=1)
+        //    - CU3 (8-bit Luma 4x4): ups_present=0, num_new_pv=1, num_reused_pv=1, pv_type=1/0 (no chroma)
+        //    - CU4 (8-bit LumaChroma 4x4): isc_subtype_flag=0 (OS) coexisting with evs_ubvs_enable=1
+        //    - CU5 (10-bit LumaChroma 4x4): 10-bit raw bypass samples, num_new_pv=1, UPS+EVS+UBVS
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.bit_depth = 8;
+        cfg.isc_enable = true;
+        cfg.isc_evs_enable = true;
+        cfg.num_intra_hmvp_cand = 12;
+        let sqh8 = sqh_init(&cfg).expect("sqh8");
+        let ph8 = pic_hdr_init(&sqh8, &cfg, PicType::I, 0, 0, 28);
+        assert_eq!(ph8.picture_isc_os_enable_flag, 1);
+        assert_eq!(ph8.picture_isc_evs_ubvs_enable_flag, 1);
+
+        let evs1 = IscEvsCu {
+            ups_present_flag: true,
+            num_new_pv: 2,
+            num_reused_pv: 1,
+            reused_pv_runs: vec![2],
+            ups_max_length_minus1: 3,
+            evs_ups_num_minus1: vec![1, 0, 0], // first=1 (1 EVS/UPS then UBVS), next=0+1 (1 UPS then UBVS), next=0+1 (EVS)
+            strings: vec![
+                // row 0 (pos 0..4): new pv 1 (len 2, pv_type=3 Y+Cb+Cr), reused pv 0 (len 2, pv_type=0)
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 1, is_new_pv: true, pv_type: 3,
+                    fopixel_y: 120, fopixel_cb: 130, fopixel_cr: 140, ..IscEvsString::default()
+                },
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 0, is_new_pv: false, pv_type: 0,
+                    ..IscEvsString::default()
+                },
+                // evs_ups_num=1 (first): 1 new pv 2 (len 2, pv_type=1 Y-only) + UBVS (len 4)
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 2, is_new_pv: true, pv_type: 1,
+                    fopixel_y: 77, ..IscEvsString::default()
+                },
+                IscEvsString { str_type: 0, len: 4, ..IscEvsString::default() },
+                // evs_ups_num=0 (+1=1): UPS (len 2, pos 10=(2,2) even! -> cb/cr at j=0, pos 11=(3,2) odd x) + UBVS (len 2)
+                // wait: pos 0..4 (row0: 2+2), pos 4..6 (row1: 2), pos 6..10 (UBVS len 4: 2 in row1 + 2 in row2=(0,2),(1,2)),
+                //       pos 10..12 (UPS len 2: (2,2) even -> j=0, (3,2) odd -> j=1)!
+                IscEvsString {
+                    str_type: 2, len: 2,
+                    nos_up_y: vec![11, 22], nos_up_cb: vec![155, 0], nos_up_cr: vec![166, 0],
+                    ..IscEvsString::default()
+                },
+                IscEvsString { str_type: 0, len: 2, ..IscEvsString::default() },
+                // evs_ups_num=0 (+1=1): reactivate pv 2 UV-only (len 2, pv_type=2 Cb+Cr) covering pos 14..16
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 2, is_new_pv: false, pv_type: 2,
+                    fopixel_cb: 90, fopixel_cr: 95, ..IscEvsString::default()
+                },
+            ],
+        };
+
+        let evs2 = IscEvsCu {
+            ups_present_flag: true,
+            num_new_pv: 0,
+            num_reused_pv: 0,
+            reused_pv_runs: vec![],
+            ups_max_length_minus1: 3,
+            evs_ups_num_minus1: vec![0, 1], // first=0 (UBVS len 4), then 1+1=2 (UPS len 4 + UPS len 4)
+            strings: vec![
+                // row 0 (pos 0..4): (0,0) even, (1,0) odd, (2,0) even, (3,0) odd
+                IscEvsString {
+                    str_type: 2, len: 4,
+                    nos_up_y: vec![10, 20, 30, 40],
+                    nos_up_cb: vec![110, 0, 130, 0],
+                    nos_up_cr: vec![210, 0, 230, 0],
+                    ..IscEvsString::default()
+                },
+                // UBVS len 4 (pos 4..8)
+                IscEvsString { str_type: 0, len: 4, ..IscEvsString::default() },
+                // row 2 (pos 8..12): (0,2) even, (1,2) odd, (2,2) even, (3,2) odd
+                IscEvsString {
+                    str_type: 2, len: 4,
+                    nos_up_y: vec![50, 60, 70, 80],
+                    nos_up_cb: vec![140, 0, 160, 0],
+                    nos_up_cr: vec![170, 0, 180, 0],
+                    ..IscEvsString::default()
+                },
+                // row 3 (pos 12..16): y=3 odd -> Y-only
+                IscEvsString {
+                    str_type: 2, len: 4,
+                    nos_up_y: vec![91, 92, 93, 94],
+                    nos_up_cb: vec![0, 0, 0, 0],
+                    nos_up_cr: vec![0, 0, 0, 0],
+                    ..IscEvsString::default()
+                },
+            ],
+        };
+
+        let evs3 = IscEvsCu {
+            ups_present_flag: false,
+            num_new_pv: 1,
+            num_reused_pv: 1,
+            reused_pv_runs: vec![0],
+            ups_max_length_minus1: 0,
+            evs_ups_num_minus1: vec![0], // first=0 -> UBVS covers remaining 12 pixels
+            strings: vec![
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 1, is_new_pv: true, pv_type: 1,
+                    fopixel_y: 201, ..IscEvsString::default()
+                },
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 0, is_new_pv: false, pv_type: 0,
+                    ..IscEvsString::default()
+                },
+                IscEvsString { str_type: 0, len: 12, ..IscEvsString::default() },
+            ],
+        };
+
+        let os4 = vec![IscPart {
+            match_type: 1,
+            len: 16,
+            sv_above: true,
+            sv: Mv::new(0, -1),
+            ..IscPart::default()
+        }];
+
+        let mut bs = Bitstream::with_capacity(8192);
+        bs.set_emul_prevent(true);
+        let mut ae = MaecEncoder::new(PicType::I, 8192);
+
+        let cu_evs_lc = CuInfo {
+            x: 0, y: 0, w: 4, h: 4,
+            tree_comp: TreeComp::LumaChroma, pred_mode: PredMode::Isc, isc_subtype_flag: 1,
+            ..CuInfo::default()
+        };
+        let cu_evs_l = CuInfo {
+            x: 8, y: 0, w: 4, h: 4,
+            tree_comp: TreeComp::Luma, pred_mode: PredMode::Isc, isc_subtype_flag: 1,
+            ..CuInfo::default()
+        };
+        let cu_os = CuInfo {
+            x: 12, y: 0, w: 4, h: 4,
+            tree_comp: TreeComp::LumaChroma, pred_mode: PredMode::Isc, isc_subtype_flag: 0,
+            ..CuInfo::default()
+        };
+        cabac_encode_cu_with_isc_full(&mut ae, &sqh8, &ph8, None, None, 0, &cu_evs_lc, None, None, None, None, false, None, Some(&evs1), 5);
+        cabac_encode_cu_with_isc_full(&mut ae, &sqh8, &ph8, None, None, 0, &cu_evs_lc, None, None, None, None, false, None, Some(&evs2), 0);
+        cabac_encode_cu_with_isc_full(&mut ae, &sqh8, &ph8, None, None, 0, &cu_evs_l, None, None, None, None, false, None, Some(&evs3), 3);
+        cabac_encode_cu_with_isc_full(&mut ae, &sqh8, &ph8, None, None, 0, &cu_os, None, None, None, None, false, Some(&os4), None, 0);
+        cabac_encode_lcu_end(&mut ae, true);
+        ae.finish(&mut bs);
+        write_patch_end(&mut bs);
+
+        let mut dec = RefMaecDecoder::new(bs.as_slice(), PicType::I, 254);
+        assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ISC_SUBTYPE_FLAG), 1);
+        assert_eq!(dec_isc_evs_ubvs_cu(&mut dec, 4, 4, TreeComp::LumaChroma, 8, 5, &[3, 0, 1, 0, 0, 0, 2]), evs1);
+        assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ISC_SUBTYPE_FLAG), 1);
+        assert_eq!(dec_isc_evs_ubvs_cu(&mut dec, 4, 4, TreeComp::LumaChroma, 8, 0, &[0, 0, 0, 0]), evs2);
+        assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ISC_SUBTYPE_FLAG), 1);
+        assert_eq!(dec_isc_evs_ubvs_cu(&mut dec, 4, 4, TreeComp::Luma, 8, 3, &[1, 0, 0]), evs3);
+        assert_eq!(dec.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec.decode_bin(CTX_ISC_SUBTYPE_FLAG), 0);
+        assert_eq!(dec_isc_os_cu(&mut dec, 8, sqh8.chroma_format, 4, 4, TreeComp::LumaChroma), os4);
+        assert_eq!(dec.decode_term(), 1);
+        assert!(dec.reader.check_patch_end());
+
+        // 10-bit EVS/UBVS check (sample values > 255)
+        let mut cfg10 = cfg.clone();
+        cfg10.bit_depth = 10;
+        let sqh10 = sqh_init(&cfg10).expect("sqh10");
+        let ph10 = pic_hdr_init(&sqh10, &cfg10, PicType::I, 0, 0, 28);
+        let evs10 = IscEvsCu {
+            ups_present_flag: true,
+            num_new_pv: 1,
+            num_reused_pv: 0,
+            reused_pv_runs: vec![],
+            ups_max_length_minus1: 1,
+            evs_ups_num_minus1: vec![0],
+            strings: vec![
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 0, is_new_pv: true, pv_type: 3,
+                    fopixel_y: 900, fopixel_cb: 512, fopixel_cr: 1023, ..IscEvsString::default()
+                },
+                IscEvsString {
+                    str_type: 2, len: 2,
+                    nos_up_y: vec![777, 888], nos_up_cb: vec![666, 0], nos_up_cr: vec![999, 0],
+                    ..IscEvsString::default()
+                },
+                IscEvsString { str_type: 0, len: 12, ..IscEvsString::default() },
+            ],
+        };
+        let mut bs10 = Bitstream::with_capacity(4096);
+        bs10.set_emul_prevent(true);
+        let mut ae10 = MaecEncoder::new(PicType::I, 4096);
+        cabac_encode_cu_with_isc_full(&mut ae10, &sqh10, &ph10, None, None, 0, &cu_evs_lc, None, None, None, None, false, None, Some(&evs10), 0);
+        cabac_encode_lcu_end(&mut ae10, true);
+        ae10.finish(&mut bs10);
+        write_patch_end(&mut bs10);
+        let mut dec10 = RefMaecDecoder::new(bs10.as_slice(), PicType::I, 254);
+        assert_eq!(dec10.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec10.decode_bin(CTX_ISC_SUBTYPE_FLAG), 1);
+        assert_eq!(dec_isc_evs_ubvs_cu(&mut dec10, 4, 4, TreeComp::LumaChroma, 10, 0, &[3, 0, 0]), evs10);
+        assert_eq!(dec10.decode_term(), 1);
+        assert!(dec10.reader.check_patch_end());
+
+        // Regression test for Table 41 signed MaxValPvAddress = -1 -> 0 / 1:
+        // num_reused_pv == 0, ups_present_flag == false, num_new_pv == 1 (solid + UBVS) and num_new_pv == 2 (two-color no UPS).
+        let evs_1pv = IscEvsCu {
+            ups_present_flag: false,
+            num_new_pv: 1,
+            num_reused_pv: 0,
+            reused_pv_runs: vec![],
+            ups_max_length_minus1: 0,
+            evs_ups_num_minus1: vec![0],
+            strings: vec![
+                IscEvsString {
+                    str_type: 1, len: 4, pv_addr: 0, is_new_pv: true, pv_type: 3,
+                    fopixel_y: 128, fopixel_cb: 128, fopixel_cr: 128, ..IscEvsString::default()
+                },
+                IscEvsString { str_type: 0, len: 12, ..IscEvsString::default() },
+            ],
+        };
+        let evs_2pv = IscEvsCu {
+            ups_present_flag: false,
+            num_new_pv: 2,
+            num_reused_pv: 0,
+            reused_pv_runs: vec![],
+            ups_max_length_minus1: 0,
+            evs_ups_num_minus1: vec![0],
+            strings: vec![
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 0, is_new_pv: true, pv_type: 3,
+                    fopixel_y: 50, fopixel_cb: 100, fopixel_cr: 150, ..IscEvsString::default()
+                },
+                IscEvsString {
+                    str_type: 1, len: 2, pv_addr: 1, is_new_pv: true, pv_type: 3,
+                    fopixel_y: 200, fopixel_cb: 110, fopixel_cr: 160, ..IscEvsString::default()
+                },
+                IscEvsString { str_type: 0, len: 12, ..IscEvsString::default() },
+            ],
+        };
+        let mut bs_np = Bitstream::with_capacity(4096);
+        bs_np.set_emul_prevent(true);
+        let mut ae_np = MaecEncoder::new(PicType::I, 4096);
+        cabac_encode_cu_with_isc_full(&mut ae_np, &sqh8, &ph8, None, None, 0, &cu_evs_lc, None, None, None, None, false, None, Some(&evs_1pv), 0);
+        cabac_encode_cu_with_isc_full(&mut ae_np, &sqh8, &ph8, None, None, 0, &cu_evs_lc, None, None, None, None, false, None, Some(&evs_2pv), 0);
+        cabac_encode_lcu_end(&mut ae_np, true);
+        ae_np.finish(&mut bs_np);
+        write_patch_end(&mut bs_np);
+        let mut dec_np = RefMaecDecoder::new(bs_np.as_slice(), PicType::I, 254);
+        assert_eq!(dec_np.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec_np.decode_bin(CTX_ISC_SUBTYPE_FLAG), 1);
+        assert_eq!(dec_isc_evs_ubvs_cu(&mut dec_np, 4, 4, TreeComp::LumaChroma, 8, 0, &[3, 0]), evs_1pv);
+        assert_eq!(dec_np.decode_bin(CTX_ISC_IBC_FLAG), 1);
+        assert_eq!(dec_np.decode_bin(CTX_ISC_SUBTYPE_FLAG), 1);
+        assert_eq!(dec_isc_evs_ubvs_cu(&mut dec_np, 4, 4, TreeComp::LumaChroma, 8, 0, &[3, 3, 0]), evs_2pv);
+        assert_eq!(dec_np.decode_term(), 1);
+        assert!(dec_np.reader.check_patch_end());
     }
 }

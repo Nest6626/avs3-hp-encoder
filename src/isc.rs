@@ -8,7 +8,8 @@
 use crate::ibc::IntraHmvpTable;
 use crate::simd::{crc32c_4pel_u16, crc32c_u32};
 use crate::types::{
-    Avs3PatchHdr, Avs3Pic, Avs3Sqh, IscPart, Mv, Pel, AVS3_MAX_INTRA_HMVP_CAND,
+    avs3_log2, Avs3PatchHdr, Avs3Pic, Avs3Sqh, CuInfo, IscEvsCu, IscEvsRowState, IscEvsString,
+    IscPart, Mv, Pel, TreeComp, AVS3_MAX_INTRA_HMVP_CAND,
 };
 
 /// Maximum ISC CU width/height (Table 35: `width <= 32 && height <= 32`).
@@ -1659,6 +1660,1261 @@ pub fn isc_os_search_cu(
 }
 
 /* =========================================================================
+ * ISC EVS/UBVS Submode (Tables 41–42, Sec 9.5.6.5.3–6, Sec 9.7.3.3)
+ * =========================================================================
+ *
+ * NOTE on coordinate convention:
+ * `IscEvsRowState::prev_pp_info_list` stores **picture-absolute** `(x, y)`
+ * coordinates (`[-1, -1]` sentinel). Because `LcuRx0` and `LcuRy0` are
+ * multiples of `lcu_size >= 16` (always even and `vSize`-aligned), parity
+ * `((x | y) & 1)` and `vSize`-region checks `(x >> log2_vsize)` are identical
+ * to `(x - LcuRx0, y - LcuRy0)` while allowing `isc_evs_ubvs_predict_cu` to
+ * index `pic` directly across rows and patches without extra origin arguments.
+ */
+
+/// Maximum total PVs (`num_new_pv + num_reused_pv`) allowed for a `w x h` CU (Sec 9.5.6.5.6).
+#[inline]
+pub fn isc_evs_max_pv(w: usize, h: usize) -> usize {
+    let area = w * h;
+    if area > 64 {
+        15
+    } else if area > 32 {
+        10
+    } else if area > 16 {
+        5
+    } else {
+        2
+    }
+}
+
+/// Number of left LCUs whose reconstructed pixels remain resident in `LcuRowBuf`.
+#[inline]
+fn isc_evs_n_left(lcu_size: usize) -> usize {
+    let lcu_log2 = avs3_log2(lcu_size);
+    (1usize << ((7 - lcu_log2) << 1)) - usize::from(lcu_log2 < 7)
+}
+
+/// Check LCU128 colocated 64x64 VPDU rule (Sec 9.5.6.5.4 / 9.5.6.5.6).
+#[inline]
+fn isc_evs_lcu128_vpdu_ok(px: usize, py: usize, cur_x: usize, cur_y: usize, lcu_size: usize) -> bool {
+    if lcu_size != 128 {
+        return true;
+    }
+    if px / 128 >= cur_x / 128 {
+        return true;
+    }
+    let coloc_vx = ((px + 128) / 64) * 64;
+    let coloc_vy = (py / 64) * 64;
+    let cur_vx = (cur_x / 64) * 64;
+    let cur_vy = (cur_y / 64) * 64;
+    !(cur_vx == coloc_vx && cur_vy == coloc_vy)
+}
+
+/// Update `IscEvsRowState` at the start of an LCU (`lcu_x`, `lcu_y`, `patch_x0` in pixels).
+/// - Resets row history when starting a new LCU row inside a patch (`lcu_x == patch_x0`).
+/// - Otherwise migrates PVs leaving the `[cur_lcu - N, cur_lcu]` / LCU128 VPDU window into `evs_dpb`
+///   per Section 9.5.6.5.4 (pp.223–224).
+pub fn isc_evs_on_lcu_start(
+    row_state: &mut IscEvsRowState,
+    pic: &Avs3Pic,
+    lcu_x: usize,
+    lcu_y: usize,
+    lcu_size: usize,
+    patch_x0: usize,
+) {
+    if lcu_x == patch_x0 {
+        row_state.reset();
+        return;
+    }
+
+    let n_left = isc_evs_n_left(lcu_size);
+    let cur_lcu_ix = lcu_x / lcu_size;
+    let min_lcu_ix = cur_lcu_ix.saturating_sub(n_left).max(patch_x0 / lcu_size);
+    let min_x = min_lcu_ix * lcu_size;
+    let cur_lcu_iy = lcu_y / lcu_size;
+
+    let mut tmp_dpb = [[0 as Pel; 28]; 3];
+    let mut cnt = 0usize;
+    let buf_sz = row_state.prev_pv_buf_size.min(28);
+
+    for i in 0..buf_sz {
+        let px = row_state.prev_pp_info_list[i][0];
+        let py = row_state.prev_pp_info_list[i][1];
+        if px < 0 || py < 0 {
+            continue;
+        }
+        let ux = px as usize;
+        let uy = py as usize;
+        let in_window = uy / lcu_size == cur_lcu_iy
+            && ux >= min_x
+            && ux < lcu_x + lcu_size
+            && isc_evs_lcu128_vpdu_ok(ux, uy, lcu_x, lcu_y, lcu_size);
+
+        if in_window {
+            row_state.prev_evs_dpb_index[i] = 28;
+            row_state.prev_evs_dpb_reactivated_yonly[i] = 0;
+        } else {
+            let old_idx = row_state.prev_evs_dpb_index[i];
+            if old_idx >= 0 && (old_idx as usize) < 28 {
+                let oi = old_idx as usize;
+                tmp_dpb[0][cnt] = row_state.evs_dpb[0][oi];
+                if row_state.prev_fop_yonly[i] == 0 {
+                    tmp_dpb[1][cnt] = row_state.evs_dpb[1][oi];
+                    tmp_dpb[2][cnt] = row_state.evs_dpb[2][oi];
+                }
+            } else if ux < pic.coded_w && uy < pic.coded_h {
+                tmp_dpb[0][cnt] = pic.y_buf[pic.y_origin + uy * pic.stride_y + ux];
+                if row_state.prev_fop_yonly[i] == 0 {
+                    tmp_dpb[1][cnt] =
+                        pic.u_buf[pic.c_origin + (uy >> 1) * pic.stride_c + (ux >> 1)];
+                    tmp_dpb[2][cnt] =
+                        pic.v_buf[pic.c_origin + (uy >> 1) * pic.stride_c + (ux >> 1)];
+                }
+            }
+            row_state.prev_evs_dpb_index[i] = cnt as i8;
+            cnt += 1;
+        }
+    }
+
+    row_state.evs_dpb = tmp_dpb;
+}
+
+/// Internal execution snapshot of one EVS/UBVS CU per Tables 41–42.
+struct EvsCuExec {
+    pp: [[i32; 2]; 15],
+    fop_yonly: [u8; 15],
+    evs_dpb_idx: [i8; 15],
+    evs_react_yonly: [u8; 15],
+    comp_luma_fop: [u8; 15],
+    pv_val_y: [Pel; 15],
+    pv_val_u: [Pel; 15],
+    pv_val_v: [Pel; 15],
+    pv_num: usize,
+    pixel_type: [u8; ISC_MAX_CU_PIXELS],
+    pixel_pv_addr: [u8; ISC_MAX_CU_PIXELS],
+    pixel_ups_idx: [u16; ISC_MAX_CU_PIXELS],
+    pv_flag: [bool; ISC_MAX_CU_PIXELS],
+    ups_y: Vec<Pel>,
+    ups_u: Vec<Pel>,
+    ups_v: Vec<Pel>,
+    ups_has_uv: Vec<bool>,
+    prev_pp_after_reuse: [[i32; 2]; 28],
+}
+
+/// Execute Table 41 & Table 42 state transitions for one CU.
+fn simulate_evs_cu(
+    pic: &Avs3Pic,
+    row_state: &IscEvsRowState,
+    cu: &CuInfo,
+    evs: &IscEvsCu,
+    lcu_size: usize,
+) -> Result<EvsCuExec, &'static str> {
+    let w = cu.w;
+    let h = cu.h;
+    if !(4..=ISC_MAX_CU_SIZE).contains(&w)
+        || !(4..=ISC_MAX_CU_SIZE).contains(&h)
+        || !w.is_power_of_two()
+        || !h.is_power_of_two()
+    {
+        return Err("EVS CU size must be power-of-two in 4..=32");
+    }
+    let total = w * h;
+    let has_chroma = cu.tree_comp == TreeComp::LumaChroma;
+    let v_size = lcu_size.min(64).max(4);
+    let log2_v = avs3_log2(v_size);
+
+    let mut ex = EvsCuExec {
+        pp: [[-1; 2]; 15],
+        fop_yonly: [0; 15],
+        evs_dpb_idx: [28; 15],
+        evs_react_yonly: [0; 15],
+        comp_luma_fop: [0; 15],
+        pv_val_y: [0; 15],
+        pv_val_u: [0; 15],
+        pv_val_v: [0; 15],
+        pv_num: 0,
+        pixel_type: [0; ISC_MAX_CU_PIXELS],
+        pixel_pv_addr: [0; ISC_MAX_CU_PIXELS],
+        pixel_ups_idx: [0; ISC_MAX_CU_PIXELS],
+        pv_flag: [false; ISC_MAX_CU_PIXELS],
+        ups_y: Vec::new(),
+        ups_u: Vec::new(),
+        ups_v: Vec::new(),
+        ups_has_uv: Vec::new(),
+        prev_pp_after_reuse: row_state.prev_pp_info_list,
+    };
+
+    /* Step 1: Load reused PVs from row_state (Table 41 p.89) */
+    let num_new = evs.num_new_pv as usize;
+    let num_reused = evs.num_reused_pv as usize;
+    if num_new + num_reused > isc_evs_max_pv(w, h) {
+        return Err("EVS numOfP exceeds normative limit");
+    }
+    if evs.reused_pv_runs.len() != num_reused {
+        return Err("EVS reused_pv_runs length mismatch");
+    }
+    let prev_sz = row_state.prev_pv_buf_size.min(28);
+    if num_reused > 0 && (prev_sz == 0 || num_new >= 15) {
+        return Err("EVS reused PV forbidden when prev_pv_buf_size==0 or num_new>=15");
+    }
+
+    let mut k = 0usize;
+    for &run in &evs.reused_pv_runs {
+        k += run as usize;
+        if k >= prev_sz || ex.pv_num >= 15 {
+            return Err("EVS reused_pv_runs index out of bounds");
+        }
+        let px = ex.prev_pp_after_reuse[k][0];
+        let py = ex.prev_pp_after_reuse[k][1];
+        if px < 0 || py < 0 {
+            return Err("EVS reused PV points to invalid sentinel");
+        }
+        let slot = ex.pv_num;
+        ex.pp[slot] = [px, py];
+        ex.fop_yonly[slot] = row_state.prev_fop_yonly[k];
+        ex.evs_dpb_idx[slot] = row_state.prev_evs_dpb_index[k];
+        ex.evs_react_yonly[slot] = row_state.prev_evs_dpb_reactivated_yonly[k];
+        ex.comp_luma_fop[slot] = row_state.prev_comp_luma_freq_occur_pos[k];
+
+        let di = ex.evs_dpb_idx[slot];
+        if di >= 0 && (di as usize) < 28 {
+            let d = di as usize;
+            ex.pv_val_y[slot] = row_state.evs_dpb[0][d];
+            if ex.fop_yonly[slot] == 0 {
+                ex.pv_val_u[slot] = row_state.evs_dpb[1][d];
+                ex.pv_val_v[slot] = row_state.evs_dpb[2][d];
+            }
+        } else {
+            let ux = px as usize;
+            let uy = py as usize;
+            if ux < pic.coded_w && uy < pic.coded_h {
+                ex.pv_val_y[slot] = pic.y_buf[pic.y_origin + uy * pic.stride_y + ux];
+                if ex.fop_yonly[slot] == 0 {
+                    ex.pv_val_u[slot] =
+                        pic.u_buf[pic.c_origin + (uy >> 1) * pic.stride_c + (ux >> 1)];
+                    ex.pv_val_v[slot] =
+                        pic.v_buf[pic.c_origin + (uy >> 1) * pic.stride_c + (ux >> 1)];
+                }
+            }
+        }
+
+        ex.prev_pp_after_reuse[k] = [-1, -1];
+        ex.pv_num += 1;
+        k += 1;
+    }
+
+    /* Step 2: Walk strings along TravScan (Tables 41–42) */
+    let mut pos = 0usize;
+    let mut new_seen = 0usize;
+    for s in &evs.strings {
+        let len = s.len as usize;
+        if len == 0 || pos + len > total {
+            return Err("EVS string length out of bounds");
+        }
+        match s.str_type {
+            0 => {
+                /* UBVS: copy from pixel directly above */
+                for _ in 0..len {
+                    let (xj, yj) = isc_trav_scan_xy(w, pos);
+                    if yj == 0 {
+                        return Err("UBVS cannot appear on first row of CU");
+                    }
+                    let offset_above = if (yj & 1) == 0 {
+                        2 * xj + 1
+                    } else {
+                        2 * (w - xj) - 1
+                    };
+                    if pos < offset_above {
+                        return Err("UBVS offsetAbove out of bounds");
+                    }
+                    let src = pos - offset_above;
+                    ex.pv_flag[pos] = false;
+                    if ex.pixel_type[src] == 2 {
+                        ex.pixel_type[pos] = 2;
+                        ex.pixel_ups_idx[pos] = ex.pixel_ups_idx[src];
+                    } else {
+                        let addr = ex.pixel_pv_addr[src] as usize;
+                        ex.pixel_type[pos] = 0;
+                        ex.pixel_pv_addr[pos] = addr as u8;
+                        if has_chroma && ((xj | yj) & 1) == 0 && ex.evs_react_yonly[addr] == 1 {
+                            ex.pp[addr] = [(cu.x + xj) as i32, (cu.y + yj) as i32];
+                            ex.evs_dpb_idx[addr] = 28;
+                            ex.evs_react_yonly[addr] = 0;
+                            ex.pv_flag[pos] = true;
+                        }
+                    }
+                    pos += 1;
+                }
+            }
+            1 => {
+                /* EVS: equal-value string */
+                let addr = if s.is_new_pv {
+                    if ex.pv_num >= num_reused + num_new || ex.pv_num >= 15 {
+                        return Err("EVS too many new PVs");
+                    }
+                    let a = ex.pv_num;
+                    let (x0, y0) = isc_trav_scan_xy(w, pos);
+                    ex.pp[a] = [(cu.x + x0) as i32, (cu.y + y0) as i32];
+                    ex.fop_yonly[a] = u8::from(has_chroma);
+                    ex.evs_dpb_idx[a] = 28;
+                    ex.evs_react_yonly[a] = 0;
+                    ex.comp_luma_fop[a] = u8::from(!has_chroma);
+                    ex.pv_val_y[a] = s.fopixel_y;
+                    for j in 0..len {
+                        ex.pv_flag[pos + j] = false;
+                    }
+                    ex.pv_num += 1;
+                    new_seen += 1;
+                    a
+                } else {
+                    let a = s.pv_addr as usize;
+                    if a >= ex.pv_num {
+                        return Err("EVS pv_addr out of range");
+                    }
+                    a
+                };
+
+                /* Chroma reactivation & fopixel updates (Table 42 pp.97–99) */
+                if has_chroma && ex.fop_yonly[addr] != 0 {
+                    let pv_x = ex.pp[addr][0].max(0) as usize;
+                    let pv_y = ex.pp[addr][1].max(0) as usize;
+                    if (pv_x >> log2_v) != (cu.x >> log2_v) || (pv_y >> log2_v) != (cu.y >> log2_v)
+                    {
+                        let (x0, y0) = isc_trav_scan_xy(w, pos);
+                        ex.pp[addr] = [(cu.x + x0) as i32, (cu.y + y0) as i32];
+                        ex.evs_dpb_idx[addr] = 28;
+                    }
+                    for j in 0..len {
+                        let (xj, yj) = isc_trav_scan_xy(w, pos + j);
+                        if ((xj | yj) & 1) == 0 {
+                            ex.pp[addr] = [(cu.x + xj) as i32, (cu.y + yj) as i32];
+                            ex.pv_flag[pos + j] = true;
+                            ex.fop_yonly[addr] = 0;
+                            ex.pv_val_u[addr] = s.fopixel_cb;
+                            ex.pv_val_v[addr] = s.fopixel_cr;
+                            break;
+                        }
+                    }
+                } else if has_chroma && addr < num_reused {
+                    if ex.evs_dpb_idx[addr] < 28 {
+                        let (x0, y0) = isc_trav_scan_xy(w, pos);
+                        ex.pp[addr] = [(cu.x + x0) as i32, (cu.y + y0) as i32];
+                        ex.evs_react_yonly[addr] = 1;
+                    }
+                    for j in 0..len {
+                        let (xj, yj) = isc_trav_scan_xy(w, pos + j);
+                        let pv_x = ex.pp[addr][0].max(0) as usize;
+                        let pv_y = ex.pp[addr][1].max(0) as usize;
+                        let diff_vpdu = (pv_x >> log2_v) != (cu.x >> log2_v)
+                            || (pv_y >> log2_v) != (cu.y >> log2_v);
+                        if ((xj | yj) & 1) == 0 && (diff_vpdu || ex.evs_dpb_idx[addr] < 28) {
+                            ex.pp[addr] = [(cu.x + xj) as i32, (cu.y + yj) as i32];
+                            ex.pv_flag[pos + j] = true;
+                            ex.evs_dpb_idx[addr] = 28;
+                            ex.evs_react_yonly[addr] = 0;
+                            break;
+                        }
+                    }
+                }
+
+                for j in 0..len {
+                    ex.pixel_type[pos + j] = 1;
+                    ex.pixel_pv_addr[pos + j] = addr as u8;
+                }
+                pos += len;
+            }
+            2 => {
+                /* UPS: unmatched pixel string */
+                if !evs.ups_present_flag {
+                    return Err("UPS string present when ups_present_flag==false");
+                }
+                if len > (evs.ups_max_length_minus1 as usize) + 1 {
+                    return Err("UPS string length exceeds ups_max_length_minus1+1");
+                }
+                if s.nos_up_y.len() != len {
+                    return Err("UPS nos_up_y length mismatch");
+                }
+                for j in 0..len {
+                    let (xj, yj) = isc_trav_scan_xy(w, pos);
+                    let u_idx = ex.ups_y.len();
+                    let want_uv = has_chroma && ((xj | yj) & 1) == 0;
+                    ex.pixel_type[pos] = 2;
+                    ex.pixel_ups_idx[pos] = u_idx as u16;
+                    ex.pv_flag[pos] = false;
+                    ex.ups_y.push(s.nos_up_y[j]);
+                    ex.ups_has_uv.push(want_uv);
+                    if want_uv {
+                        let cb = s.nos_up_cb.get(j).copied().unwrap_or(0);
+                        let cr = s.nos_up_cr.get(j).copied().unwrap_or(0);
+                        ex.ups_u.push(cb);
+                        ex.ups_v.push(cr);
+                    } else {
+                        ex.ups_u.push(0);
+                        ex.ups_v.push(0);
+                    }
+                    pos += 1;
+                }
+            }
+            _ => return Err("Invalid EVS string str_type"),
+        }
+    }
+
+    if pos != total {
+        return Err("EVS strings do not cover exact CU pixel count");
+    }
+    if new_seen != num_new {
+        return Err("EVS new PV string count does not match num_new_pv");
+    }
+    Ok(ex)
+}
+
+/// Validate an ISC EVS/UBVS CU against Section 9.5.6.5.6 & Table 41–42 constraints.
+pub fn isc_evs_validate_cu(
+    cu: &CuInfo,
+    evs: &IscEvsCu,
+    row_state: &IscEvsRowState,
+    lcu_size: usize,
+    patch_x0: usize,
+    patch_y0: usize,
+) -> Result<(), &'static str> {
+    let w = cu.w;
+    let h = cu.h;
+    if !(4..=ISC_MAX_CU_SIZE).contains(&w)
+        || !(4..=ISC_MAX_CU_SIZE).contains(&h)
+        || !w.is_power_of_two()
+        || !h.is_power_of_two()
+    {
+        return Err("EVS CU size must be power-of-two in 4..=32");
+    }
+    let total = w * h;
+    let max_pv = isc_evs_max_pv(w, h);
+    let num_new = evs.num_new_pv as usize;
+    let num_reused = evs.num_reused_pv as usize;
+    if num_new + num_reused > max_pv {
+        return Err("EVS numOfP exceeds CU-size budget");
+    }
+    if evs.reused_pv_runs.len() != num_reused {
+        return Err("EVS reused_pv_runs length mismatch");
+    }
+    let prev_sz = row_state.prev_pv_buf_size.min(28);
+    if num_reused > 0 && (prev_sz == 0 || num_new >= 15) {
+        return Err("EVS reused PV illegal for current row_state/num_new");
+    }
+
+    /* Validate reused PV bounds & LCU128 VPDU constraint */
+    let n_left = isc_evs_n_left(lcu_size);
+    let cur_lcu_ix = cu.x / lcu_size;
+    let min_x = cur_lcu_ix.saturating_sub(n_left).max(patch_x0 / lcu_size) * lcu_size;
+    let cur_lcu_iy = cu.y / lcu_size;
+    let mut k = 0usize;
+    let mut pv_num = 0usize;
+    for &run in &evs.reused_pv_runs {
+        k += run as usize;
+        if k >= prev_sz {
+            return Err("EVS reused PV index out of range");
+        }
+        let px = row_state.prev_pp_info_list[k][0];
+        let py = row_state.prev_pp_info_list[k][1];
+        if px < 0 || py < 0 {
+            return Err("EVS reused PV invalid sentinel");
+        }
+        let ux = px as usize;
+        let uy = py as usize;
+        if row_state.prev_evs_dpb_index[k] == 28 {
+            if ux < min_x || uy < patch_y0 || uy / lcu_size != cur_lcu_iy {
+                return Err("EVS resident PV outside allowed patch/LCU window");
+            }
+            if !isc_evs_lcu128_vpdu_ok(ux, uy, cu.x, cu.y, lcu_size) {
+                return Err("EVS resident PV violates LCU128 VPDU rule");
+            }
+        }
+        pv_num += 1;
+        k += 1;
+    }
+
+    /* Validate string coverage, UBVS row/split rules, evs_ups_num_minus1, Table 42 pv_address, and budget */
+    let total_pvs = num_reused + num_new;
+    let max_budget = total >> 2;
+    let mut pos = 0usize;
+    let mut budget = 0usize;
+    let mut new_seen = 0usize;
+    let mut group_idx = 0usize;
+    let mut expected_in_group: Option<usize> = None;
+    let mut in_row0 = true;
+
+    /* Table 41 p.90 signed MaxValPvAddress tracking */
+    let mut mv_addr: isize =
+        (num_reused as isize) - 1 + isize::from(evs.ups_present_flag);
+    let mv_addr_upper: isize = mv_addr + (num_new as isize);
+    if num_new > 0 {
+        mv_addr += 1;
+    }
+    let mut pixel_type = [0u8; ISC_MAX_CU_PIXELS];
+    let mut pixel_pv_addr = [0u8; ISC_MAX_CU_PIXELS];
+    let mut prev_str_type: Option<u8> = None;
+
+    for s in &evs.strings {
+        let len = s.len as usize;
+        if len == 0 || pos + len > total {
+            return Err("EVS string length out of bounds");
+        }
+        match s.str_type {
+            0 => {
+                if pos < w {
+                    return Err("UBVS not allowed on row 0");
+                }
+                if in_row0 {
+                    /* Table 41 p.90: group 0 is coded at pos == w even when StringNum == 0 */
+                    let g0 = *evs
+                        .evs_ups_num_minus1
+                        .get(group_idx)
+                        .ok_or("Missing initial evs_ups_num_minus1 entry")?
+                        as usize;
+                    if g0 != 0 {
+                        return Err("Initial evs_ups_num_minus1 must be 0 before immediate UBVS");
+                    }
+                    group_idx += 1;
+                    in_row0 = false;
+                    expected_in_group = None;
+                } else if let Some(rem_g) = expected_in_group {
+                    if rem_g != 0 {
+                        return Err("UBVS inside EVS/UPS group");
+                    }
+                    expected_in_group = None;
+                } else {
+                    return Err("Consecutive UBVS strings not allowed");
+                }
+                for j in 0..len {
+                    let p = pos + j;
+                    let (xj, yj) = isc_trav_scan_xy(w, p);
+                    let offset_above = if (yj & 1) == 0 {
+                        2 * xj + 1
+                    } else {
+                        2 * (w - xj) - 1
+                    };
+                    let src = p - offset_above;
+                    if pixel_type[src] == 2 {
+                        pixel_type[p] = 2;
+                    } else {
+                        pixel_type[p] = 0;
+                        pixel_pv_addr[p] = pixel_pv_addr[src];
+                    }
+                }
+                let splits = isc_count_no_overlap_splits(w, pos, len, Mv::new(0, -1));
+                budget += 1 + splits;
+                prev_str_type = Some(0);
+            }
+            1 | 2 => {
+                if pos >= w {
+                    in_row0 = false;
+                    if expected_in_group.is_none() {
+                        let g_val = *evs
+                            .evs_ups_num_minus1
+                            .get(group_idx)
+                            .ok_or("Missing evs_ups_num_minus1 entry")?
+                            as usize;
+                        let cnt = if group_idx == 0 { g_val } else { g_val + 1 };
+                        group_idx += 1;
+                        expected_in_group = Some(cnt);
+                    }
+                    if let Some(ref mut rem_g) = expected_in_group {
+                        if *rem_g == 0 {
+                            return Err("More EVS/UPS strings than evs_ups_num_minus1 declares");
+                        }
+                        *rem_g -= 1;
+                    }
+                }
+
+                /* Table 42 pp.94-95 differential pv_address encodability check */
+                let ups_pv_addr = (mv_addr - isize::from(evs.ups_present_flag) + 1) as isize;
+                let (target_addr, alloc_new) = if s.str_type == 1 {
+                    if s.is_new_pv {
+                        if pv_num >= total_pvs {
+                            return Err("EVS new PV count exceeds num_new_pv");
+                        }
+                        let new_slot = mv_addr - isize::from(evs.ups_present_flag);
+                        (new_slot, true)
+                    } else {
+                        if (s.pv_addr as usize) >= pv_num {
+                            return Err("EVS pv_addr out of range");
+                        }
+                        (s.pv_addr as isize, false)
+                    }
+                } else {
+                    if !evs.ups_present_flag {
+                        return Err("UPS string present when ups_present_flag==false");
+                    }
+                    if len > (evs.ups_max_length_minus1 as usize) + 1 {
+                        return Err("UPS string exceeds ups_max_length_minus1+1");
+                    }
+                    if s.nos_up_y.len() != len {
+                        return Err("UPS nos_up_y length mismatch");
+                    }
+                    (ups_pv_addr, false)
+                };
+
+                if total_pvs > 0 && mv_addr >= 1 {
+                    let (xj, yj) = isc_trav_scan_xy(w, pos);
+                    let offset_above = if (yj & 1) == 0 {
+                        2 * xj + 1
+                    } else {
+                        2 * (w - xj) - 1
+                    };
+                    let above_is_ups = pos >= offset_above && pixel_type[pos - offset_above] == 2;
+                    let mod_base = mv_addr + 1;
+                    let pred_addr = if pos > 0 {
+                        if prev_str_type != Some(0) {
+                            (pixel_pv_addr[pos - 1] as isize + 1) % mod_base
+                        } else if !above_is_ups {
+                            (pixel_pv_addr[pos - offset_above] as isize + 1) % mod_base
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let special_cond = pos == 0 || (prev_str_type == Some(0) && above_is_ups);
+                    let delta = (target_addr - pred_addr).rem_euclid(mod_base);
+                    if !special_cond && delta == mv_addr {
+                        return Err("Table 42 forbids delta == mv_addr");
+                    }
+                }
+
+                if s.str_type == 1 {
+                    let actual_addr = if alloc_new {
+                        let a = pv_num as u8;
+                        pv_num += 1;
+                        new_seen += 1;
+                        if mv_addr < mv_addr_upper {
+                            mv_addr += 1;
+                        }
+                        a
+                    } else {
+                        s.pv_addr
+                    };
+                    for j in 0..len {
+                        pixel_type[pos + j] = 1;
+                        pixel_pv_addr[pos + j] = actual_addr;
+                    }
+                    budget += 1;
+                    prev_str_type = Some(1);
+                } else {
+                    let ups_addr = mv_addr.max(0) as u8;
+                    for j in 0..len {
+                        pixel_type[pos + j] = 2;
+                        pixel_pv_addr[pos + j] = ups_addr;
+                    }
+                    budget += len;
+                    prev_str_type = Some(2);
+                }
+            }
+            _ => return Err("Invalid EVS str_type"),
+        }
+        if budget > max_budget {
+            return Err("EVS part/split budget exceeded");
+        }
+        pos += len;
+    }
+
+    if pos != total {
+        return Err("EVS strings do not cover exact CU area");
+    }
+    if new_seen != num_new {
+        return Err("EVS new_seen != num_new_pv");
+    }
+    if let Some(rem_g) = expected_in_group {
+        if rem_g != 0 {
+            return Err("evs_ups_num_minus1 declares more strings than present");
+        }
+    }
+    if group_idx != evs.evs_ups_num_minus1.len() {
+        return Err("evs_ups_num_minus1 length mismatch");
+    }
+    Ok(())
+}
+
+/// Update `IscEvsRowState` after coding/decoding an EVS/UBVS CU per Section 9.5.6.5.5 (pp.224–225).
+pub fn isc_evs_update_row_state(
+    row_state: &mut IscEvsRowState,
+    pic: &Avs3Pic,
+    cu: &CuInfo,
+    evs: &IscEvsCu,
+    lcu_size: usize,
+) {
+    if (evs.num_new_pv as usize + evs.num_reused_pv as usize) == 0 {
+        return;
+    }
+    let Ok(ex) = simulate_evs_cu(pic, row_state, cu, evs, lcu_size) else {
+        return;
+    };
+
+    let mut tmp_pp = [[-1i32; 2]; 28];
+    let mut tmp_fop = [0u8; 28];
+    let mut tmp_dpb_idx = [28i8; 28];
+    let mut tmp_react = [0u8; 28];
+    let mut tmp_comp = [0u8; 28];
+    let mut tmp_cnt = 0usize;
+
+    let prev_sz = row_state.prev_pv_buf_size.min(28);
+    for k in 0..prev_sz {
+        if ex.prev_pp_after_reuse[k][0] != -1 && ex.prev_pp_after_reuse[k][1] != -1 {
+            tmp_pp[tmp_cnt] = ex.prev_pp_after_reuse[k];
+            tmp_fop[tmp_cnt] = row_state.prev_fop_yonly[k];
+            tmp_dpb_idx[tmp_cnt] = row_state.prev_evs_dpb_index[k];
+            tmp_react[tmp_cnt] = row_state.prev_evs_dpb_reactivated_yonly[k];
+            tmp_comp[tmp_cnt] = row_state.prev_comp_luma_freq_occur_pos[k];
+            tmp_cnt += 1;
+        }
+    }
+
+    let pv_num = ex.pv_num;
+    let new_sz = (pv_num + tmp_cnt).min(28);
+    for k in 0..new_sz {
+        if k < pv_num {
+            row_state.prev_pp_info_list[k] = ex.pp[k];
+            row_state.prev_fop_yonly[k] = ex.fop_yonly[k];
+            row_state.prev_evs_dpb_index[k] = ex.evs_dpb_idx[k];
+            row_state.prev_evs_dpb_reactivated_yonly[k] = ex.evs_react_yonly[k];
+            row_state.prev_comp_luma_freq_occur_pos[k] = ex.comp_luma_fop[k];
+        } else {
+            let s = k - pv_num;
+            row_state.prev_pp_info_list[k] = tmp_pp[s];
+            row_state.prev_fop_yonly[k] = tmp_fop[s];
+            row_state.prev_evs_dpb_index[k] = tmp_dpb_idx[s];
+            row_state.prev_evs_dpb_reactivated_yonly[k] = tmp_react[s];
+            row_state.prev_comp_luma_freq_occur_pos[k] = tmp_comp[s];
+        }
+    }
+    for k in new_sz..28 {
+        row_state.prev_pp_info_list[k] = [-1, -1];
+        row_state.prev_fop_yonly[k] = 0;
+        row_state.prev_evs_dpb_index[k] = 28;
+        row_state.prev_evs_dpb_reactivated_yonly[k] = 0;
+        row_state.prev_comp_luma_freq_occur_pos[k] = 0;
+    }
+    row_state.prev_pv_buf_size = new_sz;
+}
+
+/// Normative ISC EVS/UBVS prediction / reconstruction per Section 9.7.3.3 (pp.320–322).
+/// Writes luma into `out_y` (`w * h`, stride `w`) and, when `cu.tree_comp == TreeComp::LumaChroma`
+/// and `out_u`/`out_v` are non-empty, writes chroma into `out_u`/`out_v` (`(w/2)*(h/2)`, stride `w/2`).
+pub fn isc_evs_ubvs_predict_cu(
+    pic: &Avs3Pic,
+    row_state: &IscEvsRowState,
+    cu: &CuInfo,
+    evs: &IscEvsCu,
+    out_y: &mut [Pel],
+    out_u: &mut [Pel],
+    out_v: &mut [Pel],
+) {
+    let w = cu.w;
+    let h = cu.h;
+    let total = w * h;
+    let has_chroma = cu.tree_comp == TreeComp::LumaChroma && !out_u.is_empty() && !out_v.is_empty();
+    let lcu_size = 64usize; // vSize = min(lcu_size, 64) == 64 for both LCU64 & LCU128
+    let Ok(ex) = simulate_evs_cu(pic, row_state, cu, evs, lcu_size) else {
+        return;
+    };
+
+    /* Pass 1: Luma along TravScan */
+    for pos in 0..total {
+        let (xj, yj) = isc_trav_scan_xy(w, pos);
+        let y_val = match ex.pixel_type[pos] {
+            1 => ex.pv_val_y[ex.pixel_pv_addr[pos] as usize],
+            0 => out_y[(yj - 1) * w + xj],
+            _ => ex.ups_y[ex.pixel_ups_idx[pos] as usize],
+        };
+        out_y[yj * w + xj] = y_val;
+    }
+
+    /* Pass 2: Chroma at even (xj, yj) positions per Sec 9.7.3.3 pp.321–322 */
+    if has_chroma {
+        let cw = w >> 1;
+        for pos in 0..total {
+            let (xj, yj) = isc_trav_scan_xy(w, pos);
+            if (xj & 1) != 0 || (yj & 1) != 0 {
+                continue;
+            }
+            let offset_above = 2 * (w - xj) - 1;
+            let nbrs = [pos, pos + 1, pos + offset_above, pos + offset_above - 1];
+            let mut sum_u = 0u32;
+            let mut sum_v = 0u32;
+            let mut uv_cnt = 0u32;
+            let mut c00_u = 0 as Pel;
+            let mut c00_v = 0 as Pel;
+
+            for (ni, &np) in nbrs.iter().enumerate() {
+                if ex.pixel_type[np] != 2 {
+                    let addr = ex.pixel_pv_addr[np] as usize;
+                    let valid =
+                        ((ex.pp[addr][0] | ex.pp[addr][1]) & 1) == 0 && ex.fop_yonly[addr] == 0;
+                    if valid {
+                        let cu_v = ex.pv_val_u[addr];
+                        let cv_v = ex.pv_val_v[addr];
+                        if ni == 0 {
+                            c00_u = cu_v;
+                            c00_v = cv_v;
+                        }
+                        sum_u += cu_v as u32;
+                        sum_v += cv_v as u32;
+                        uv_cnt += 1;
+                    }
+                } else {
+                    let ui = ex.pixel_ups_idx[np] as usize;
+                    if ex.ups_has_uv[ui] {
+                        let cu_v = ex.ups_u[ui];
+                        let cv_v = ex.ups_v[ui];
+                        if ni == 0 {
+                            c00_u = cu_v;
+                            c00_v = cv_v;
+                        }
+                        sum_u += cu_v as u32;
+                        sum_v += cv_v as u32;
+                        uv_cnt += 1;
+                    }
+                }
+            }
+
+            let dst = (yj >> 1) * cw + (xj >> 1);
+            if ex.pixel_type[pos] != 2 && ex.pv_flag[pos] {
+                out_u[dst] = c00_u;
+                out_v[dst] = c00_v;
+            } else {
+                let div = uv_cnt.max(1);
+                let rnd = uv_cnt >> 1;
+                out_u[dst] = ((sum_u + rnd) / div) as Pel;
+                out_v[dst] = ((sum_v + rnd) / div) as Pel;
+            }
+        }
+    }
+}
+
+/// Fast, deterministic, zero-`unsafe` ISC EVS/UBVS encoder search for one CU.
+/// Returns `Some(evs)` only when the resulting payload passes `isc_evs_validate_cu`.
+#[allow(clippy::too_many_arguments)]
+pub fn isc_evs_ubvs_search_cu(
+    orig_pic: &Avs3Pic,
+    rec_pic: &Avs3Pic,
+    row_state: &IscEvsRowState,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tree_comp: TreeComp,
+    _bit_depth: i32,
+    lcu_size: usize,
+    patch_x0: usize,
+    patch_y0: usize,
+) -> Option<IscEvsCu> {
+    if !(4..=ISC_MAX_CU_SIZE).contains(&w)
+        || !(4..=ISC_MAX_CU_SIZE).contains(&h)
+        || !w.is_power_of_two()
+        || !h.is_power_of_two()
+    {
+        return None;
+    }
+    let total = w * h;
+    let max_pv = isc_evs_max_pv(w, h);
+    let has_chroma = tree_comp == TreeComp::LumaChroma;
+
+    /* Extract orig samples in TravScan order */
+    let mut orig_y = [0 as Pel; ISC_MAX_CU_PIXELS];
+    let mut orig_u = [0 as Pel; ISC_MAX_CU_PIXELS];
+    let mut orig_v = [0 as Pel; ISC_MAX_CU_PIXELS];
+    for pos in 0..total {
+        let (xj, yj) = isc_trav_scan_xy(w, pos);
+        orig_y[pos] = orig_pic.y_buf[orig_pic.y_origin + (y + yj) * orig_pic.stride_y + (x + xj)];
+        if has_chroma && ((xj | yj) & 1) == 0 {
+            orig_u[pos] = orig_pic.u_buf
+                [orig_pic.c_origin + ((y + yj) >> 1) * orig_pic.stride_c + ((x + xj) >> 1)];
+            orig_v[pos] = orig_pic.v_buf
+                [orig_pic.c_origin + ((y + yj) >> 1) * orig_pic.stride_c + ((x + xj) >> 1)];
+        }
+    }
+
+    /* Step 1: Score legal reused PVs from row_state */
+    let n_left = isc_evs_n_left(lcu_size);
+    let cur_lcu_ix = x / lcu_size;
+    let min_x = cur_lcu_ix.saturating_sub(n_left).max(patch_x0 / lcu_size) * lcu_size;
+    let cur_lcu_iy = y / lcu_size;
+    let prev_sz = row_state.prev_pv_buf_size.min(28);
+
+    let mut reused_cands: Vec<(usize, usize, Pel)> = Vec::new(); // (freq, k, y_val)
+    for k in 0..prev_sz {
+        let px = row_state.prev_pp_info_list[k][0];
+        let py = row_state.prev_pp_info_list[k][1];
+        if px < 0 || py < 0 {
+            continue;
+        }
+        let ux = px as usize;
+        let uy = py as usize;
+        let di = row_state.prev_evs_dpb_index[k];
+        if di == 28 {
+            if ux < min_x || uy < patch_y0 || uy / lcu_size != cur_lcu_iy {
+                continue;
+            }
+            if !isc_evs_lcu128_vpdu_ok(ux, uy, x, y, lcu_size) {
+                continue;
+            }
+        }
+        let y_val = if di >= 0 && (di as usize) < 28 {
+            row_state.evs_dpb[0][di as usize]
+        } else if ux < rec_pic.coded_w && uy < rec_pic.coded_h {
+            rec_pic.y_buf[rec_pic.y_origin + uy * rec_pic.stride_y + ux]
+        } else {
+            continue;
+        };
+        let freq = orig_y[..total].iter().filter(|&&v| v == y_val).count();
+        if freq >= 2 {
+            reused_cands.push((freq, k, y_val));
+        }
+    }
+    reused_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut picked_reused: Vec<(usize, Pel)> = Vec::new();
+    for (_, k, yv) in reused_cands {
+        if picked_reused.len() >= max_pv {
+            break;
+        }
+        if picked_reused.iter().any(|&(_, ey)| ey == yv) {
+            continue;
+        }
+        picked_reused.push((k, yv));
+    }
+    picked_reused.sort_by_key(|&(k, _)| k);
+
+    /* Step 2: Deterministic frequency histogram for new PVs */
+    let mut hist: Vec<(Pel, usize, usize)> = Vec::new(); // (y_val, freq, first_pos)
+    for pos in 0..total {
+        let v = orig_y[pos];
+        if picked_reused.iter().any(|&(_, ry)| ry == v) {
+            continue;
+        }
+        if let Some(entry) = hist.iter_mut().find(|e| e.0 == v) {
+            entry.1 += 1;
+        } else {
+            hist.push((v, 1, pos));
+        }
+    }
+    hist.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    let max_new = max_pv.saturating_sub(picked_reused.len()).min(14);
+    let mut picked_new: Vec<Pel> = Vec::new();
+    for (v, freq, _) in hist {
+        if picked_new.len() >= max_new || freq < 2 {
+            break;
+        }
+        picked_new.push(v);
+    }
+
+    let pv_lookup = |val: Pel| -> Option<(bool, usize)> {
+        if let Some(idx) = picked_reused.iter().position(|&(_, ry)| ry == val) {
+            return Some((false, idx));
+        }
+        if let Some(idx) = picked_new.iter().position(|&ny| ny == val) {
+            return Some((true, idx));
+        }
+        None
+    };
+
+    /* Step 3: Greedy partition along TravScan */
+    #[derive(Clone)]
+    struct RawSeg {
+        str_type: u8,
+        start: usize,
+        len: usize,
+        is_reused: bool,
+        cand_idx: usize,
+    }
+    let mut raw: Vec<RawSeg> = Vec::new();
+    let mut pos = 0usize;
+    let mut prev_was_ubvs = false;
+
+    while pos < total {
+        if pos >= w && !prev_was_ubvs {
+            let mut ulen = 0usize;
+            while pos + ulen < total {
+                let p = pos + ulen;
+                let (xj, yj) = isc_trav_scan_xy(w, p);
+                let offset_above = if (yj & 1) == 0 {
+                    2 * xj + 1
+                } else {
+                    2 * (w - xj) - 1
+                };
+                if orig_y[p] == orig_y[p - offset_above] {
+                    ulen += 1;
+                } else {
+                    break;
+                }
+            }
+            if ulen >= 1 {
+                raw.push(RawSeg {
+                    str_type: 0,
+                    start: pos,
+                    len: ulen,
+                    is_reused: false,
+                    cand_idx: 0,
+                });
+                pos += ulen;
+                prev_was_ubvs = true;
+                continue;
+            }
+        }
+
+        prev_was_ubvs = false;
+
+        if let Some((is_new, cidx)) = pv_lookup(orig_y[pos]) {
+            let target_y = orig_y[pos];
+            let mut elen = 1usize;
+            while pos + elen < total && orig_y[pos + elen] == target_y {
+                /* Break at row 1 start ONLY if pos==w actually launches UBVS (matches row 0 end) */
+                if pos < w && pos + elen == w && orig_y[w] == orig_y[w - 1] {
+                    break;
+                }
+                elen += 1;
+            }
+            raw.push(RawSeg {
+                str_type: 1,
+                start: pos,
+                len: elen,
+                is_reused: !is_new,
+                cand_idx: cidx,
+            });
+            pos += elen;
+            continue;
+        }
+
+        let mut slen = 1usize;
+        while pos + slen < total {
+            let p = pos + slen;
+            if pv_lookup(orig_y[p]).is_some() {
+                break;
+            }
+            if p >= w {
+                let (xj, yj) = isc_trav_scan_xy(w, p);
+                let offset_above = if (yj & 1) == 0 {
+                    2 * xj + 1
+                } else {
+                    2 * (w - xj) - 1
+                };
+                if orig_y[p] == orig_y[p - offset_above] {
+                    break;
+                }
+            }
+            slen += 1;
+        }
+        raw.push(RawSeg {
+            str_type: 2,
+            start: pos,
+            len: slen,
+            is_reused: false,
+            cand_idx: 0,
+        });
+        pos += slen;
+    }
+
+    /* Compact reused PVs to those actually used */
+    let mut used_reused: Vec<usize> = Vec::new();
+    for seg in &raw {
+        if seg.str_type == 1 && seg.is_reused && !used_reused.contains(&seg.cand_idx) {
+            used_reused.push(seg.cand_idx);
+        }
+    }
+    used_reused.sort_unstable();
+
+    let mut reused_pv_runs: Vec<u8> = Vec::with_capacity(used_reused.len());
+    let mut prev_k = 0usize;
+    for &ri in &used_reused {
+        let k = picked_reused[ri].0;
+        reused_pv_runs.push((k - prev_k) as u8);
+        prev_k = k + 1;
+    }
+    let num_reused_pv = reused_pv_runs.len() as u8;
+
+    let mut new_map: Vec<Option<u8>> = vec![None; picked_new.len()];
+    let mut next_new_addr = num_reused_pv;
+    let mut ups_present = false;
+    let mut ups_max_len = 0u16;
+    let mut strings: Vec<IscEvsString> = Vec::with_capacity(raw.len());
+    let mut evs_ups_num_minus1: Vec<u16> = Vec::new();
+    let mut first_group = true;
+    let mut cur_group_cnt = 0u16;
+    let mut seen_row0_end = false;
+
+    for seg in &raw {
+        if seg.start >= w && !seen_row0_end {
+            seen_row0_end = true;
+        }
+        match seg.str_type {
+            0 => {
+                if seen_row0_end {
+                    let g = if first_group {
+                        first_group = false;
+                        cur_group_cnt
+                    } else {
+                        cur_group_cnt.saturating_sub(1)
+                    };
+                    evs_ups_num_minus1.push(g);
+                    cur_group_cnt = 0;
+                }
+                strings.push(IscEvsString {
+                    str_type: 0,
+                    len: seg.len as u16,
+                    pv_addr: 0,
+                    is_new_pv: false,
+                    pv_type: 0,
+                    fopixel_y: 0,
+                    fopixel_cb: 0,
+                    fopixel_cr: 0,
+                    nos_up_y: Vec::new(),
+                    nos_up_cb: Vec::new(),
+                    nos_up_cr: Vec::new(),
+                });
+            }
+            1 => {
+                if seen_row0_end {
+                    cur_group_cnt += 1;
+                }
+                let (is_new, addr, fop_y) = if seg.is_reused {
+                    let pos_r = used_reused.iter().position(|&ri| ri == seg.cand_idx)?;
+                    (false, pos_r as u8, 0)
+                } else if let Some(a) = new_map[seg.cand_idx] {
+                    (false, a, 0)
+                } else {
+                    let a = next_new_addr;
+                    next_new_addr += 1;
+                    new_map[seg.cand_idx] = Some(a);
+                    (true, a, picked_new[seg.cand_idx])
+                };
+                strings.push(IscEvsString {
+                    str_type: 1,
+                    len: seg.len as u16,
+                    pv_addr: addr,
+                    is_new_pv: is_new,
+                    pv_type: u8::from(is_new),
+                    fopixel_y: fop_y,
+                    fopixel_cb: 0,
+                    fopixel_cr: 0,
+                    nos_up_y: Vec::new(),
+                    nos_up_cb: Vec::new(),
+                    nos_up_cr: Vec::new(),
+                });
+            }
+            2 => {
+                if seen_row0_end {
+                    cur_group_cnt += 1;
+                }
+                ups_present = true;
+                ups_max_len = ups_max_len.max(seg.len as u16);
+                let mut ny = Vec::with_capacity(seg.len);
+                let mut ncb = Vec::new();
+                let mut ncr = Vec::new();
+                if has_chroma {
+                    ncb.reserve(seg.len);
+                    ncr.reserve(seg.len);
+                }
+                for j in 0..seg.len {
+                    let p = seg.start + j;
+                    ny.push(orig_y[p]);
+                    if has_chroma {
+                        ncb.push(orig_u[p]);
+                        ncr.push(orig_v[p]);
+                    }
+                }
+                strings.push(IscEvsString {
+                    str_type: 2,
+                    len: seg.len as u16,
+                    pv_addr: 0,
+                    is_new_pv: false,
+                    pv_type: 0,
+                    fopixel_y: 0,
+                    fopixel_cb: 0,
+                    fopixel_cr: 0,
+                    nos_up_y: ny,
+                    nos_up_cb: ncb,
+                    nos_up_cr: ncr,
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    if seen_row0_end && cur_group_cnt > 0 {
+        let g = if first_group {
+            cur_group_cnt
+        } else {
+            cur_group_cnt - 1
+        };
+        evs_ups_num_minus1.push(g);
+    }
+
+    let num_new_pv = next_new_addr - num_reused_pv;
+    if num_reused_pv > 0 && num_new_pv >= 15 {
+        return None;
+    }
+
+    /* Step 4: Fill exact chroma fopixel_cb/cr & pv_type (2/3) */
+    if has_chroma {
+        let mut fop_yonly = [0u8; 15];
+        for (slot, &ri) in used_reused.iter().enumerate() {
+            let k = picked_reused[ri].0;
+            fop_yonly[slot] = row_state.prev_fop_yonly[k];
+        }
+        let mut p_cur = 0usize;
+        let mut pv_cnt = num_reused_pv as usize;
+        for s in &mut strings {
+            let len = s.len as usize;
+            if s.str_type == 1 {
+                let addr = if s.is_new_pv {
+                    let a = pv_cnt;
+                    fop_yonly[a] = 1;
+                    pv_cnt += 1;
+                    a
+                } else {
+                    s.pv_addr as usize
+                };
+                if fop_yonly[addr] != 0 {
+                    for j in 0..len {
+                        let (xj, yj) = isc_trav_scan_xy(w, p_cur + j);
+                        if ((xj | yj) & 1) == 0 {
+                            s.fopixel_cb = orig_u[p_cur + j];
+                            s.fopixel_cr = orig_v[p_cur + j];
+                            s.pv_type = if s.pv_type == 1 { 3 } else { 2 };
+                            fop_yonly[addr] = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            p_cur += len;
+        }
+    }
+
+    let evs = IscEvsCu {
+        ups_present_flag: ups_present,
+        num_new_pv,
+        num_reused_pv,
+        reused_pv_runs,
+        ups_max_length_minus1: ups_max_len.saturating_sub(1),
+        evs_ups_num_minus1,
+        strings,
+    };
+
+    let mut cu = CuInfo::default();
+    cu.x = x;
+    cu.y = y;
+    cu.w = w;
+    cu.h = h;
+    cu.tree_comp = tree_comp;
+    cu.isc_subtype_flag = 1;
+
+    if isc_evs_validate_cu(&cu, &evs, row_state, lcu_size, patch_x0, patch_y0).is_ok() {
+        Some(evs)
+    } else {
+        None
+    }
+}
+
+/* =========================================================================
  * Unit Tests
  * ========================================================================= */
 
@@ -2140,6 +3396,387 @@ mod tests {
             let mut bs2 = Bitstream::new();
             ae2.finish(&mut bs2);
             assert!(!bs2.as_slice().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_m9_wave2_isc_evs_ubvs_all() {
+        use crate::types::{CuInfo, IscEvsRowState, TreeComp};
+
+        let make_pic = |w: usize, h: usize, bd: i32| -> Avs3Pic { Avs3Pic::new(w, h, 64, bd, true) };
+
+        /* 1. Verify 4x4, 8x8, 16x16, 32x16 for Luma & LumaChroma, 8-bit & 10-bit */
+        for &bd in &[8i32, 10i32] {
+            let scale: Pel = if bd == 10 { 4 } else { 1 };
+            let colors_y: [Pel; 4] = [20 * scale, 100 * scale, 180 * scale, 240 * scale];
+            let colors_u: [Pel; 4] = [60 * scale, 110 * scale, 150 * scale, 200 * scale];
+            let colors_v: [Pel; 4] = [190 * scale, 140 * scale, 90 * scale, 50 * scale];
+
+            for &(w, h) in &[(4usize, 4usize), (8, 8), (16, 16), (32, 16)] {
+                for &tree_comp in &[TreeComp::Luma, TreeComp::LumaChroma] {
+                    let mut orig = make_pic(128, 64, bd);
+                    let mut rec = make_pic(128, 64, bd);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let idx = if w == 4 && h == 4 {
+                                /* 4x4 allows budget <= 4 -> use 2 horizontal stripes (cost = 4) */
+                                usize::from(y >= 2)
+                            } else {
+                                (x * 4 / w).min(3)
+                            };
+                            orig.y_buf[orig.y_origin + y * orig.stride_y + x] = colors_y[idx];
+                            if (x & 1) == 0 && (y & 1) == 0 {
+                                orig.u_buf[orig.c_origin + (y >> 1) * orig.stride_c + (x >> 1)] =
+                                    colors_u[idx];
+                                orig.v_buf[orig.c_origin + (y >> 1) * orig.stride_c + (x >> 1)] =
+                                    colors_v[idx];
+                            }
+                        }
+                    }
+
+                    let mut row_state = IscEvsRowState::default();
+                    isc_evs_on_lcu_start(&mut row_state, &rec, 0, 0, 64, 0);
+
+                    let evs = isc_evs_ubvs_search_cu(
+                        &orig, &rec, &row_state, 0, 0, w, h, tree_comp, bd, 64, 0, 0,
+                    )
+                    .unwrap_or_else(|| {
+                        panic!("EVS search failed for {w}x{h} bd={bd} {tree_comp:?}")
+                    });
+
+                    let mut cu = CuInfo::default();
+                    cu.x = 0;
+                    cu.y = 0;
+                    cu.w = w;
+                    cu.h = h;
+                    cu.tree_comp = tree_comp;
+                    cu.isc_subtype_flag = 1;
+
+                    assert!(
+                        isc_evs_validate_cu(&cu, &evs, &row_state, 64, 0, 0).is_ok(),
+                        "validation failed for {w}x{h} bd={bd} {tree_comp:?}"
+                    );
+
+                    let mut out_y = vec![0 as Pel; w * h];
+                    let cw = w >> 1;
+                    let ch = h >> 1;
+                    let mut out_u = vec![0 as Pel; cw * ch];
+                    let mut out_v = vec![0 as Pel; cw * ch];
+                    isc_evs_ubvs_predict_cu(
+                        &rec, &row_state, &cu, &evs, &mut out_y, &mut out_u, &mut out_v,
+                    );
+
+                    for y in 0..h {
+                        for x in 0..w {
+                            assert_eq!(
+                                out_y[y * w + x],
+                                orig.y_buf[orig.y_origin + y * orig.stride_y + x],
+                                "luma mismatch {w}x{h} bd={bd} {tree_comp:?} ({x},{y})"
+                            );
+                        }
+                    }
+                    if tree_comp == TreeComp::LumaChroma {
+                        for y in 0..ch {
+                            for x in 0..cw {
+                                assert_eq!(
+                                    out_u[y * cw + x],
+                                    orig.u_buf[orig.c_origin + y * orig.stride_c + x],
+                                    "chroma U mismatch {w}x{h} bd={bd} ({x},{y})"
+                                );
+                                assert_eq!(
+                                    out_v[y * cw + x],
+                                    orig.v_buf[orig.c_origin + y * orig.stride_c + x],
+                                    "chroma V mismatch {w}x{h} bd={bd} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+
+                    for y in 0..h {
+                        for x in 0..w {
+                            rec.y_buf[rec.y_origin + y * rec.stride_y + x] = out_y[y * w + x];
+                        }
+                    }
+                    if tree_comp == TreeComp::LumaChroma {
+                        for y in 0..ch {
+                            for x in 0..cw {
+                                rec.u_buf[rec.c_origin + y * rec.stride_c + x] = out_u[y * cw + x];
+                                rec.v_buf[rec.c_origin + y * rec.stride_c + x] = out_v[y * cw + x];
+                            }
+                        }
+                    }
+                    isc_evs_update_row_state(&mut row_state, &rec, &cu, &evs, 64);
+                    assert!(row_state.prev_pv_buf_size > 0);
+                }
+            }
+        }
+
+        /* 2. Cross-CU PV reuse & cross-LCU migration to EvsDpb (lcu_size = 128, N_left = 1) */
+        {
+            let mut orig = make_pic(512, 128, 8);
+            let mut rec = make_pic(512, 128, 8);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let c = if x < 8 { 42 } else { 210 };
+                    orig.y_buf[orig.y_origin + y * orig.stride_y + x] = c;
+                    if (x & 1) == 0 && (y & 1) == 0 {
+                        orig.u_buf[orig.c_origin + (y >> 1) * orig.stride_c + (x >> 1)] =
+                            if x < 8 { 90 } else { 170 };
+                        orig.v_buf[orig.c_origin + (y >> 1) * orig.stride_c + (x >> 1)] =
+                            if x < 8 { 160 } else { 80 };
+                    }
+                }
+            }
+            let mut row_state = IscEvsRowState::default();
+            isc_evs_on_lcu_start(&mut row_state, &rec, 0, 0, 128, 0);
+            let evs0 = isc_evs_ubvs_search_cu(
+                &orig, &rec, &row_state, 0, 0, 16, 16, TreeComp::LumaChroma, 8, 128, 0, 0,
+            )
+            .expect("LCU0 EVS search");
+            let mut cu0 = CuInfo::default();
+            cu0.x = 0;
+            cu0.y = 0;
+            cu0.w = 16;
+            cu0.h = 16;
+            cu0.tree_comp = TreeComp::LumaChroma;
+            cu0.isc_subtype_flag = 1;
+            let mut oy = vec![0 as Pel; 256];
+            let mut ou = vec![0 as Pel; 64];
+            let mut ov = vec![0 as Pel; 64];
+            isc_evs_ubvs_predict_cu(&rec, &row_state, &cu0, &evs0, &mut oy, &mut ou, &mut ov);
+            for y in 0..16 {
+                for x in 0..16 {
+                    rec.y_buf[rec.y_origin + y * rec.stride_y + x] = oy[y * 16 + x];
+                }
+            }
+            for y in 0..8 {
+                for x in 0..8 {
+                    rec.u_buf[rec.c_origin + y * rec.stride_c + x] = ou[y * 8 + x];
+                    rec.v_buf[rec.c_origin + y * rec.stride_c + x] = ov[y * 8 + x];
+                }
+            }
+            isc_evs_update_row_state(&mut row_state, &rec, &cu0, &evs0, 128);
+            assert!(row_state.prev_pv_buf_size >= 2);
+            assert_eq!(row_state.prev_evs_dpb_index[0], 28);
+
+            /* Advance to LCU 1 at (128, 0): PV at (0, 0) collides with colocated VPDU (128, 0) -> migrates to EvsDpb! */
+            isc_evs_on_lcu_start(&mut row_state, &rec, 128, 0, 128, 0);
+            assert!(
+                (row_state.prev_evs_dpb_index[0] as usize) < 28,
+                "expected colocated LCU0 (0,0) PV evicted to EvsDpb at LCU1 (128,0)"
+            );
+
+            /* Test reuse in LCU 1 from EvsDpb */
+            for y in 0..16 {
+                for x in 0..16 {
+                    orig.y_buf[orig.y_origin + y * orig.stride_y + (128 + x)] =
+                        if x < 8 { 42 } else { 210 };
+                }
+            }
+            let evs1 = isc_evs_ubvs_search_cu(
+                &orig, &rec, &row_state, 128, 0, 16, 16, TreeComp::LumaChroma, 8, 128, 0, 0,
+            )
+            .expect("LCU1 EVS reuse");
+            assert!(evs1.num_reused_pv >= 1);
+            assert_eq!(evs1.num_new_pv, 0);
+
+            /* Advance to LCU 2 (x=256): LCU 0 PVs remain in EvsDpb (index < 28) */
+            isc_evs_on_lcu_start(&mut row_state, &rec, 256, 0, 128, 0);
+            assert!((row_state.prev_evs_dpb_index[0] as usize) < 28);
+            let saved_y = row_state.evs_dpb[0][row_state.prev_evs_dpb_index[0] as usize];
+            assert!(saved_y == 42 || saved_y == 210);
+
+            let mut cu2 = cu0;
+            cu2.x = 256;
+            cu2.y = 0;
+            let mut oy2 = vec![0 as Pel; 256];
+            let mut ou2 = vec![0 as Pel; 64];
+            let mut ov2 = vec![0 as Pel; 64];
+            for y in 0..16 {
+                for x in 0..16 {
+                    orig.y_buf[orig.y_origin + y * orig.stride_y + (256 + x)] =
+                        if x < 8 { 42 } else { 210 };
+                    if (x & 1) == 0 && (y & 1) == 0 {
+                        orig.u_buf[orig.c_origin + (y >> 1) * orig.stride_c + ((256 + x) >> 1)] =
+                            if x < 8 { 90 } else { 170 };
+                        orig.v_buf[orig.c_origin + (y >> 1) * orig.stride_c + ((256 + x) >> 1)] =
+                            if x < 8 { 160 } else { 80 };
+                    }
+                }
+            }
+            let evs2 = isc_evs_ubvs_search_cu(
+                &orig, &rec, &row_state, 256, 0, 16, 16, TreeComp::LumaChroma, 8, 128, 0, 0,
+            )
+            .expect("LCU2 EVS search from EvsDpb");
+            assert!(evs2.num_reused_pv >= 1);
+            assert!(isc_evs_validate_cu(&cu2, &evs2, &row_state, 128, 0, 0).is_ok());
+            isc_evs_ubvs_predict_cu(&rec, &row_state, &cu2, &evs2, &mut oy2, &mut ou2, &mut ov2);
+            for y in 0..16 {
+                for x in 0..16 {
+                    assert_eq!(oy2[y * 16 + x], if x < 8 { 42 } else { 210 });
+                }
+            }
+            for y in 0..8 {
+                for x in 0..8 {
+                    assert_eq!(ou2[y * 8 + x], if x < 4 { 90 } else { 170 });
+                    assert_eq!(ov2[y * 8 + x], if x < 4 { 160 } else { 80 });
+                }
+            }
+        }
+
+        /* 3. Budget & size limit rejections + patch row reset */
+        {
+            let row_state = IscEvsRowState::default();
+            let mut cu = CuInfo::default();
+            cu.w = 64;
+            cu.h = 64;
+            cu.isc_subtype_flag = 1;
+            assert!(isc_evs_validate_cu(&cu, &IscEvsCu::default(), &row_state, 64, 0, 0).is_err());
+
+            cu.w = 4;
+            cu.h = 4;
+            let bad_pv = IscEvsCu {
+                ups_present_flag: false,
+                num_new_pv: 3,
+                num_reused_pv: 0,
+                reused_pv_runs: vec![],
+                ups_max_length_minus1: 0,
+                evs_ups_num_minus1: vec![],
+                strings: vec![
+                    IscEvsString {
+                        str_type: 1, len: 1, pv_addr: 0, is_new_pv: true, pv_type: 1,
+                        fopixel_y: 10, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                    IscEvsString {
+                        str_type: 1, len: 1, pv_addr: 1, is_new_pv: true, pv_type: 1,
+                        fopixel_y: 20, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                    IscEvsString {
+                        str_type: 1, len: 14, pv_addr: 2, is_new_pv: true, pv_type: 1,
+                        fopixel_y: 30, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                ],
+            };
+            assert!(isc_evs_validate_cu(&cu, &bad_pv, &row_state, 64, 0, 0).is_err());
+
+            let mut noise = make_pic(64, 64, 8);
+            let rec = make_pic(64, 64, 8);
+            for y in 0..8 {
+                for x in 0..8 {
+                    noise.y_buf[noise.y_origin + y * noise.stride_y + x] =
+                        ((y * 31 + x * 7) % 256) as Pel;
+                }
+            }
+            assert!(isc_evs_ubvs_search_cu(
+                &noise, &rec, &row_state, 0, 0, 8, 8, TreeComp::Luma, 8, 64, 0, 0
+            )
+            .is_none());
+
+            let mut rs = IscEvsRowState::default();
+            rs.prev_pv_buf_size = 3;
+            rs.prev_pp_info_list[0] = [10, 10];
+            isc_evs_on_lcu_start(&mut rs, &rec, 128, 0, 64, 128);
+            assert_eq!(rs.prev_pv_buf_size, 0);
+            assert_eq!(rs.prev_pp_info_list[0], [-1, -1]);
+        }
+
+        /* 4. Table 42 delta == mv_addr validation + no-UPS 1-PV/2-PV + cross-w UPS */
+        {
+            let row_state = IscEvsRowState::default();
+            let rec = make_pic(64, 64, 8);
+
+            /* Two-color no-UPS 8x8 horizontal stripes (cross-w EVS & 2nd new PV) */
+            let mut two = make_pic(64, 64, 8);
+            for y in 0..8 {
+                for x in 0..8 {
+                    two.y_buf[two.y_origin + y * two.stride_y + x] = if y < 4 { 33 } else { 200 };
+                }
+            }
+            let evs_two = isc_evs_ubvs_search_cu(
+                &two, &rec, &row_state, 0, 0, 8, 8, TreeComp::Luma, 8, 64, 0, 0,
+            )
+            .expect("2-color no-UPS 8x8");
+            assert!(!evs_two.ups_present_flag);
+            assert_eq!(evs_two.num_new_pv, 2);
+
+            /* Single-color no-UPS 8x8 */
+            let mut one = make_pic(64, 64, 8);
+            for y in 0..8 {
+                for x in 0..8 {
+                    one.y_buf[one.y_origin + y * one.stride_y + x] = 77;
+                }
+            }
+            let evs_one = isc_evs_ubvs_search_cu(
+                &one, &rec, &row_state, 0, 0, 8, 8, TreeComp::Luma, 8, 64, 0, 0,
+            )
+            .expect("1-color no-UPS 8x8");
+            assert!(!evs_one.ups_present_flag);
+            assert_eq!(evs_one.num_new_pv, 1);
+
+            /* Cross-w UPS (row0 end & row1 start are distinct unmatched pixels) */
+            let mut xw = make_pic(64, 64, 8);
+            for y in 0..8 {
+                for x in 0..8 {
+                    xw.y_buf[xw.y_origin + y * xw.stride_y + x] = 50;
+                }
+            }
+            /* TravScan pos 7 = (7,0), pos 8 = (7,1) */
+            xw.y_buf[xw.y_origin + 0 * xw.stride_y + 7] = 11;
+            xw.y_buf[xw.y_origin + 1 * xw.stride_y + 7] = 22;
+            let evs_xw = isc_evs_ubvs_search_cu(
+                &xw, &rec, &row_state, 0, 0, 8, 8, TreeComp::Luma, 8, 64, 0, 0,
+            )
+            .expect("cross-w UPS 8x8 must merge cleanly without adjacent UPS strings");
+            assert!(evs_xw.ups_present_flag);
+            for pair in evs_xw.strings.windows(2) {
+                assert!(
+                    !(pair[0].str_type == 2 && pair[1].str_type == 2),
+                    "adjacent UPS strings violate Table 42"
+                );
+            }
+
+            /* Explicit negative test: adjacent UPS strings with total_pvs > 0 must be rejected */
+            let mut cu = CuInfo::default();
+            cu.w = 8;
+            cu.h = 8;
+            cu.isc_subtype_flag = 1;
+            let bad_adj_ups = IscEvsCu {
+                ups_present_flag: true,
+                num_new_pv: 1,
+                num_reused_pv: 0,
+                reused_pv_runs: vec![],
+                ups_max_length_minus1: 1,
+                evs_ups_num_minus1: vec![0],
+                strings: vec![
+                    IscEvsString {
+                        str_type: 2, len: 1, pv_addr: 0, is_new_pv: false, pv_type: 0,
+                        fopixel_y: 0, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![11], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                    IscEvsString {
+                        str_type: 2, len: 1, pv_addr: 0, is_new_pv: false, pv_type: 0,
+                        fopixel_y: 0, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![22], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                    IscEvsString {
+                        str_type: 1, len: 6, pv_addr: 0, is_new_pv: true, pv_type: 1,
+                        fopixel_y: 50, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                    IscEvsString {
+                        str_type: 0, len: 56, pv_addr: 0, is_new_pv: false, pv_type: 0,
+                        fopixel_y: 0, fopixel_cb: 0, fopixel_cr: 0,
+                        nos_up_y: vec![], nos_up_cb: vec![], nos_up_cr: vec![],
+                    },
+                ],
+            };
+            assert!(
+                isc_evs_validate_cu(&cu, &bad_adj_ups, &row_state, 64, 0, 0).is_err(),
+                "adjacent UPS strings with total_pvs > 0 must be rejected"
+            );
         }
     }
 }

@@ -231,6 +231,17 @@ fn block_distance_pic(cur_pic: &Avs3Pic, dpb: &Dpb, list: usize, ref_idx: i8) ->
     }
 }
 
+#[inline]
+fn block_distance_ph(ph: &Avs3PicHdr, dpb: &Dpb, list: usize, ref_idx: i8) -> i32 {
+    if ref_idx < 0 || (ref_idx as usize) >= dpb.num_ref_list[list] {
+        return 1;
+    }
+    match dpb.ref_pic(list, ref_idx as usize) {
+        Some(rp) => 2 * (ph.poi - rp.poi),
+        None => 1,
+    }
+}
+
 /* =========================================================================
  * Normative Spatial MVP (Section 9.5.7.6.2)
  * ========================================================================= */
@@ -346,6 +357,90 @@ pub fn derive_mvp(
     patch_id: u16,
 ) -> Mv {
     derive_mvp_with_amvr(pic, dpb, x, y, w, h, list, ref_idx, patch_id, 0)
+}
+
+/* =========================================================================
+ * Normative Extended MVR (EMVR) MVP (Section 9.5.7.6.4 & Table 94, pp.237-238)
+ * ========================================================================= */
+
+/// Normative Section 9.5.7.6.4 & Table 94 (pp.237-238):
+/// Derive Extended MVR (EMVR) motion vector predictor(s) `[mvp_l0, mvp_l1]`
+/// from the HMVP table, scaling across reference lists/distances and applying
+/// symmetric AMVR rounding/shift by `amvr_idx` (`0..=4`).
+/// Unused direction(s) return `Mv::ZERO`.
+pub fn derive_emvr_mvp(
+    ph: &Avs3PicHdr,
+    dpb: &Dpb,
+    hmvp: &HmvpTable,
+    cur_dir: InterDir,
+    cur_ref_idx: [i8; 2],
+    amvr_idx: u8,
+) -> [Mv; 2] {
+    let shift = amvr_idx.min(4);
+    let hmvp_index = shift as usize;
+
+    /* Step 1a-e: Select motionInfo from HMVP (newest-first) or empty-table fallback */
+    let info = if hmvp.cnt > hmvp_index {
+        hmvp.list[hmvp.cnt - 1 - hmvp_index]
+    } else if hmvp.cnt > 0 {
+        hmvp.list[hmvp.cnt - 1]
+    } else if ph.pic_type == PicType::P {
+        HmvpEntry {
+            mv: [Mv::ZERO; 2],
+            ref_idx: [0, -1],
+        }
+    } else {
+        HmvpEntry {
+            mv: [Mv::ZERO; 2],
+            ref_idx: [0, 0],
+        }
+    };
+
+    /* Step 1f: Source HMVP mode and BlockDistances */
+    let hmvp_dir = dir_from_refs(info.ref_idx[0], info.ref_idx[1]);
+    let dist_l0 = if info.ref_idx[0] >= 0 {
+        block_distance_ph(ph, dpb, 0, info.ref_idx[0])
+    } else {
+        1
+    };
+    let dist_l1 = if info.ref_idx[1] >= 0 {
+        block_distance_ph(ph, dpb, 1, info.ref_idx[1])
+    } else {
+        1
+    };
+
+    let scale_and_round = |src_mv: Mv, dist_e: i32, dist_src: i32| -> Mv {
+        let scaled = scale_mv(src_mv, dist_e, dist_src);
+        let rx = rounding_shift(scaled.x as i32, shift) << shift;
+        let ry = rounding_shift(scaled.y as i32, shift) << shift;
+        Mv {
+            x: clip3(-32768, 32767, rx) as i16,
+            y: clip3(-32768, 32767, ry) as i16,
+        }
+    };
+
+    /* Step 2a-b: Table 94 mapping + scale_mv + symmetric Rounding(..., amvr_idx) << amvr_idx */
+    let mut out = [Mv::ZERO; 2];
+
+    if cur_dir != InterDir::L1 {
+        let dist_e0 = block_distance_ph(ph, dpb, 0, cur_ref_idx[0]);
+        let (src_mv, src_dist) = match hmvp_dir {
+            InterDir::L0 | InterDir::Bi => (info.mv[0], dist_l0),
+            InterDir::L1 => (info.mv[1], dist_l1),
+        };
+        out[0] = scale_and_round(src_mv, dist_e0, src_dist);
+    }
+
+    if cur_dir != InterDir::L0 {
+        let dist_e1 = block_distance_ph(ph, dpb, 1, cur_ref_idx[1]);
+        let (src_mv, src_dist) = match hmvp_dir {
+            InterDir::L0 => (info.mv[0], dist_l0),
+            InterDir::L1 | InterDir::Bi => (info.mv[1], dist_l1),
+        };
+        out[1] = scale_and_round(src_mv, dist_e1, src_dist);
+    }
+
+    out
 }
 
 /* =========================================================================
@@ -3043,5 +3138,205 @@ mod tests {
         }
         derive_obmc_neighbor_motions(&cur, &dpb, 16, 16, 16, 16, 0, &mut top, &mut left);
         assert_eq!(top[3], ObmcUniMotion::l0(0, Mv::new(10, 2)));
+    }
+
+    #[test]
+    fn test_m9_wave1_emvr_mvp_derivation() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.low_delay = false;
+        cfg.num_hmvp_cand = 8;
+        cfg.amvr_enable = true;
+        cfg.emvr_enable = true;
+        let sqh = sqh_init(&cfg).unwrap();
+        assert_eq!(sqh.emvr_enable_flag, 1);
+
+        /* Populate DPB with 4 reference pictures at POIs 0, 2, 6, 10 (DOIs 0, 1, 2, 3),
+         * retaining all prior references in RPL0 so none are evicted. */
+        let mut dpb = dpb_init(8);
+        let ref_pois = [0i32, 2, 6, 10];
+        for (doi, &poi) in ref_pois.iter().enumerate() {
+            let ptype = if doi == 0 { PicType::I } else { PicType::P };
+            let mut ph_r = pic_hdr_init(&sqh, &cfg, ptype, doi as i32, poi, 32);
+            if doi > 0 {
+                ph_r.rpl[0] = dpb_build_rpl_ldp(&dpb, doi as i32, poi, 4);
+                ph_r.num_ref_active[0] = ph_r.rpl[0].num_ref_pic;
+            }
+            dpb_update_before_pic(&mut dpb, &ph_r);
+            let (slot, pic_r) = dpb_take_free_slot(&mut dpb, &sqh).unwrap();
+            dpb_insert_pic(&mut dpb, slot, pic_r, &ph_r);
+        }
+
+        /* B-picture at DOI=4, POI=3 (delta_doi is differential per Sec 7.2.2.3):
+         * RPL0: ref0=DOI 1 (POI 2 -> dist +2), ref1=DOI 0 (POI 0 -> dist +6)
+         * RPL1: ref0=DOI 2 (POI 6 -> dist -6), ref1=DOI 3 (POI 10 -> dist -14) */
+        let mut ph_b = pic_hdr_init(&sqh, &cfg, PicType::B, 4, 3, 32);
+        ph_b.rpl[0].num_ref_pic = 2;
+        ph_b.rpl[0].delta_doi[0] = 3;  // 4 - 3 = DOI 1 (POI 2)
+        ph_b.rpl[0].delta_doi[1] = 1;  // 1 - 1 = DOI 0 (POI 0)
+        ph_b.rpl[1].num_ref_pic = 2;
+        ph_b.rpl[1].delta_doi[0] = 2;  // 4 - 2 = DOI 2 (POI 6)
+        ph_b.rpl[1].delta_doi[1] = -1; // 2 - (-1) = DOI 3 (POI 10)
+        ph_b.num_ref_active = [2, 2];
+        dpb_update_before_pic(&mut dpb, &ph_b);
+        assert_eq!(dpb.ref_pic(0, 0).unwrap().poi, 2);
+        assert_eq!(dpb.ref_pic(0, 1).unwrap().poi, 0);
+        assert_eq!(dpb.ref_pic(1, 0).unwrap().poi, 6);
+        assert_eq!(dpb.ref_pic(1, 1).unwrap().poi, 10);
+
+        /* P-picture header for empty-HMVP P-frame check */
+        let mut ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 4, 3, 32);
+        ph_p.rpl[0] = ph_b.rpl[0];
+        ph_p.num_ref_active = [2, 0];
+
+        /* 1. Empty HMVP table (cnt == 0): P and B return zero MV for all amvr_idx 0..=4 */
+        let empty = HmvpTable::new(8);
+        for amvr in 0..=4u8 {
+            assert_eq!(
+                derive_emvr_mvp(&ph_p, &dpb, &empty, InterDir::L0, [0, -1], amvr),
+                [Mv::ZERO, Mv::ZERO]
+            );
+            assert_eq!(
+                derive_emvr_mvp(&ph_b, &dpb, &empty, InterDir::L0, [0, -1], amvr),
+                [Mv::ZERO, Mv::ZERO]
+            );
+            assert_eq!(
+                derive_emvr_mvp(&ph_b, &dpb, &empty, InterDir::L1, [-1, 0], amvr),
+                [Mv::ZERO, Mv::ZERO]
+            );
+            assert_eq!(
+                derive_emvr_mvp(&ph_b, &dpb, &empty, InterDir::Bi, [0, 0], amvr),
+                [Mv::ZERO, Mv::ZERO]
+            );
+        }
+
+        /* 2. Table 94 exhaustive 3x3 (hmvp_dir x cur_dir) with cross-sign distance scaling */
+        // 2a. hmvp_dir = L0 (ref0 -> dist +2, mv0 = (12, -10))
+        let mut h_l0 = HmvpTable::new(8);
+        h_l0.update(InterDir::L0, [Mv::new(12, -10), Mv::ZERO], [0, -1]);
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_l0, InterDir::L0, [1, -1], 0),
+            [Mv::new(36, -30), Mv::ZERO]
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_l0, InterDir::L1, [-1, 0], 0),
+            [Mv::ZERO, Mv::new(-36, 30)]
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_l0, InterDir::Bi, [1, 1], 0),
+            [Mv::new(36, -30), Mv::new(-84, 70)]
+        );
+
+        // 2b. hmvp_dir = L1 (ref0 -> dist -6, mv1 = (-18, 24))
+        let mut h_l1 = HmvpTable::new(8);
+        h_l1.update(InterDir::L1, [Mv::ZERO, Mv::new(-18, 24)], [-1, 0]);
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_l1, InterDir::L0, [0, -1], 0),
+            [Mv::new(6, -8), Mv::ZERO]
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_l1, InterDir::L1, [-1, 1], 0),
+            [Mv::ZERO, Mv::new(-42, 56)]
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_l1, InterDir::Bi, [0, 1], 0),
+            [Mv::new(6, -8), Mv::new(-42, 56)]
+        );
+
+        // 2c. hmvp_dir = Bi (ref0/ref0 -> dist +2/-6, mv0=(12,-10), mv1=(-18,24))
+        let mut h_bi = HmvpTable::new(8);
+        h_bi.update(InterDir::Bi, [Mv::new(12, -10), Mv::new(-18, 24)], [0, 0]);
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_bi, InterDir::L0, [1, -1], 0),
+            [Mv::new(36, -30), Mv::ZERO]
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_bi, InterDir::L1, [-1, 1], 0),
+            [Mv::ZERO, Mv::new(-42, 56)]
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_bi, InterDir::Bi, [1, 1], 0),
+            [Mv::new(36, -30), Mv::new(-42, 56)]
+        );
+
+        /* 3. Reverse indexing (cnt > hmvp_index) and newest-entry fallback (cnt <= hmvp_index) */
+        let mut h_multi = HmvpTable::new(8);
+        h_multi.update(InterDir::L0, [Mv::new(16, -16), Mv::ZERO], [0, -1]); // oldest [0]
+        h_multi.update(InterDir::L0, [Mv::new(32, -32), Mv::ZERO], [0, -1]); // [1]
+        h_multi.update(InterDir::L0, [Mv::new(48, -48), Mv::ZERO], [0, -1]); // newest [2]
+        assert_eq!(h_multi.cnt, 3);
+        // cnt=3 > 0,1,2 -> picks list[2], list[1], list[0]
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_multi, InterDir::L0, [0, -1], 0)[0],
+            Mv::new(48, -48)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_multi, InterDir::L0, [0, -1], 1)[0],
+            Mv::new(32, -32)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_multi, InterDir::L0, [0, -1], 2)[0],
+            Mv::new(16, -16)
+        );
+        // cnt=3 <= 3,4 -> falls back to newest list[2] = (48, -48)
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_multi, InterDir::L0, [0, -1], 3)[0],
+            Mv::new(48, -48)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_multi, InterDir::L0, [0, -1], 4)[0],
+            Mv::new(48, -48)
+        );
+
+        // Push 2 more so cnt=5 -> amvr_idx=0..=4 traverses all 5 in reverse order
+        h_multi.update(InterDir::L0, [Mv::new(64, -64), Mv::ZERO], [0, -1]); // [3]
+        h_multi.update(InterDir::L0, [Mv::new(80, -80), Mv::ZERO], [0, -1]); // newest [4]
+        assert_eq!(h_multi.cnt, 5);
+        let expected_rev = [80i16, 64, 48, 32, 16];
+        for (amvr, &v) in expected_rev.iter().enumerate() {
+            assert_eq!(
+                derive_emvr_mvp(&ph_b, &dpb, &h_multi, InterDir::L0, [0, -1], amvr as u8)[0],
+                Mv::new(v, -v)
+            );
+        }
+
+        /* 4. Symmetric Rounding(mvp, amvr_idx) << amvr_idx across amvr_idx = 0..=4 + clip3 */
+        let mut h_round = HmvpTable::new(8);
+        h_round.update(InterDir::L0, [Mv::new(-7, 9), Mv::ZERO], [0, -1]);
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_round, InterDir::L0, [0, -1], 0)[0],
+            Mv::new(-7, 9)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_round, InterDir::L0, [0, -1], 1)[0],
+            Mv::new(-8, 10)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_round, InterDir::L0, [0, -1], 2)[0],
+            Mv::new(-8, 8)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_round, InterDir::L0, [0, -1], 3)[0],
+            Mv::new(-8, 8)
+        );
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_round, InterDir::L0, [0, -1], 4)[0],
+            Mv::new(0, 16)
+        );
+
+        // Exact half-way tie rounds away from zero for negative & positive; clip3 bounds saturation
+        let mut h_tie = HmvpTable::new(8);
+        h_tie.update(InterDir::L0, [Mv::new(-6, 6), Mv::ZERO], [0, -1]);
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_tie, InterDir::L0, [0, -1], 2)[0],
+            Mv::new(-8, 8)
+        );
+        let mut h_clip = HmvpTable::new(8);
+        h_clip.update(InterDir::L0, [Mv::new(32767, -32768), Mv::ZERO], [0, -1]);
+        assert_eq!(
+            derive_emvr_mvp(&ph_b, &dpb, &h_clip, InterDir::L0, [0, -1], 4)[0],
+            Mv::new(32767, -32768)
+        );
     }
 }

@@ -45,3 +45,25 @@ Tracks every normative coupling between HLS flags, CABAC syntax/contexts, predic
 - **`AWP` ↔ `UMVE` / `HMVP` / P-Pic Weights**: `AllowAwp = AwpEnableFlag && w in 8..=64 && h in 8..=64`; when `UmveEnableFlag == 0`, `awp_flag` is omitted and inferred from `advanced_pred_flag`. P-pic AWP uses `shift = 3` AND `refine = 1` offset row (`sub_base = 3, sub_diag = 1`) matching Table 99. Skips HMVP update; writes per-4×4 `Awp0`/`Awp1` via Table 99.
 - **`Affine` ↔ `AffineUmveEnableFlag` / `SMVD` / `HMVP` / Bandwidth**: High Profile Table 14 mandates `AffineUmveEnableFlag = AffineEnableFlag` (so Skip/Direct Affine always codes `affine_umve_flag` ctx `48`). Inter Affine disables `smvd_flag`, enforces mandatory `MemoryAccess <= (w + 7 + w/4) * (h + 7 + h/4)` guard, skips HMVP update, and stores `Rounding(mvE, 2)` + `affine_flag` + `cu_pos_size` per 4×4 SCU.
 - **`RDOQ` ↔ `SRCC` / `Quant`**: Non-normative — couples read-only `MaecEncoder::est_bin_pair_cost_q8` & `srcc.rs` contexts with Table 100 dequant distortion, keeping `srcc_is_intra = (pred_mode == PredMode::Intra)` (`false` for IBC/Inter) and 0B SIMD/MT determinism.
+
+---
+
+## 4. Milestone 9 Wave 1 Cross-Dependencies (`Weight Quant` & `EMVR`)
+
+- **`Weight Quant` ↔ `SQH` / `PicHdr` / `Quant` / `RDOQ` / `SIMD`**:
+  - `sqh.weight_quant_enable_flag == 1` emits `load_seq_weight_quant_data_flag` (+ optional `weight_quant_matrix()` in SQH) and `picture_weight_quant_enable_flag` (+ optional `data_index`/`model`/`delta`/`weight_quant_matrix()`) in EVERY I/P/B PicHdr right after `chroma_quant_param_disable_flag` and before `EsaoEnableFlag`.
+  - Dequantization (`Sec 9.6.2`) applies `((q * wqm[i][j]) >> 2)` BEFORE `* DequantTable(QPX) >> 4`; applies to ALL non-PCM luma & chroma TUs (`4×4` uses `4×4`, any `w >= 8 || h >= 8` uses upsampled `8×8` with `shift = max(log2(w), log2(h)) - 3`; `>= 32` zeroed). Both dead-zone `quant_block` and `quant_block_rdoq` must account for `wqm[i][j]`, and `--simd 1 vs 0` must remain 0B exact.
+- **`EMVR` ↔ `AMVR` / `HMVP` / `SMVD` / `Affine` / `BGC` / `Multi-Patch`**:
+  - SQH `emvr_enable_flag` is ONLY syntactically present when `num_of_hmvp_cand != 0 && amvr_enable_flag != 0` (Table 14 p.35).
+  - In Table 35, `extend_mvr_flag` (`CTX_EXTEND_MVR = 115`) is emitted iff `AmvrEnableFlag && EmvrEnableFlag && !AffineFlag`, immediately BEFORE `amvr_index`.
+  - When `ExtendMvrFlag == 1`: (a) `smvd_flag` is omitted/forced 0; (b) `amvr_index` (`0..=4`, same TU `cMax=4` & `CTX_AMVR_IDX 118..121`) simultaneously selects HMVP entry `CntHmvp - amvr_index` (fallback `CntHmvp` newest if `amvr_index >= CntHmvp`, or zero MV if `CntHmvp == 0`) AND sets MVD/MVP shift `amvr_index`; (c) HMVP FIFO resets per LCU row per patch, so EMVR MVP derivation is strictly patch-local and 0B ST == MT deterministic; (d) decoded EMVR CUs update HMVP normally (`!sbtmvp && !awp && !affine`) and work orthogonally with `BGC` on Bi-Inter `w*h >= 256`.
+
+---
+
+## 5. Milestone 9 Wave 2 Cross-Dependencies (`ISC EVS/UBVS`)
+
+- **`ISC EVS/UBVS` ↔ `PicHdr` / `Table 35` / `ISC OS` / `IBC` / `DBF` / `Multi-Patch`**:
+  - When BOTH `picture_isc_os_enable_flag == 1` and `picture_isc_evs_ubvs_enable_flag == 1`, Table 35 emits `isc_subtype_flag` (`CTX 418`) on EVERY `IscCuFlag == 1` CU (`0 = OS`, `1 = EVS/UBVS`).
+  - `PrevPpInfoList` / `EvsDpb` / `LcuRowBuf` state is strictly **patch-local and reset at every LCU row start** (`Sec 9.4` + `9.5.6.5.3–4`), ensuring 0B `--threads 1 vs N` determinism and clean checkpoint/rollback during RDO tree search!
+  - `IscSubtypeFlag == 1` CUs skip CBF/CUDQP/SBT/SRCC (`CuCtp = 0`), skip DBF (`PredMode::Isc`, Sec 9.10.2), map `TreeComp::Chroma` → `PriorCuMode = 2` (`INTRA_DC`), do NOT update `IntraHmvpTable`, and set `isc_cbvp_ok = false` (Sec 9.5.6.8.2).
+  - Under two-stage loop filtering (`ESAO`/`CCSAO`/`ALF`), `CommittedCuLog` / `replay_tree_node_cabac_only` must replay `IscEvsCu` payloads + `PrevPpInfoList` updates deterministically with 0B parity.

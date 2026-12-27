@@ -21,10 +21,18 @@ Final gate PASSED (**0 warnings, 97/97 unit tests, 91/91 strict HPM E2E `0 error
 - **Wave 1 (`CCSAO` + `BGC`) — `[VERIFIED]`**: `src/hls.rs`, `src/cabac_syntax.rs`, `src/loop_filter.rs`, `src/inter_mc.rs`, `src/mvp.rs`, `src/encoder.rs` (0 warnings, 81/81 tests, 6/6 M8 W1 E2E, 16/16 0B determinism).
 - **Wave 2 (`BIO` + `DMVR` + `OBMC`) — `[VERIFIED]`**: `src/tables.rs`, `src/hls.rs`, `src/inter_mc.rs`, `src/mvp.rs`, `src/encoder.rs` (0 warnings, 87/87 tests, 12/12 M8 W1+W2 E2E, 18/18 0B determinism).
 - **Wave 3 (`ISC / SP` Ordinary String Submode) — `[VERIFIED]`**: `src/isc.rs`, `src/ibc.rs`, `src/deblock.rs`, `src/cabac_syntax.rs`, `src/hls.rs`, `src/encoder.rs` (0 warnings, 97/97 tests, 16/16 black-box smoke `-91~-92%` bits on SCC, 0B SIMD/MT determinism).
-- **Remaining Deferred Clauses — `[UNREAD]`**:
-  - **`ISC` EVS/UBVS submode**: Table 41, Sec 9.7.3.3 (`picture_isc_evs_ubvs_enable_flag = 0`).
-  - **`EMVR` (Extended MVR)**: Sec 7.1.2 / 7.1.6 / 9.5.7 (`emvr_enable_flag = 0`).
-  - **Weight Quantization Matrix (`weight_quant_enable_flag`)**: Sec 9.2.7 (p.197), Appendix D (p.415).
+- **Milestone 9 Wave 1 (`Weight Quant` + `EMVR`) — `[COMPLETE & VERIFIED]`**:
+  - **Weight Quantization Matrix (`weight_quant_enable_flag`, `--wq 1`)**: Table 14/16/29/30, Sec 9.2.7, Sec 9.6.2, Appendix D (`src/types.rs`, `src/tables.rs`, `src/hls.rs`, `src/quant.rs`, `src/encoder.rs`, `src/main.rs`) — Appendix D default, parametric Models `0/1/2` (`param_index 0/1/2`), SQH/PicHdr custom matrices, RDOQ coupling.
+  - **`EMVR` (`emvr_enable_flag`, `--emvr 1`, default on `slow..placebo`)**: Table 14/35/60/62/94, Sec 9.5.7.6.4, Sec 9.5.7.7.2 (`src/hls.rs`, `src/cabac_syntax.rs`, `src/mvp.rs`, `src/encoder.rs`, `src/preset.rs`, `src/main.rs`).
+  - **Verified Gate**: `0` warnings, **`122/122`** unit tests, **`7/7`** M9 Wave 1 strict HPM E2E (`E=0/W=0, EXACT 0B`, incl. asymmetric Appendix D & Model 1, SQH/PicHdr custom, LD-P/RA-B EMVR, 10b non-LCU kitchen sink), **`22/22`** 0B SIMD/MT determinism, `m4_8bit_{uni,zl}_slow` regression PASS.
+- **Milestone 9 Wave 2 (`ISC EVS/UBVS`) — `[COMPLETE & VERIFIED]`**:
+  - **`ISC` EVS/UBVS submode (`picture_isc_evs_ubvs_enable_flag`, `--isc-evs 1`)**: Table 35 p.69, Tables 41–42 pp.89–101, Sec 7.2.11, Table 60 ctx `418..427`, Table 62, Sec 9.5.6.5.3–6 (`PrevPpInfoList`/`EvsDpb`/LCU128 VPDU/budget), Sec 9.5.6.8.2, Sec 9.7.3.3 (`src/types.rs`, `src/hls.rs`, `src/maec.rs`, `src/cabac_syntax.rs`, `src/isc.rs`, `src/encoder.rs`, `src/preset.rs`, `src/main.rs`).
+  - **Full M1–M9 Verified Gate**: `0` warnings, **`126/126`** unit tests, **`104/104`** strict M1–M9 HPM E2E (`E=0/W=0, EXACT 0B`, incl. 6 M9 W2 cases: 8b/10b AI/SCC/non-LCU/single-pass `zl-scc`/RA-B LF+CUDQP/full M9 10b kitchen sink), **`24/24`** 0B SIMD/MT determinism (`6m9s` combined `cargo test` + E2E), `0` `unsafe` outside `src/simd.rs`, `0` external crates.
+- **Additional Table 14 High Profile Optional Tools (Inventory — `[UNREAD]`)**:
+    - Intra: `intra_pf_enable_flag` (IPF), `dt_enable_flag` (DT), `pmc_enable_flag` (PMC), `iip_enable_flag` (IIP), `sawp_enable_flag` (SAWP), `fimc_enable_flag` (FIMC), `ipcm_enable_flag` (IPCM).
+    - Transform: `st_enable_flag` (Secondary Transform), `pbt_enable_flag` (PBT), `picture_ts_enable_flag` (ETS).
+    - Inter: `asr_enable_flag` (ASR), `etmvp_mvap_enable_flag` (ETMVP/MVAP), `inter_pf_enable_flag` (InterPF), `inter_pc_enable_flag` (IPC).
+    - Loop Filter: `sao_enable_flag` (legacy SAO, mutually exclusive with High Profile `ESAO`).
 
 ---
 
@@ -103,7 +111,50 @@ Final gate PASSED (**0 warnings, 97/97 unit tests, 91/91 strict HPM E2E `0 error
 
 ---
 
-## 5. Context Compaction & Workflow Protocol
+## 5. Post-`v0.2` Optimization Roadmap (Organized Backlog — Hold Until Normative Clauses Land)
+
+> **Execution Order**: Land remaining normative AVS3 High Profile clauses (Milestone 9 Wave 1: `Weight Quant` + `EMVR`; Wave 2: `ISC EVS/UBVS`; plus selected Table 14 HP tools as requested) first, then pursue the post-`v0.2` optimization directions below.
+
+### 5.1 Compute & Kernel Frontier (Post-Stage-C Single-Thread Hotspots)
+1. **Entropy Coding Frontier (`srcc` `10.7%` + `maec` `11.5%` ≈ `22%`, New #1 Hotspot)**:
+   - Split RDO bit-estimation fast path from real bitstream emission (`maec::encode_prob` / `encode_bin`), branchless `update_ctx`, faster `srcc::srcc_encode_block` subset/CG bit-scanning (strict 0B bitstream identity).
+2. **Motion Estimation & Subpel Kernels (`src/inter_mc.rs`, `src/simd.rs`)**:
+   - **4-point simultaneous `sad_x4_u8` / `sad_x4_u16`** (keep `orig` resident in YMM across diamond/hex neighbors, 4× fewer source loads).
+   - **Fused single-pass `bi_pred_sad`** (`|orig - ((p0 + p1 + 1) >> 1)|` in SIMD, eliminating `bi_tmp` copy + round-trip store/load).
+   - **Frame-level Half-Pel Plane Cache (H/V/HV)** for zero-convolution `vpavgw` subpel search, reserving exact 8-tap MC for winning MVs; expand 8-bit `u8` vector paths beyond `sad_u8`.
+3. **Intra RMD & RDOQ SIMD (`src/intra_pred.rs`, `src/quant.rs`)**:
+   - Gradient-guided or coarse-to-fine angular RMD pruning on `slow..placebo` (50%+ fewer RMD predictions).
+   - AVX2 dead-zone pre-quantization + `vpmovmskb` `set_nz_mask` generation + batched RDOQ distortion deltas.
+
+### 5.2 Compression Efficiency & Perceptual Quality (Zero Bitstream Syntax Changes)
+1. **Scenecut Detection + Dynamic Mini-GOP & GOP-16 B-Pyramid** (`LookaheadQueue` in `src/encoder.rs`):
+   - Low-res SATD intra/inter ratio for automatic I-frame insertion on scene cuts and adaptive mini-GOP closure; extend hierarchical RA-B to GOP-16.
+2. **Spatial Variance AQ (VAQ) + Psy-RD / Psy-RDOQ**:
+   - Leverage existing `CUDQP` to modulate CU QP by local spatial variance (works on AI, CQP, CBR, and dark/flat gradients where Cutree alone does not apply).
+   - Energy-preserving Psy-RD / Psy-RDOQ penalty to prevent detail smearing without affecting conformance.
+3. **2-Pass VBR / ABR & Chroma QP Tuning** (`src/rc.rs`, `src/main.rs`):
+   - `--pass 1/2` stats file & global bit allocation for target-size offline encodes.
+   - Expose `--chroma-qp-offset` + saturation-aware chroma QP adaptation.
+4. **Loop Filter Solver Quality** (`src/loop_filter.rs`):
+   - Improved ALF/EALF class merge ordering & temporal/historical filter coefficient reuse to reduce PicHdr filter overhead at low bitrates.
+
+### 5.3 Multi-Core Scaling & Memory Microarchitecture
+1. **Lossless Frame Threading & LD-P Row-Level Parallelism (Row-MT)**:
+   - Reference-row-synchronized frame threading (bounded vertical MV) / LCU-row MT to saturate high-core-count CPUs (20+ cores) without Multi-Patch BD-Rate loss on AI / LD-P / single-patch 1080p/4K.
+2. **Parallel Lookahead + Async I/O Prefetch Thread**:
+   - Dispatch lookahead downsampling / coarse ME / Cutree onto `Avs3ThreadPool`; decouple YUV read & bitstream/recon write into async I/O threads for 100+ fps `ultrafast`.
+3. **SCU Hot/Cold SoA Split** (`src/types.rs`, `src/encoder.rs`):
+   - Separate hot per-4×4 SCU fields (`pred_mode`, `mv`, `ref_idx`) from cold fields (`affine_cpmv`, `bgc`, `isc`) to cut L1/L2 cache misses at 1080p/4K.
+
+### 5.4 Usability & Codebase Modularity
+1. **Pipe I/O (`-i -` / `-o -`) & Native `YUV4MPEG2 (.y4m)` Parser** (`src/main.rs`, `src/yuv_io.rs`):
+   - Direct `ffmpeg ... -f yuv4mpegpipe - | avs3enc -i - -o out.avs3` zero-temp-file workflow with automatic width/height/bit-depth/fps detection.
+2. **Large-Module Refactoring**:
+   - Split `src/encoder.rs` (~15.6k lines), `src/simd.rs` (~10.7k+ lines), and `src/loop_filter.rs` (~5.8k lines) into cohesive submodules (`src/encoder/*.rs`, `src/simd/*.rs`, `src/loop_filter/*.rs`) for faster incremental builds and smaller context footprints.
+
+---
+
+## 6. Context Compaction & Workflow Protocol
 
 1. **Before reading the PDF for any new task**: Check `SPEC_INDEX.md` → `SPEC_KNOWLEDGE.md` → `DEPENDENCIES.md` → `TODO.md` first; only open `AVS3-P2-TAI109.2-2021.pdf` for `[UNREAD]` or `[PARTIAL]` clauses.
 2. **After reading & verifying any clause**: Update `SPEC_INDEX.md` status (`[UNREAD]` → `[PARTIAL]` / `[VERIFIED]`), record exact formulas/constraints + clause/page in `SPEC_KNOWLEDGE.md`, record cross-tool couplings in `DEPENDENCIES.md`, and check off `TODO.md`.

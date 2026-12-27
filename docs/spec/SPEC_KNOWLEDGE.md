@@ -226,3 +226,86 @@
   - `CTX_INTRA_CU_FLAG` checks ordinary `PredMode::Intra` ONLY; `TreeComp::Chroma` maps `PredMode::Isc` → `PriorCuMode = 2` (`INTRA_DC`).
   - IBC CBVP spatial A/B (`Sec 9.5.6.4.2.1 Step 2b`) reads `PredMode::Isc` neighbors (tracked via `pic.isc_cbvp_ok`); per-4×4 SCU stores SV of bottom-left `(x0, y0+3)` (`Sec 9.5.6.8.2 e`).
   - **DBF (`Sec 9.10.2 p.369`)**: Skips luma & chroma deblocking on edges touching `PredMode::Isc`.
+
+---
+
+## 18. Weighted Quantization Matrix (`weight_quant_enable_flag`, `T/AI 109.2—2021` Table 14 p.34, Table 16 p.38, Tables 29–30 p.50/55, Sec 7.2.2.4 p.113, Sec 7.2.3, Sec 9.2.7 p.197–199, Sec 9.6.2 p.272, Appendix D p.415) — `[VERIFIED]`
+
+- **SQH (`Table 14` p.34)**:
+  - `weight_quant_enable_flag` (`u(1)`); if `1`: `load_seq_weight_quant_data_flag` (`u(1)`); if `1`: `weight_quant_matrix()` (`Table 16` p.38: `for sizeId in 0..2 { WQMSize = 1 << (sizeId + 2); for i in 0..WQMSize { for j in 0..WQMSize { weight_quant_coeff ue(v) /* 1..=255 */ } } }`).
+- **PicHdr (`Table 29` I-Pic p.50 & `Table 30` Inter-Pic p.55, identical)**: Immediately after `chroma_quant_param_disable_flag` (+ `delta_cb`/`delta_cr`), before `if (EsaoEnableFlag)`:
+  - `if (WeightQuantEnableFlag)`:
+    - `picture_weight_quant_enable_flag` (`u(1)`)
+    - if `1`: `picture_weight_quant_data_index` (`u(2)`):
+      - `00` (`0`): use Appendix D default matrices if `LoadSeqWeightQuantDataFlag == 0`, else SQH custom matrices.
+      - `01` (`1`): `reserved_bits r(1)` (`0`), `weight_quant_param_index u(2)` (`00` default / `01` delta1 / `10` delta2), `weight_quant_model u(2)` (`0`, `1`, `2`), followed by 6 × `se(v)` (`weight_quant_param_delta1[0..6]` if `param_index == 1`, or `weight_quant_param_delta2[0..6]` if `param_index == 2`).
+      - `10` (`2`): inline `weight_quant_matrix()` (`Table 16`).
+- **Matrix Derivation (`Sec 9.2.7` p.197–199 & `Appendix D` p.415)**:
+  - `WqmShift = 2`. If `!WeightQuantEnableFlag || !PictureWeightQuantEnableFlag`, all entries = `64`.
+  - **Appendix D Default `4×4`**:
+    `[64, 64, 64, 68]`, `[64, 64, 68, 72]`, `[64, 68, 76, 80]`, `[72, 76, 84, 96]`.
+  - **Appendix D Default `8×8`**:
+    - r0: `[64, 64, 64, 64, 68, 68, 72, 76]`
+    - r1: `[64, 64, 64, 68, 72, 76, 84, 92]`
+    - r2: `[64, 64, 68, 72, 76, 80, 88, 100]`
+    - r3: `[64, 68, 72, 80, 84, 92, 100, 112]`
+    - r4: `[68, 72, 80, 84, 92, 104, 112, 128]`
+    - r5: `[76, 80, 84, 92, 104, 116, 132, 152]`
+    - r6: `[96, 100, 104, 116, 124, 140, 164, 188]`
+    - r7: `[104, 108, 116, 128, 152, 172, 192, 216]`
+  - **Parametric (`data_index == 1`, `Sec 9.2.7.2` p.198–199)**:
+    - `WeightQuantParamDefault = [64, 49, 53, 58, 58, 64]`; `Base1 = [67, 71, 71, 80, 80, 106]`; `Base2 = [64, 49, 53, 58, 58, 64]`; `wqP[i] ∈ 1..=255`.
+    - Models `0`, `1`, `2` map `wqP[0..6]` onto `wqM8x8` and `wqM4x4` per p.198–199 (`Model 0/2` symmetric; `Model 1` asymmetric).
+  - **Size Upsampling (`Sec 9.2.7.3` p.199)**: If `M1 >= 8 || M2 >= 8`, `shift = max(log2(M1), log2(M2)) - 3`, `WeightQuantMatrixM1xM2[x][y] = WeightQuantMatrix8x8[x >> shift][y >> shift]` (covers `4×8`/`8×4`/`4×16`/`16×4`/`8×8`..`64×64`).
+  - **High-Freq Zero-Out (`Sec 9.2.7.4` p.199)**: `WeightQuantMatrixM1xM2[i][j] = 0` for `i >= 32 || j >= 32`.
+- **Dequantization (`Sec 9.6.2` p.272)**:
+  - `m = (log2(M1) + log2(M2)) / 2`, `shift1 = m + BitDepth - 14`, `WqmShift = 2`.
+  - `CoeffMatrix[i][j] = Clip3(-32768, 32767, (((((QuantCoeffMatrix[i][j] * WeightQuantMatrixM1xM2[i][j]) >> 2) * DequantTable(QPX)) >> 4) + (1 << (ShiftTable(QPX) + shift1 - 1))) >> (ShiftTable(QPX) + shift1))` (followed by non-square `* 181 >> 8` when ratio is `2` or `8`). Notice signed arithmetic `>> 2` happens **before** `* DequantTable` and `>> 4`.
+
+---
+
+## 19. Extended MVR (`emvr_enable_flag`, `T/AI 109.2—2021` Table 14 p.35, Table 35 p.71, Table 60 p.161, Table 62 p.177, Sec 8.3.4.4, Sec 9.5.7.6.4 p.237–238, Sec 9.5.7.7.2 p.238) — `[VERIFIED]`
+
+- **SQH (`Table 14` p.35)**: `if (NumOfHmvpCand != 0 && AmvrEnableFlag) { emvr_enable_flag u(1) }`. (Requires both `num_of_hmvp_cand > 0` and `amvr_enable_flag == 1`.)
+- **CU Syntax (`Table 35` p.71)**: Inside non-Skip/Direct/IBC/ISC/Intra `if (AmvrEnableFlag)`:
+  - `if (EmvrEnableFlag && !AffineFlag) { extend_mvr_flag ae(v) }` — `CTX_EXTEND_MVR = 115` (1 context, 1-bit FL).
+  - Then `amvr_index ae(v)` (`CTX_AMVR_IDX = 118..121`, TU `cMax = 4`, identical binarization/contexts whether `ExtendMvrFlag` is 0 or 1 per Table 60/62).
+  - `smvd_flag` is gated by `!ExtendMvrFlag` (`SmvdEnableFlag && SmvdApplyFlag && !AffineFlag && InterPredRefMode == 2 && !ExtendMvrFlag`).
+- **MVP Derivation (`Sec 9.5.7.6.4` p.237–238) when `ExtendMvrFlag == 1 && !AffineFlag`**:
+  1. `hmvpIndex = AmvrIndex` (`0..=4`).
+  2. Pick `motionInfo`: if `CntHmvp > hmvpIndex`, take 1-based entry `CntHmvp - hmvpIndex` (`hmvp.list[cnt - 1 - hmvpIndex]`); else if `CntHmvp > 0`, take 1-based entry `CntHmvp` (`hmvp.list[cnt - 1]`, newest); else zero MV with `ref=0` (`PRED_List0` for P-pic, `PRED_List01` for B-pic).
+  3. Map `(hmvpInterMode, curInterMode)` via **Table 94 (p.237–238)** to source `mv` and `(D1, D2)`:
+     - `hmvp = L0`: uses `mvHmvp0` & `D2 = BlockDistanceL0` for current `L0` (`D1=E0`), `L1` (`D1=E1`), and `Bi` (both `E0` & `E1`).
+     - `hmvp = L1`: uses `mvHmvp1` & `D2 = BlockDistanceL1` for current `L0` (`D1=E0`), `L1` (`D1=E1`), and `Bi` (both `E0` & `E1`).
+     - `hmvp = Bi`: uses `mvHmvp0`/`L0` for current `L0`, `mvHmvp1`/`L1` for current `L1`, and both respectively for current `Bi`.
+  4. Scale via `scale_mv(mv, D1, D2)` (`Sign(mv*D1*D2) * ((Abs(mv*D1*(16384/D2)) + 8192) >> 14)` clamped to `[-32768, 32767]`).
+  5. **Dual Role of `AmvrIndex`**: Round MVP AND shift MVD by **`AmvrIndex`**!
+     - `MVEPred = Clip3(-32768, 32767, Rounding(MVEPred, AmvrIndex) << AmvrIndex)` (Sec 9.5.7.6.4 Step 2b).
+     - `MvDiff = MvDiff << AmvrIndex; mvE = Clip3(-32768, 32767, MvDiff + MVEPred)` (Sec 9.5.7.7.2).
+
+---
+
+## 20. ISC / SP — EVS/UBVS Submode (`picture_isc_evs_ubvs_enable_flag`, `T/AI 109.2—2021` Table 35 p.69, Table 41 p.89–92, Table 42 p.93–101, Sec 7.2.11 p.153–155, Table 60 p.164, Table 62 p.179, Sec 9.5.6.5.3–6 p.222–226, Sec 9.5.6.8.2 p.228, Sec 9.7.3.3 p.320–322) — `[VERIFIED]`
+
+- **PicHdr & Table 35 Gating (`p.69`)**:
+  - PicHdr emits `picture_isc_os_enable_flag` (`u(1)`) and `picture_isc_evs_ubvs_enable_flag` (`u(1)`).
+  - Inside `if (IscCuFlag)`: `if (PictureIscEvsUbvsEnableFlag && PictureIscOsEnableFlag) { isc_subtype_flag ae(v) }` (`CTX 418`, 1-bit FL). `0` → `isc_ordinary_sp_coding_unit` (Table 40); `1` → `isc_evs_ubvs_coding_unit` (Table 41 + Table 42).
+  - Like OS, `IscCuFlag == 1` skips ALL CBF/CUDQP/SBT/SRCC (`CuCtp = 0`), sets `PredMode::Isc` (DBF skipped per Sec 9.10.2, `TreeComp::Chroma` → `PriorCuMode = 2` `INTRA_DC`), does NOT update `IntraHmvpTable`, and stores zero SV (`isc_cbvp_ok = false`, Sec 9.5.6.8.2 p.228).
+- **Table 60 Contexts (`p.164`) & Table 62 Binarizations (`p.179`)**:
+  - Context-coded (ONLY 10 contexts `418..427`):
+    - `isc_subtype_flag`: ctx `418` (1-bit FL)
+    - `isc_ups_present_flag`: ctx `419` (1-bit FL)
+    - `isc_evs_ups_num_minus1`: ctx `420` (TU `maxVal = NumTotalPixel - NumCodedPixel + FirstStringNumFlag - 1`, all bins ctx `420`)
+    - `isc_ups_max_length_minus1`: ctx `421 + min(binIndex, 3)` (TU `maxVal = NumTotalPixel`)
+    - `str_length_minus1_prefix`: ctx `425 + ((binIndex + 1) >> 1)` (TU `maxVal = maxValPrefix`)
+  - Bypass-coded (`encode_ep` / `encode_ep_bins`):
+    - `isc_num_of_new_pv`, `isc_num_of_reused_pv`, `isc_prev_pv_not_reused_run`: 0-order Exp-Golomb (`Table 58`, `k = 0`)
+    - `str_length_minus1_infix` (`len = ceil(log2(maxValInfix + 1)) - 1`), `str_length_minus1_suffix` (`len = 1`)
+    - `pv_address_prefix` (`len = ceil(log2(MaxValPvAddress + 1)) - 1`), `pv_address_infix` (`len = 1`), `pv_address_suffix` (`len = 1`)
+    - `isc_fopixel_{y,cb,cr}`, `isc_nos_up_{y,cb,cr}`: `BitDepth`-bit fixed-length bypass (`Table 85`)
+- **Per-LCU-Row State & Legality (`Sec 9.5.6.5.3–6` p.222–226)**:
+  - Patch-local LCU-row state (reset at every LCU row start): `PrevPpInfoList[28][2]`, `PrevPvBufSize`, `EvsDpb[3][28]`, `PrevFopYonly[28]`, `PrevEvsDpbIndex[28]`, `PrevEvsDpbReactivatedYonly[28]`, `PrevCompLumaFreqOccurPos[28]`, plus `LcuRowBuf`.
+  - Updated at LCU boundaries (`9.5.6.5.4`) and after decoding any EVS/UBVS CU with `IscNumOfNewPv + IscNumOfReusedPv > 0` (`9.5.6.5.5`).
+  - Point-vector count cap (`numOfP = IscNumOfNewPv + IscNumOfReusedPv`): `<= 2` (`4×4`), `<= 5` (`4×8`/`8×4`), `<= 10` (`8×8`/`4×16`/`16×4`), `<= 15` (`w*h > 64`).
+  - String budget (`9.5.6.5.6`): `n_evs + n_ubvs + n_ups + IscPartNumSplit <= (w * h) / 4` (where `IscPartNumSplit` follows `9.7.3.3` p.320–322).
+  - Reference-pixel range (`9.5.6.5.6`): within current + left `N` LCUs (`N = (1 << ((7 - LcuSizeInBit) << 1)) - (LcuSizeInBit < 7 ? 1 : 0)`); LCU128 VPDU check `xCur != ((xRef + 128) / 64) * 64 || yCur != (yRef / 64) * 64`.

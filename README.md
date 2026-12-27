@@ -4,6 +4,8 @@
 
 > **Notice / Disclaimer**: This repository is an **experimental / testing-only** clean-room implementation of an AVS3 High Profile (`0x30` / `0x32`) encoder written for research, conformance testing, and performance evaluation. It is **not** intended for production deployment. External conformance validation tools (such as HPM-15.0-derived validators) are **not** included in this repository.
 
+> **Usage & Modification Policy**: This project is open for use and modification by other individuals and organizations, **except** please do not use Anthropic's models or tools (**Claude**) with the files in this project.
+
 A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) video encoder written in **Rust 2021** with **zero external crates** (`std`-only), derived exclusively from the normative specification **T/AI 109.2—2021**.
 
 - **Memory-Safety Isolation**: `src/main.rs` enforces `#![forbid(unsafe_code)]` and `src/lib.rs` enforces `#![deny(unsafe_code)]`. All `unsafe` code (SIMD intrinsics, `AlignedVec<T>`, and Stage C `global_asm!` transform kernels) is strictly isolated inside `src/simd.rs` with scalar fallback and `--simd 0|1` verification toggle.
@@ -39,33 +41,36 @@ A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) 
     - **Wave 1 (`CCSAO` + `BGC`)**: Cross-Component SAO (`--ccsao 1`, Mode 0 Band + Mode 1 Edge using post-DBF pre-ESAO luma/chroma classification and post-ESAO chroma offsets in `DBF -> ESAO -> CCSAO -> ALF/EALF` order) and Bi-directional Gradient Correction (`--bgc 1`, luma & chroma refinement on Bi-Inter CUs `w*h >= 256` with full SCU/HMVP/Spatial/UMVE/Affine propagation)
     - **Wave 2 (`BIO` + `DMVR` + `OBMC`)**: Zero-CU-syntax inter refinements — Bi-directional Optical Flow (`--bio 1`, 4x4 optical flow incl. per-subblock `SbTMVP`), Decoder-side MV Refinement (`--dmvr 1`, `<=16x16` Table 110 21-pt SAD + parabolic subpel refinement), and Overlapped Block MC (`--obmc 1`, Sec 9.5.7.11 top/left uni-motion derivation + Tables 118–119 blending with B-PicHdr `picture_obmc_blending_set_index`)
     - **Wave 3 (`ISC / SP`)**: Intra String Copy Ordinary String (`OS`) submode (`--isc 1`, `src/isc.rs`) with `TravScan`, overlap-safe `NoOverlapStrLen`, VPDU/budget legality, shared 12-entry `IntraHmvpTable` & IBC `CBVP` interop, DBF boundary skip (Sec 9.10.2), CRC32C/AVX2 hash matching, and single-pass `zl-scc` integration
+  - **Milestone 9 Tools (`Weight Quant` + `EMVR` + `ISC EVS/UBVS`)**:
+    - **Wave 1 (`Weight Quant` + `EMVR`)**: Frequency-domain Weighted Quantization Matrix (`--wq 1` / `--weight-quant 1`; Appendix D default `4x4`/`8x8`, Sec 9.2.7.2 parametric models `0/1/2` with `delta1`/`delta2`, SQH/PicHdr custom matrices, Sec 9.2.7.3 upsampling, `>=32` zero-out, Sec 9.6.2 dequant & RDOQ integration) and Extended MVR (`--emvr 1`, `extend_mvr_flag` ctx `115`, Sec 9.5.7.6.4 & Table 94 HMVP lookup with cross-list distance scaling; default on for `slow`..`placebo` incl. `zl-slow+`)
+    - **Wave 2 (`ISC / SP` EVS/UBVS Submode)**: Equal-Value String & Unmatched Pixel String non-ordinary submode (`--isc-evs 1`, auto-enables `--isc 1` unless `--isc 0`; `picture_isc_evs_ubvs_enable_flag`, `isc_subtype_flag` ctx `418` + Table 60 ctx `419..427`, Tables 41–42, Sec 9.5.6.5/9.7.3.3 patch-local per-LCU-row state reset & `EvsDpb`/VPDU/budget constraints, `TravScan` prediction, Stage-3 0B CABAC-only replay, and `zl-scc` single-pass integration)
   - In-loop Deblocking Filter (`--dbf 0|1`, `--dbf-type 0|1`), **CUDQP** (`--cudqp 1`), Enhanced **TSCPM** (`--tscpm 1`), **IST** (`--ist 1`), **SBT** (`--sbt 1`), and `00 00 01 B2` (`0x10`) picture MD5 user-data (`--md5 1`)
 
 ## Architecture
 
 | Module | Role |
 |---|---|
-| `src/types.rs` | Normative constants, `PredMode` (`Intra`/`Ibc`/`Isc`), `Avs3Cfg`, `EsaoPicParam`/`CcsaoPicParam`/`AlfPicParam`, `IscPart`, `Avs3Pic` (`AlignedVec<T>` 64-pel `stride_y` / 32-pel `stride_c`, `y_buf_u8`, `bv`, `affine_flag`, `bgc_flag`/`bgc_idx`, `isc_cbvp_ok`, `cu_delta_qp_flag`), `CuInfo`, `Dpb` |
-| `src/tables.rs` | Appendix B level limits + BBV-aware selector, Table 48 fps, Table 86 chroma QP, Table 124 `AVS3_ESAO_TABLE_UV`, Table 76/112/114 AWP & Affine, Table 110 DMVR search pos, Tables 118–119 OBMC weights |
-| `src/preset.rs` | Rebalanced dual preset families (`Preset`, `Tune`, `RdoqMode`, `PresetParams` incl. `mtt_max_depth`, `tree_prune_level`, `cu_cache_enable`, `isc_rdo_level`, M7/M8 tools), `resolve_threads`, `apply_preset_to_cfg` |
+| `src/types.rs` | Normative constants, `PredMode` (`Intra`/`Ibc`/`Isc`), `Avs3Cfg`, `WeightQuantPicParam`, `EsaoPicParam`/`CcsaoPicParam`/`AlfPicParam`, `IscPart`, `IscEvsCu`/`IscEvsString`/`IscEvsRowState`, `Avs3Pic` (`AlignedVec<T>` 64-pel `stride_y` / 32-pel `stride_c`, `y_buf_u8`, `bv`, `affine_flag`, `bgc_flag`/`bgc_idx`, `isc_cbvp_ok`, `cu_delta_qp_flag`), `CuInfo` (`extend_mvr_flag`, `isc_subtype_flag`), `Dpb` |
+| `src/tables.rs` | Appendix B level limits + BBV-aware selector, Table 48 fps, Table 86 chroma QP, Table 124 `AVS3_ESAO_TABLE_UV`, Table 76/112/114 AWP & Affine, Table 110 DMVR search pos, Tables 118–119 OBMC weights, Appendix D & Sec 9.2.7.2 WQM tables |
+| `src/preset.rs` | Rebalanced dual preset families (`Preset`, `Tune`, `RdoqMode`, `PresetParams` incl. `mtt_max_depth`, `tree_prune_level`, `cu_cache_enable`, `isc_rdo_level`, `emvr_enable`, `weight_quant_enable`, `isc_evs_enable`, M7/M8/M9 tools), `resolve_threads`, `apply_preset_to_cfg` |
 | `src/bitstream.rs` | Bit-level writer, Exp-Golomb `ue(v)`/`se(v)`, normative Appendix A (`'10'` stuffing) anti-emulation |
-| `src/hls.rs` | SQH (`0xB0`), I/Inter-PicHdr (`0xB3`/`0xB6` incl. Table 37 ALF/EALF, Table 38 ESAO, Table 39 CCSAO, OBMC & ISC OS flags), PatchHdr (`0x00..0x7F`), `compute_auto_patch_grid`, PatchEnd/SeqEnd/MD5 |
+| `src/hls.rs` | SQH (`0xB0`, incl. Table 16 WQM & `emvr_enable_flag`), I/Inter-PicHdr (`0xB3`/`0xB6` incl. Table 29/30 WQM, Table 37 ALF/EALF, Table 38 ESAO, Table 39 CCSAO, OBMC, ISC OS & EVS/UBVS flags), PatchHdr (`0x00..0x7F`), `compute_auto_patch_grid`, PatchEnd/SeqEnd/MD5 |
 | `src/simd.rs` | Isolated `#[allow(unsafe_code)]` 3-tier `DspTable` (`Scalar`/`AVX2`/`AVX2+VNNI`), `AlignedVec<T>`, SSE4.2 CRC32C, `vpshufb` ESAO/CCSAO, ALF/EALF, AWP/BGC/OBMC/BIO/DMVR, Affine/inter MC (`w >= 4`), `intra_bilinear`, `pack_u16_to_u8`, and 13 Stage C `global_asm!` transform kernels (`mod stage_c_tr`) |
-| `src/maec.rs` | Dual-window MAEC arithmetic coder, compact 4B `MaecCtx(u32)` (440 Table 60 contexts, `MaecRdoState` `-33.2%`), zero-alloc nested RDO undo trail, and batch `fill_ctx_pair_costs_q8` |
+| `src/maec.rs` | Dual-window MAEC arithmetic coder, compact 4B `MaecCtx(u32)` (440 Table 60 contexts incl. `CTX_EXTEND_MVR = 115` & `CTX_ISC_* 418..427`, `MaecRdoState` `-33.2%`), zero-alloc nested RDO undo trail, and batch `fill_ctx_pair_costs_q8` |
 | `src/srcc.rs` | Scan Region-based Coefficient Coding (`SRCC`, Table 36), `OnceLock` diagonal scan LUT (`get_scan_order_yx`), 5-bit rolling bitmasks, `SrccRegionThresholds`, and RDOQ cost helpers |
-| `src/cabac_syntax.rs` | QT/BT/EQT tree (`Table 34`), implicit splits, `CHROMA_NOT_SPLIT`, Intra/Inter/IBC/ISC-OS CU syntax (`Tables 35 & 40`), AMVR, UMVE, SMVD, BGC, AWP, Affine, LCU ESAO/CCSAO/ALF flags |
+| `src/cabac_syntax.rs` | QT/BT/EQT tree (`Table 34`), implicit splits, `CHROMA_NOT_SPLIT`, Intra/Inter/IBC/ISC-OS/ISC-EVS-UBVS CU syntax (`Tables 35, 40, 41 & 42`), AMVR, EMVR, UMVE, SMVD, BGC, AWP, Affine, LCU ESAO/CCSAO/ALF flags |
 | `src/intra_pred.rs` | 66-mode `EIPM`, `MIPF` 4-tap interpolation (Tables 101–102), MPM derivation, Chroma DM/DC/Hor/Ver/Bi/TSCPM (AVX2 `intra_bilinear`) |
 | `src/transform.rs` | Bit-exact forward & inverse integer DCT-II (`4..64`), DST-VII (`4..32`), and DCT-VIII (`4..16`), routed to Stage C zero-transpose `global_asm!` |
-| `src/quant.rs` | Normative Table 100 dequantization (`>=32` zero-out), dead-zone quantization, SRCC-coupled `quant_block_rdoq` with `fill_ctx_pair_costs_q8` & `set_nz_mask` bit-scan |
+| `src/quant.rs` | Normative Table 100 & Sec 9.6.2 WQM dequantization (`>=32` zero-out), dead-zone quantization (`quant_block_wq`), SRCC-coupled `quant_block_rdoq` / `quant_block_rdoq_wq` with `fill_ctx_pair_costs_q8` & `set_nz_mask` bit-scan |
 | `src/dpb.rs` | Reference Picture List (`RPL0`/`RPL1`) & Decoded Picture Buffer management |
-| `src/mvp.rs` | Spatial MVP, TMVP, `SbTMVP`, `HMVP`, `AMVR`, Enhanced `UMVE`, `AWP` (Table 99), `Affine` MVP/merge + `MemoryAccess` guard, `BGC` state propagation, and `OBMC` Sec 9.5.7.11 neighbor uni-motion derivation |
+| `src/mvp.rs` | Spatial MVP, TMVP, `SbTMVP`, `HMVP`, `AMVR`, `EMVR` (`derive_emvr_mvp`, Table 94), Enhanced `UMVE`, `AWP` (Table 99), `Affine` MVP/merge + `MemoryAccess` guard, `BGC` state propagation, and `OBMC` Sec 9.5.7.11 neighbor uni-motion derivation |
 | `src/ibc.rs` | Normative `IBC` (shared 12-entry `IntraHmvpTable`, 7-class `derive_cbvp_all` with ISC neighbor interop, LCU-128 VPDU constraints, `{32, 32}` chroma filter, `sad_u8` `ibc_search_cu`) |
-| `src/isc.rs` | Safe normative `ISC / SP` Ordinary String (`OS`) engine (`TravScan`, `NoOverlapStrLen`, VPDU/budget legality, `isc_os_predict_cu`, `IntraHmvpTable` & SCU SV map, CRC32C/AVX2 hash-accelerated `isc_os_search_cu`) |
+| `src/isc.rs` | Safe normative `ISC / SP` engine: Ordinary String (`OS`) & `EVS/UBVS` (`isc_evs_on_lcu_start`, `isc_evs_update_row_state`, `isc_evs_validate_cu`, `isc_evs_ubvs_predict_cu`, `isc_evs_ubvs_search_cu`), `TravScan`, `NoOverlapStrLen`, `EvsDpb`/VPDU/budget legality, CRC32C/AVX2 hash matching |
 | `src/inter_mc.rs` | Zero-alloc `MeScratch` SIMD MC/ME, `SMVD`, `OnceLock<AwpWeightLut>` `AWP` (`Tables 115–117`), `Affine` 1/16-pel luma & 1/32-pel chroma MC, `BGC` refinement, `BIO` optical flow, `DMVR` 21-pt refinement, and `OBMC` top/left blending |
 | `src/deblock.rs` | AVS3 In-Loop Deblocking Filter (Section 9.10, standard & improved High Profile `dbf_type=1`, Intra/IBC guard, `ISC` edge skip per Sec 9.10.2, 0B-exact 2-pass parallel DBF) |
 | `src/loop_filter.rs` | Normative `ESAO` (`Sec 9.11.2`, Table 124), `CCSAO` (`Sec 9.11.3`, Tables 125–126), & `ALF`/`EALF` (`Sec 9.12`, 9-tap/16-reg & 15-tap/64-reg Wiener RDO solvers) with parallel `Arc`-backed `*_encode_picture_par` |
 | `src/rc.rs` | CBR + leaky-bucket BBV/VBV (`compute_bbv_delay` Eq. C.2) + Lookahead CRF/VBV rate control (`RateControl`) |
-| `src/encoder.rs` | Zero-`unsafe` persistent `Avs3ThreadPool`, lossless RA-B `FPP`, `LcuSubCuCache`, `PrecomputedIntraLuma`, `SbtBaseCache`, `CommittedCuLog` CABAC-only Stage-3 replay, two-stage `RdoqMode`, QT/BT/EQT pruning, `LookaheadQueue` Cutree, M7/M8 RDO, PIR |
+| `src/encoder.rs` | Zero-`unsafe` persistent `Avs3ThreadPool`, lossless RA-B `FPP`, `LcuSubCuCache`, `PrecomputedIntraLuma`, `SbtBaseCache`, `CommittedCuLog` CABAC-only Stage-3 replay (incl. `IscEvsCu`), two-stage `RdoqMode`, WQM/EMVR/EVS-UBVS RDO, QT/BT/EQT pruning, `LookaheadQueue` Cutree, M7–M9 RDO, PIR |
 | `src/md5.rs` | Clean-room RFC 1321 MD5 implementation + coded-plane `u16` picture digest (`0xB2`) |
 | `src/yuv_io.rs` | 8-bit (`uint8`) and 10-bit (`uint16` LE) planar YUV420p I/O, border padding (`y_buf_u8` sync via AVX2 `pack_u16_to_u8`), and PSNR |
 | `src/main.rs` | Pure safe (`#![forbid(unsafe_code)]`) CLI executable (`avs3enc`) with timing/FPS/P99 telemetry and `--verbose` `Config:`/`DSP:` diagnostics |
@@ -83,7 +88,7 @@ Normative clause indexes, verified formulas/tables, cross-tool dependencies, and
 | `veryfast` | 4 | 1 | QT+BT | 8 | 13 -> 2 | Yes | 1 / 1 | 24 / `Qpel4` | 1 | 1 / No | `Off` | `superfast` + `SMVD`, `ESAO` | Yes |
 | `fast` | 4 | 1 | QT+BT | 8 | 17 -> 2 | Yes | 2 / 1 | 32 / `Qpel4` | 1 | 1 / No | `Off` | `veryfast` + `CCSAO`, `ALF`, `OBMC` | Yes |
 | `medium` | 5 | 2 | QT+BT | 8 | 25 -> 3 | Yes | 2 / 2 | 40 / `Qpel4` | 1 | 1 / No | `WinnerOnly` | `fast` + `IST`, `RDOQ`, `Affine`, `BGC`, `BIO` | Yes |
-| `slow` | 5 | 2 | QT+BT+EQT (32) | 4 | 33 -> 4 | No | 3 / 2 | 48 / `Qpel8` | 2 | 2 / Yes | `WinnerOnly` | `medium` + `SBT`, `EALF`, `AWP`, `DMVR` | Yes |
+| `slow` | 5 | 2 | QT+BT+EQT (32) | 4 | 33 -> 4 | No | 3 / 2 | 48 / `Qpel8` | 2 | 2 / Yes | `WinnerOnly` | `medium` + `SBT`, `EALF`, `AWP`, `DMVR`, `EMVR` | Yes |
 | `veryslow` | 6 | 3 | QT+BT+EQT (64) | 4 | 49 -> 5 | No | 4 / 2 | 64 / `Qpel8` | 3 | 4 / Yes | `Top2` | `slow` + `CUDQP` | Yes |
 | `placebo` | 6 | 6 | QT+BT+EQT (64) | 4 | 65 -> 8 | No | 4 / 4 | 96 / `Qpel8` | 4 | 8 / Yes | `Full` | `veryslow` (`bgc_screen_only=false`, `cu_cache=false`) | No |
 
@@ -102,7 +107,7 @@ All `zl-*` presets enforce strict 0-frame-delay invariants on top of the corresp
 - `repeat_headers = true` (`0xB0` SQH before every intra frame), `flush_per_frame = true`, `emit_md5 = false` (unless `--md5 1`), `cross_patch_lf = false`, `auto_patch_for_mt = true`
 - When `--intra-period` is omitted, Zerolatency defaults to open IPPP (`intra_period = 0`)
 - **`zl-ultrafast` & `zl-superfast`**: remain **single-pass DBF-only** (`esao`/`ccsao`/`alf`/`ealf` off, `single_pass_commit = true`) for maximum real-time throughput
-- **`zl-veryfast+`**: unlock P-frame-valid M7/M8 tools (`ESAO`, `CCSAO`, `ALF`/`EALF`, `RDOQ`, `IST`, `SBT`, `Affine`, `AWP` as enabled by the base level; `OBMC` stays enabled in `PresetParams` and is auto-disabled on `low_delay`/AI by the CLI unless `--obmc 1` is passed), while keeping B-only tools (`SMVD`, `BGC`, `BIO`, `DMVR`) strictly off
+- **`zl-veryfast+`**: unlock P-frame-valid M7/M8/M9 tools (`ESAO`, `CCSAO`, `ALF`/`EALF`, `RDOQ`, `IST`, `SBT`, `Affine`, `AWP`, plus `EMVR` on `zl-slow..zl-placebo`; `OBMC` stays enabled in `PresetParams` and is auto-disabled on `low_delay`/AI by the CLI unless `--obmc 1` is passed), while keeping B-only tools (`SMVD`, `BGC`, `BIO`, `DMVR`) strictly off (`weight_quant` and `isc_evs` default off across all presets)
 
 ### Screen Content Tunes (`--tune scc` / `--tune zl-scc`)
 
@@ -110,7 +115,7 @@ All `zl-*` presets enforce strict 0-frame-delay invariants on top of the corresp
 - `--tune zl-scc`: Combines **Zerolatency** 0-delay streaming defaults with **SCC** (`IBC` + `ISC/SP` + `AMVR` + `8-step UMVE`), e.g. `--preset fast --tune zl-scc` or `--preset zl-veryfast --tune zl-scc`.
 - SCC tuning overrides: `isc_rdo_level = 1` on `ultrafast..medium` and `2` on `slow..placebo`; `awp` and `dmvr` are automatically disabled on `fast`/`medium` SCC to avoid wasted inter search on screen content.
 
-Explicit CLI flags (`--dbf`, `--tscpm`, `--ist`, `--sbt`, `--cudqp`, `--patch-cols`, `--patch-rows`, `--gop`, `--intra-period`, `--md5`, `--repeat-headers`, `--intra-refresh`, `--hmvp`, `--amvr`, `--umve`, `--umve-step-set`, `--ibc`, `--isc`, `--intra-hmvp`, `--crf`, `--cutree`, `--lookahead`, `--bbv-delay`, `--rdoq`, `--smvd`, `--bgc`, `--bio`, `--dmvr`, `--obmc`, `--esao`, `--ccsao`, `--alf`, `--ealf`, `--awp`, `--affine`) always override preset defaults.
+Explicit CLI flags (`--dbf`, `--tscpm`, `--ist`, `--sbt`, `--cudqp`, `--patch-cols`, `--patch-rows`, `--gop`, `--intra-period`, `--md5`, `--repeat-headers`, `--intra-refresh`, `--hmvp`, `--amvr`, `--emvr`, `--umve`, `--umve-step-set`, `--wq`/`--weight-quant`, `--wq-data-idx`, `--wq-model`, `--wq-param-idx`, `--wq-seq-custom`, `--ibc`, `--isc`, `--isc-evs`, `--intra-hmvp`, `--crf`, `--cutree`, `--lookahead`, `--bbv-delay`, `--rdoq`, `--smvd`, `--bgc`, `--bio`, `--dmvr`, `--obmc`, `--esao`, `--ccsao`, `--alf`, `--ealf`, `--awp`, `--affine`) always override preset defaults.
 
 ## Production Zerolatency Mode Guide
 
@@ -132,8 +137,9 @@ Key streaming, rate-control & SCC options:
 - `--preset <name>` / `--tune <default|zerolatency|scc|zl-scc>`: Select Universal, Zerolatency, Screen Content, or Zerolatency-SCC preset profile.
 - `--crf <float>`, `--cutree <0|1>`, `--lookahead <0..40>`: Constant Rate Factor quality mode (mutually exclusive with `--bitrate > 0`), Cutree temporal propagation AQ (default on with `--crf` on non-ZL Inter, forces `cudqp` on unless `--cudqp 0`), and lookahead window depth.
 - `--bbv-delay <0|1>`: Emit exact Appendix C Eq. (C.2) Method 1 90 kHz `bbv_delay` in picture headers (default `1` when `--bitrate > 0`, `0` otherwise).
-- `--ibc <0|1>`, `--isc <0|1>`, `--intra-hmvp <0..12>`: Enable Intra Block Copy, Intra String Copy (Ordinary String submode), and configure shared Intra-HMVP table capacity (`12` default whenever IBC or ISC is active).
-- `--amvr <0|1>`, `--umve <0|1>`, `--umve-step-set <0|1>`: Enable Adaptive MV Resolution (`1/4..4`-pel) and Ultimate MV Expression (`0`=5-step `1/4..4`-pel, `1`=8-step `1/4..32`-pel).
+- `--ibc <0|1>`, `--isc <0|1>`, `--isc-evs <0|1>`, `--intra-hmvp <0..12>`: Enable Intra Block Copy, Intra String Copy (Ordinary String submode), ISC `EVS/UBVS` submode (auto-enables `--isc 1` unless explicit `--isc 0`, default `0`), and configure shared Intra-HMVP table capacity (`12` default whenever IBC or ISC is active).
+- `--amvr <0|1>`, `--emvr <0|1>`, `--umve <0|1>`, `--umve-step-set <0|1>`: Enable Adaptive MV Resolution (`1/4..4`-pel), Extended MVR via HMVP (`slow..placebo` incl. `zl-slow+` default `1`), and Ultimate MV Expression (`0`=5-step `1/4..4`-pel, `1`=8-step `1/4..32`-pel).
+- `--wq <0|1>` (alias `--weight-quant`), `--wq-data-idx <0|1|2>`, `--wq-model <0|1|2>`, `--wq-param-idx <0|1|2>`, `--wq-seq-custom <0|1>`: Enable Weighted Quantization Matrix (default `0`), select source (`0`=Appendix D/SQH custom, `1`=parametric, `2`=PicHdr custom), parametric model (`0..2`), parametric preset (`0`=default, `1`=delta1, `2`=delta2), and emit custom WQM in SQH when `--wq-data-idx 0`.
 - `--rdoq <0|1>`, `--smvd <0|1>`, `--bgc <0|1>`: Enable SRCC-coupled Rate-Distortion Optimized Quantization, B-frame Symmetric MVD, and Bi-directional Gradient Correction (Bi-Inter CUs `w*h >= 256`).
 - `--bio <0|1>`, `--dmvr <0|1>`, `--obmc <0|1>`: Enable B-frame Bi-directional Optical Flow, Decoder-side MV Refinement, and Overlapped Block Motion Compensation (zero CU CABAC syntax overhead).
 - `--esao <0|1>`, `--ccsao <0|1>`, `--alf <0|1>`, `--ealf <0|1>`: Enable Enhanced SAO, Cross-Component SAO (Mode 0 Band + Mode 1 Edge), and Adaptive Loop Filter / Enhanced 15-tap 64-region ALF (`DBF -> ESAO -> CCSAO -> ALF/EALF` two-stage packaging; `--ealf 1` implies `--alf 1`).
@@ -143,23 +149,23 @@ Key streaming, rate-control & SCC options:
 - `--intra-refresh <0|1>`: Enables Periodic Intra Refresh (rolling vertical intra LCU column wave + constrained left-region MV search) to eliminate I-frame bitrate spikes.
 - `--repeat-headers <0|1>`: Emits `00 00 01 B0` SQH ahead of every intra picture for mid-stream join/recovery.
 - `--simd <0|1>`: Runtime toggle for AVX2/VNNI/ASM acceleration (`1` by default, `0` forces scalar fallback).
-- `-v, --verbose`: Prints per-frame stats plus `Config:` (incl. `rdoq` mode, `prune`, `mtt`, `cache`) and `DSP:` ISA probe line.
+- `-v, --verbose`: Prints per-frame stats plus `Config:` (incl. `rdoq` mode, `prune`, `mtt`, `cache`, `isc_evs`, `emvr`, `wq`) and `DSP:` ISA probe line.
 
-## Build & Verification (v0.2)
+## Build & Verification (M1–M9)
 
 Requires Rust stable (`x86_64-pc-windows-gnu` on Windows with MinGW64 `gcc` on `PATH`, or any standard Rust 2021 toolchain).
 
 ```powershell
-$env:PATH = "C:\Users\admin\.cargo\bin;C:\Users\admin\AppData\Local\WinLibs\mingw64\bin;" + $env:PATH
+# Ensure cargo and MinGW64 gcc (on Windows) are on PATH
 $env:RUSTFLAGS = "-D warnings"
 cargo build --release
 cargo test --release
 ```
 
-Verified `v0.2.0` gate:
+Verified **M1–M9** gate (latest post-`v0.2.0` Milestone 9 Wave 1 & Wave 2):
 - **Build & Audit**: `0` warnings, `0` external crates, `0` `unsafe` outside `src/simd.rs`; `llvm-objdump` confirms **`ZMM=0`, `EVEX=0`, `vpgather=0`, `aadd=0`, `YMM spills=0`**, **`143/143`** VEX `vpdpwssd` across all kernels (incl. all 13 Stage C `global_asm!` symbols).
-- **Unit Tests**: **117/117** passing (`24.20s`, incl. 3-tier `Scalar == pure AVX2 == AVX2+VNNI` `global_asm!` transform parity across all 25 shapes, `DCT-2/DST-7/DCT-8`, 8b/10b extremes, and unaligned strides; 3-tier ESAO/CCSAO/ALF/AWP/BGC/OBMC/BIO/DMVR parity; CABAC roundtrips; persistent pool, parallel DBF/LF, and RA-B FPP determinism).
-- **End-to-End Strict Conformance**: **91/91** strict M1–M8 cases (`0` errors, `0` warnings, valid `00 00 01 B1` end code, **0B `recon.yuv == dec.yuv`**) + **20/20** 0B SIMD/MT determinism + **2/2** `1x1` RA-B GOP-4/GOP-8 FPP black-box checks. Full E2E suite wall time dropped from **`25m47s`** (Stage B) to **`5m19s`** (Stage C, **`4.85x` faster**).
+- **Unit Tests**: **126/126** passing (`cargo test --release`, incl. 3-tier `Scalar == pure AVX2 == AVX2+VNNI` `global_asm!` transform parity across all 25 shapes, `DCT-2/DST-7/DCT-8`, 8b/10b extremes, and unaligned strides; 3-tier ESAO/CCSAO/ALF/AWP/BGC/OBMC/BIO/DMVR parity; WQM & RDOQ-WQM, EMVR Table 94 MVP/CABAC, and ISC EVS/UBVS state/CABAC/search/Stage-3 replay tests; persistent pool, parallel DBF/LF, and RA-B FPP determinism).
+- **End-to-End Strict Conformance (`tests/run_e2e.py --milestone all`)**: **104/104** strict M1–M9 cases (`0` errors, `0` warnings, valid `00 00 01 B1` end code, **0B `recon.yuv == dec.yuv`**; covers 7 M9 Wave 1 `Weight Quant` + `EMVR` cases and 6 M9 Wave 2 `ISC EVS/UBVS` cases) + **24/24** 0B SIMD/MT determinism + **2/2** `1x1` RA-B GOP-4/GOP-8 FPP black-box checks (combined `cargo test` + full E2E runtime: **`6m9s`**; Stage C M1–M8 E2E alone dropped from `25m47s` Stage B to `5m19s`, **`4.85x` faster**).
 
 ## Performance Benchmarks
 
@@ -218,11 +224,11 @@ This project was designed, implemented, and verified via multi-agent collaborati
 
 | Role | Responsibility | Model |
 |---|---|---|
-| `coordinator` | Overall architecture, T/AI 109.2—2021 spec breakdown, task scheduling, and final acceptance | Antigravity |
+| `coordinator` | Overall architecture, T/AI 109.2—2021 spec breakdown, task scheduling, and final acceptance | Antigravity (`Gemini Neon (XHigh)`) |
 | `architect` | Core types, HLS headers, presets, CLI, and bilingual release documentation | Gemini Helium (High) *(formerly Hydrogen)* |
-| `entropy` | Dual-window MAEC, SRCC, compact `MaecCtx`, RDO undo trail, and normative CABAC syntax | Gemini Neon (XHigh) |
-| `intra-tq` | EIPM intra prediction, integer transforms, quantization, AVX2/VNNI SIMD & Stage C `global_asm!` kernels | Gemini Helium (High) *(formerly Hydrogen)* |
-| `inter-loop` | Inter ME/MC, MVP/HMVP/UMVE, IBC, DBF/ESAO/CCSAO/ALF, persistent pool, RA-B FPP, RC, and main pipeline | Gemini Neon (XHigh) |
+| `entropy` | Dual-window MAEC, SRCC, compact `MaecCtx`, RDO undo trail, and normative CABAC syntax | Gemini Neon (High) |
+| `intra-tq` | EIPM intra prediction, integer transforms, quantization, AVX2/VNNI SIMD, Stage C `global_asm!` & `ISC` kernels | Gemini Neon (High) *(formerly Hydrogen)* |
+| `inter-loop` | Inter ME/MC, MVP/HMVP/UMVE/EMVR, IBC, DBF/ESAO/CCSAO/ALF, persistent pool, RA-B FPP, RC, and main pipeline | Gemini Neon (XHigh) |
 | `verifier` | Strict conformance E2E suite, SIMD/MT/FPP determinism checks, objdump audits, and performance benchmarks | Gemini Helium (Medium) |
 | `monitor` | Swarm progress tracking and stall detection | Gemini Helium (Low) |
 | `git-publisher` | Clean-room git hygiene, release tagging, and repository publishing | Gemini Helium (Low) |

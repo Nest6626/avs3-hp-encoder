@@ -215,6 +215,7 @@ pub struct PresetParams {
     pub default_umve: bool,
     pub default_ibc: bool,
     pub default_isc: bool,
+    pub isc_evs_enable: bool,
     pub amvr_max_modes: usize,
     pub umve_max_steps: usize,
     pub ibc_search_range: usize,
@@ -245,6 +246,8 @@ pub struct PresetParams {
     pub bio_enable: bool,
     pub dmvr_enable: bool,
     pub obmc_enable: bool,
+    pub emvr_enable: bool,
+    pub weight_quant_enable: bool,
 }
 
 impl PresetParams {
@@ -299,6 +302,7 @@ impl PresetParams {
                 default_umve: false,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 2,
                 umve_max_steps: 2,
                 ibc_search_range: 32,
@@ -329,6 +333,8 @@ impl PresetParams {
                 bio_enable: false,
                 dmvr_enable: false,
                 obmc_enable: false,
+                emvr_enable: false,
+                weight_quant_enable: false,
             },
             Preset::Superfast => Self {
                 max_rdo_depth: 3,
@@ -361,6 +367,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 2,
                 umve_max_steps: 2,
                 ibc_search_range: 48,
@@ -391,6 +398,8 @@ impl PresetParams {
                 bio_enable: false,
                 dmvr_enable: false,
                 obmc_enable: false,
+                emvr_enable: false,
+                weight_quant_enable: false,
             },
             Preset::Veryfast => Self {
                 max_rdo_depth: 4,
@@ -423,6 +432,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 3,
                 umve_max_steps: 3,
                 ibc_search_range: 64,
@@ -453,6 +463,8 @@ impl PresetParams {
                 bio_enable: false,
                 dmvr_enable: false,
                 obmc_enable: false,
+                emvr_enable: false,
+                weight_quant_enable: false,
             },
             Preset::Fast => Self {
                 max_rdo_depth: 4,
@@ -485,6 +497,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 3,
                 umve_max_steps: 4,
                 ibc_search_range: 96,
@@ -515,6 +528,8 @@ impl PresetParams {
                 bio_enable: false,
                 dmvr_enable: false,
                 obmc_enable: true,
+                emvr_enable: false,
+                weight_quant_enable: false,
             },
             Preset::Medium => Self {
                 max_rdo_depth: 5,
@@ -547,6 +562,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 5,
                 umve_max_steps: 5,
                 ibc_search_range: 128,
@@ -577,6 +593,8 @@ impl PresetParams {
                 bio_enable: true,
                 dmvr_enable: false,
                 obmc_enable: true,
+                emvr_enable: false,
+                weight_quant_enable: false,
             },
             Preset::Slow => Self {
                 max_rdo_depth: 5,
@@ -609,6 +627,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 5,
                 umve_max_steps: 5,
                 ibc_search_range: 128,
@@ -639,6 +658,8 @@ impl PresetParams {
                 bio_enable: true,
                 dmvr_enable: true,
                 obmc_enable: true,
+                emvr_enable: true,
+                weight_quant_enable: false,
             },
             Preset::Veryslow => Self {
                 max_rdo_depth: 6,
@@ -671,6 +692,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 5,
                 umve_max_steps: 8,
                 ibc_search_range: 128,
@@ -701,6 +723,8 @@ impl PresetParams {
                 bio_enable: true,
                 dmvr_enable: true,
                 obmc_enable: true,
+                emvr_enable: true,
+                weight_quant_enable: false,
             },
             Preset::Placebo => Self {
                 max_rdo_depth: 6,
@@ -733,6 +757,7 @@ impl PresetParams {
                 default_umve: true,
                 default_ibc: false,
                 default_isc: false,
+                isc_evs_enable: false,
                 amvr_max_modes: 5,
                 umve_max_steps: 8,
                 ibc_search_range: 128,
@@ -763,6 +788,8 @@ impl PresetParams {
                 bio_enable: true,
                 dmvr_enable: true,
                 obmc_enable: true,
+                emvr_enable: true,
+                weight_quant_enable: false,
             },
             _ => unreachable!(),
         };
@@ -854,6 +881,7 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
     cfg.umve_step_set = if is_scc { 1 } else { 0 };
     cfg.ibc_enable = params.default_ibc || is_scc;
     cfg.isc_enable = params.default_isc || is_scc;
+    cfg.isc_evs_enable = params.isc_evs_enable;
     cfg.rdoq_enable = params.rdoq_enable;
     cfg.smvd_enable = params.smvd_enable;
     cfg.esao_enable = params.esao_enable;
@@ -866,6 +894,8 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
     cfg.bio_enable = params.bio_enable;
     cfg.dmvr_enable = params.dmvr_enable;
     cfg.obmc_enable = params.obmc_enable;
+    cfg.emvr_enable = params.emvr_enable;
+    cfg.weight_quant_enable = params.weight_quant_enable;
     cfg.num_intra_hmvp_cand = if cfg.ibc_enable || cfg.isc_enable {
         AVS3_MAX_INTRA_HMVP_CAND
     } else {
@@ -1041,6 +1071,7 @@ mod tests {
         assert!(med.alf_enable && !med.ealf_enable && !med.awp_enable && med.affine_enable);
         assert!(med.bgc_enable && med.bgc_screen_only && med.bio_enable && !med.dmvr_enable && med.obmc_enable);
         assert!(med.default_ist && !med.default_sbt && !med.try_sbt);
+        assert!(!med.emvr_enable && !med.weight_quant_enable);
 
         let slow = PresetParams::from_preset(Preset::Slow, Tune::Default);
         assert_eq!(slow.max_rdo_depth, 5);
@@ -1056,6 +1087,9 @@ mod tests {
         assert_eq!(slow.affine_amvr_modes, 1);
         assert_eq!(slow.sbt_modes_mask, 1);
         assert!(slow.ealf_enable && slow.ccsao_enable && slow.dmvr_enable && slow.awp_enable && slow.bgc_screen_only);
+        assert!(slow.emvr_enable && !slow.weight_quant_enable);
+        let zl_slow = PresetParams::from_preset(Preset::ZlSlow, Tune::Default);
+        assert!(zl_slow.emvr_enable && !zl_slow.weight_quant_enable);
 
         let vs = PresetParams::from_preset(Preset::Veryslow, Tune::Default);
         assert_eq!(vs.max_rdo_depth, 6);

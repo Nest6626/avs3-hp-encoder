@@ -123,6 +123,10 @@ pub const CTX_ISC_SV_RECENT_IDX: usize = 407; // 3:   407..409
 pub const CTX_ISC_SV_Y_ABS: usize = 410; // 7:   410..416
 pub const CTX_ISC_SV_X_NZ: usize = 417; // 1:   417
 pub const CTX_ISC_SUBTYPE_FLAG: usize = 418; // 1:   418
+pub const CTX_ISC_UPS_PRESENT: usize = 419; // 1:   419
+pub const CTX_ISC_EVS_UPS_NUM: usize = 420; // 1:   420
+pub const CTX_ISC_UPS_MAX_LEN: usize = 421; // 4:   421..424
+pub const CTX_ISC_STR_LEN_PREFIX: usize = 425; // 3:   425..427
 
 /* =========================================================================
  * Normative MAEC Constants (Section 8.3.2.1 & 8.3.3.3.5)

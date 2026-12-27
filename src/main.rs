@@ -62,8 +62,14 @@ Options:\n\
   --ealf <0|1>         Enhanced Adaptive Loop Filter, implies --alf 1 (default: 0)\n\
   --hmvp <0..8>        HMVP candidate count (default: auto)\n\
   --amvr <0|1>         Adaptive Motion Vector Resolution (default: 0)\n\
+  --emvr <0|1>         Extended Motion Vector Resolution via HMVP (default: 0, slow+: 1)\n\
   --umve <0|1>         Ultimate Motion Vector Expression (default: 0)\n\
   --umve-step-set <0|1> UMVE step table: 0=5-step, 1=8-step (default: 0, scc: 1)\n\
+  --wq <0|1>           Weighted Quantization Matrix (alias: --weight-quant, default: 0)\n\
+  --wq-data-idx <0|1|2> WQM source: 0=default/SQH, 1=parametric, 2=PicHdr custom (default: 0)\n\
+  --wq-model <0|1|2>   Parametric WQM model (default: 0)\n\
+  --wq-param-idx <0|1|2> Parametric WQM preset: 0=default, 1=delta1, 2=delta2 (default: 0)\n\
+  --wq-seq-custom <0|1> Emit custom WQM in SQH when --wq-data-idx 0 (default: 0)\n\
   --smvd <0|1>         Symmetric Motion Vector Difference for B-frames (default: 0)\n\
   --bgc <0|1>          Bi-directional Gradient Correction for Bi-Inter CUs (default: 0)\n\
   --bio <0|1>          Bi-directional Optical Flow for B-frames (default: 0)\n\
@@ -74,6 +80,7 @@ Options:\n\
   --rdoq <0|1>         Rate-Distortion Optimized Quantization (default: 0)\n\
   --ibc <0|1>          Intra Block Copy for screen content (default: 0, scc: 1)\n\
   --isc <0|1>          Intra String Copy (Ordinary String) for screen content (default: 0, scc: 1)\n\
+  --isc-evs <0|1>      ISC EVS/UBVS non-ordinary string submode (implies --isc 1 unless --isc 0, default: 0)\n\
   --intra-hmvp <0..12> Intra HMVP candidate count for IBC/ISC (default: 12 when IBC/ISC on)\n\
   --preset <name>      Preset: ultrafast|superfast|veryfast|fast|medium|slow|\n\
                                veryslow|placebo or zl-<name> (default: medium)\n\
@@ -171,10 +178,17 @@ fn run() -> Result<(), String> {
     let mut opt_intra_refresh: Option<bool> = None;
     let mut opt_repeat_headers: Option<bool> = None;
     let mut opt_amvr: Option<bool> = None;
+    let mut opt_emvr: Option<bool> = None;
+    let mut opt_wq: Option<bool> = None;
+    let mut opt_wq_data_idx: Option<u8> = None;
+    let mut opt_wq_model: Option<u8> = None;
+    let mut opt_wq_param_idx: Option<u8> = None;
+    let mut opt_wq_seq_custom: Option<bool> = None;
     let mut opt_umve: Option<bool> = None;
     let mut opt_umve_step_set: Option<u8> = None;
     let mut opt_ibc: Option<bool> = None;
     let mut opt_isc: Option<bool> = None;
+    let mut opt_isc_evs: Option<bool> = None;
     let mut opt_intra_hmvp: Option<usize> = None;
     let mut opt_crf: Option<f32> = None;
     let mut opt_cutree: Option<bool> = None;
@@ -313,6 +327,30 @@ fn run() -> Result<(), String> {
             "--intra-refresh" => opt_intra_refresh = Some(parse_int_arg(val)? != 0),
             "--repeat-headers" => opt_repeat_headers = Some(parse_int_arg(val)? != 0),
             "--amvr" => opt_amvr = Some(parse_int_arg(val)? != 0),
+            "--emvr" => opt_emvr = Some(parse_int_arg(val)? != 0),
+            "--wq" | "--weight-quant" => opt_wq = Some(parse_int_arg(val)? != 0),
+            "--wq-data-idx" => {
+                let v = parse_int_arg(val)?;
+                if !(0..=2).contains(&v) {
+                    return Err("--wq-data-idx must be 0, 1, or 2".to_string());
+                }
+                opt_wq_data_idx = Some(v as u8);
+            }
+            "--wq-model" => {
+                let v = parse_int_arg(val)?;
+                if !(0..=2).contains(&v) {
+                    return Err("--wq-model must be 0, 1, or 2".to_string());
+                }
+                opt_wq_model = Some(v as u8);
+            }
+            "--wq-param-idx" => {
+                let v = parse_int_arg(val)?;
+                if !(0..=2).contains(&v) {
+                    return Err("--wq-param-idx must be 0, 1, or 2".to_string());
+                }
+                opt_wq_param_idx = Some(v as u8);
+            }
+            "--wq-seq-custom" => opt_wq_seq_custom = Some(parse_int_arg(val)? != 0),
             "--umve" => opt_umve = Some(parse_int_arg(val)? != 0),
             "--umve-step-set" => {
                 let v = parse_int_arg(val)?;
@@ -323,6 +361,7 @@ fn run() -> Result<(), String> {
             }
             "--ibc" => opt_ibc = Some(parse_int_arg(val)? != 0),
             "--isc" => opt_isc = Some(parse_int_arg(val)? != 0),
+            "--isc-evs" => opt_isc_evs = Some(parse_int_arg(val)? != 0),
             "--rdoq" => opt_rdoq = Some(parse_int_arg(val)? != 0),
             "--smvd" => opt_smvd = Some(parse_int_arg(val)? != 0),
             "--bgc" => opt_bgc = Some(parse_int_arg(val)? != 0),
@@ -412,6 +451,24 @@ fn run() -> Result<(), String> {
     if let Some(v) = opt_amvr {
         cfg.amvr_enable = v;
     }
+    if let Some(v) = opt_emvr {
+        cfg.emvr_enable = v;
+    }
+    if let Some(v) = opt_wq {
+        cfg.weight_quant_enable = v;
+    }
+    if let Some(v) = opt_wq_data_idx {
+        cfg.weight_quant_data_index = v;
+    }
+    if let Some(v) = opt_wq_model {
+        cfg.weight_quant_model = v;
+    }
+    if let Some(v) = opt_wq_param_idx {
+        cfg.weight_quant_param_index = v;
+    }
+    if let Some(v) = opt_wq_seq_custom {
+        cfg.load_seq_weight_quant_data = v;
+    }
     if let Some(v) = opt_umve {
         cfg.umve_enable = v;
     }
@@ -424,9 +481,15 @@ fn run() -> Result<(), String> {
     if let Some(v) = opt_isc {
         cfg.isc_enable = v;
     }
+    if let Some(v) = opt_isc_evs {
+        cfg.isc_evs_enable = v;
+        if v && opt_isc.is_none() {
+            cfg.isc_enable = true;
+        }
+    }
     if let Some(v) = opt_intra_hmvp {
         cfg.num_intra_hmvp_cand = v;
-    } else if opt_ibc.is_some() || opt_isc.is_some() {
+    } else if opt_ibc.is_some() || opt_isc.is_some() || opt_isc_evs.is_some() {
         cfg.num_intra_hmvp_cand = if cfg.ibc_enable || cfg.isc_enable {
             AVS3_MAX_INTRA_HMVP_CAND
         } else {
@@ -611,7 +674,7 @@ fn run() -> Result<(), String> {
             format!("CQP={}", cfg.qp)
         };
         println!(
-            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={}({}) prune={} mtt={} cache={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={}",
+            "Config: {}x{} {}-bit profile=0x{:02x} level=0x{:02x} preset={} threads={} patches={}x{} {} cutree={} lookahead={} bbv_delay={} rdoq={}({}) prune={} mtt={} cache={} smvd={} esao={} ccsao={} alf={} ealf={} awp={} affine={} bgc={} bio={} dmvr={} obmc={} ibc={} isc={} isc_evs={} emvr={} wq={}(d={},m={},p={},sc={})",
             cfg.width,
             cfg.height,
             sqh.bit_depth,
@@ -642,7 +705,14 @@ fn run() -> Result<(), String> {
             u8::from(cfg.dmvr_enable),
             u8::from(cfg.obmc_enable),
             u8::from(cfg.ibc_enable),
-            u8::from(cfg.isc_enable)
+            u8::from(cfg.isc_enable),
+            u8::from(cfg.isc_evs_enable),
+            u8::from(cfg.emvr_enable),
+            u8::from(cfg.weight_quant_enable),
+            cfg.weight_quant_data_index,
+            cfg.weight_quant_model,
+            cfg.weight_quant_param_index,
+            u8::from(cfg.load_seq_weight_quant_data)
         );
         let caps = cpu_caps();
         println!(

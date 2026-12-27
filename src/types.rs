@@ -364,6 +364,15 @@ pub struct Avs3Cfg {
 
     /* Milestone 8 Wave 3: ISC / SP (Ordinary String Submode) */
     pub isc_enable: bool,        // Intra String Copy (Screen Content)
+    pub isc_evs_enable: bool,    // ISC EVS/UBVS non-ordinary string submode (M9 W2)
+
+    /* Milestone 9 Wave 1: EMVR + Weighted Quantization Matrix */
+    pub emvr_enable: bool,               // Extended MVR (requires HMVP + AMVR)
+    pub weight_quant_enable: bool,       // Weighted Quantization Matrix (Sec 9.2.7)
+    pub weight_quant_data_index: u8,     // 0=default/SQH, 1=parametric, 2=PicHdr custom
+    pub weight_quant_model: u8,          // 0..=2 (Sec 9.2.7.2)
+    pub weight_quant_param_index: u8,    // 0=default, 1=delta1, 2=delta2
+    pub load_seq_weight_quant_data: bool,// Emit custom WQM in SQH when data_index==0
 }
 
 impl Default for Avs3Cfg {
@@ -433,6 +442,13 @@ impl Default for Avs3Cfg {
             dmvr_enable: false,
             obmc_enable: false,
             isc_enable: false,
+            isc_evs_enable: false,
+            emvr_enable: false,
+            weight_quant_enable: false,
+            weight_quant_data_index: 0,
+            weight_quant_model: 0,
+            weight_quant_param_index: 0,
+            load_seq_weight_quant_data: false,
         }
     }
 }
@@ -483,6 +499,8 @@ pub struct Avs3Sqh {
     /* Base Tool Flags */
     pub weight_quant_enable_flag: u8,
     pub load_seq_weight_quant_data_flag: u8,
+    pub seq_wqm_4x4: [[u8; 4]; 4],
+    pub seq_wqm_8x8: [[u8; 8]; 8],
     pub st_enable_flag: u8,
     pub sao_enable_flag: u8,
     pub alf_enable_flag: u8,
@@ -609,6 +627,8 @@ impl Default for Avs3Sqh {
             log2_max_eqt_size_minus3: 3,
             weight_quant_enable_flag: 0,
             load_seq_weight_quant_data_flag: 0,
+            seq_wqm_4x4: [[64; 4]; 4],
+            seq_wqm_8x8: [[64; 8]; 8],
             st_enable_flag: 0,
             sao_enable_flag: 0,
             alf_enable_flag: 0,
@@ -692,8 +712,60 @@ impl Default for Avs3Sqh {
 }
 
 /* =========================================================================
- * Picture Header Loop Filter Parameters (Tables 37 & 38)
+ * Picture Header Loop Filter & Weight Quant Parameters (Tables 29, 30, 37-39)
  * ========================================================================= */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeightQuantPicParam {
+    pub pic_enable: bool,
+    pub data_index: u8,  // 0 = default/SQH, 1 = parametric, 2 = PicHdr custom
+    pub param_index: u8, // 0 = default, 1 = delta1, 2 = delta2
+    pub model: u8,       // 0..=2 (Sec 9.2.7.2)
+    pub delta1: [i16; 6],
+    pub delta2: [i16; 6],
+    pub custom_4x4: [[u8; 4]; 4],
+    pub custom_8x8: [[u8; 8]; 8],
+    pub active_4x4: [[u8; 4]; 4],
+    pub active_8x8: [[u8; 8]; 8],
+    pub active: bool,
+}
+
+impl Default for WeightQuantPicParam {
+    fn default() -> Self {
+        Self {
+            pic_enable: false,
+            data_index: 0,
+            param_index: 0,
+            model: 0,
+            delta1: [0; 6],
+            delta2: [0; 6],
+            custom_4x4: [[64; 4]; 4],
+            custom_8x8: [[64; 8]; 8],
+            active_4x4: [[64; 4]; 4],
+            active_8x8: [[64; 8]; 8],
+            active: false,
+        }
+    }
+}
+
+impl WeightQuantPicParam {
+    /// Normative WQM lookup with Sec 9.2.7.3 upsampling and Sec 9.2.7.4 zero-out (>= 32).
+    #[inline]
+    pub fn wqm_entry(&self, w: usize, h: usize, y: usize, x: usize) -> u16 {
+        if x >= 32 || y >= 32 {
+            return 0;
+        }
+        if !self.active {
+            return 64;
+        }
+        if w == 4 && h == 4 {
+            u16::from(self.active_4x4[y][x])
+        } else {
+            let shift = avs3_log2(w.max(h)).saturating_sub(3);
+            u16::from(self.active_8x8[y >> shift][x >> shift])
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EsaoPicParam {
@@ -868,6 +940,7 @@ pub struct Avs3PicHdr {
 
     /* Optional High Profile Picture-Level Flags */
     pub picture_weight_quant_enable_flag: u8,
+    pub wq: WeightQuantPicParam,
     pub esao: EsaoPicParam,
     pub ccsao: CcsaoPicParam,
     pub picture_alf_enable_flag: [u8; 3],
@@ -1211,6 +1284,90 @@ pub struct IscPart {
 }
 
 /* =========================================================================
+ * ISC EVS/UBVS Submode Structures (Tables 41 & 42, Sec 7.2.11 / 9.5.6.5 / 9.7.3.3)
+ * ========================================================================= */
+
+/// Single string entry in an EVS/UBVS coding unit (Table 41 & Table 42).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IscEvsString {
+    /// `0` = UBVS (`sv = (0, -1)`), `1` = EVS (equal-value string), `2` = UPS (unmatched pixels).
+    pub str_type: u8,
+    /// `StrLen[i]` (`>= 1`).
+    pub len: u16,
+    /// Logical PV table index (`0..=15`) when `str_type == 1`.
+    pub pv_addr: u8,
+    /// `true` iff this EVS string introduces a new PV slot (`PvNum` allocated here).
+    pub is_new_pv: bool,
+    /// `PvType[i]`: `0` = none/existing PV, `1` = Y-only new PV, `2` = UV-only reactivation, `3` = Y+UV new PV.
+    pub pv_type: u8,
+    /// Trailing `isc_fopixel_y` (`str_type == 1 && (pv_type == 1 || pv_type == 3)`).
+    pub fopixel_y: Pel,
+    /// Trailing `isc_fopixel_cb` (`str_type == 1 && (pv_type == 2 || pv_type == 3)`).
+    pub fopixel_cb: Pel,
+    /// Trailing `isc_fopixel_cr` (`str_type == 1 && (pv_type == 2 || pv_type == 3)`).
+    pub fopixel_cr: Pel,
+    /// Trailing `isc_nos_up_y` (`str_type == 2`, length `== len`).
+    pub nos_up_y: Vec<Pel>,
+    /// Trailing `isc_nos_up_cb` (`str_type == 2`, indexed by pixel `k` when `!up_yonly`, empty for luma-only).
+    pub nos_up_cb: Vec<Pel>,
+    /// Trailing `isc_nos_up_cr` (`str_type == 2`, indexed by pixel `k` when `!up_yonly`, empty for luma-only).
+    pub nos_up_cr: Vec<Pel>,
+}
+
+/// Complete syntax payload for one EVS/UBVS CU (Table 41 & Table 42).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IscEvsCu {
+    /// `isc_ups_present_flag` (`CTX 419`).
+    pub ups_present_flag: bool,
+    /// `isc_num_of_new_pv` (`0..=15`, EG0 bypass).
+    pub num_new_pv: u8,
+    /// `isc_num_of_reused_pv` (`0..=15`, EG0 bypass, coded iff `PrevPvBufSize > 0 && num_new_pv < 15`).
+    pub num_reused_pv: u8,
+    /// `isc_prev_pv_not_reused_run[0..num_reused_pv]` (EG0 bypass).
+    pub reused_pv_runs: Vec<u8>,
+    /// `isc_ups_max_length_minus1` (`CTX 421..=424`, coded iff `ups_present_flag`).
+    pub ups_max_length_minus1: u16,
+    /// `isc_evs_ups_num_minus1` sequence emitted per iteration of the `while NumCodedPixel < NumTotalPixel` loop (`CTX 420`).
+    pub evs_ups_num_minus1: Vec<u16>,
+    /// Ordered UBVS/EVS/UPS strings covering all `w * h` samples in `TravScan` order.
+    pub strings: Vec<IscEvsString>,
+}
+
+/// Per-LCU-row state for ISC EVS/UBVS (Sec 9.5.6.5.3–5, reset at every LCU row start per patch).
+#[derive(Debug, Clone)]
+pub struct IscEvsRowState {
+    pub prev_pp_info_list: [[i32; 2]; 28],
+    pub prev_pv_buf_size: usize,
+    pub evs_dpb: [[Pel; 28]; 3],
+    pub prev_fop_yonly: [u8; 28],
+    /// `0..27` = sleeping slot in `evs_dpb`; `28` = resident in `LcuRowBuf`.
+    pub prev_evs_dpb_index: [i8; 28],
+    pub prev_evs_dpb_reactivated_yonly: [u8; 28],
+    pub prev_comp_luma_freq_occur_pos: [u8; 28],
+}
+
+impl Default for IscEvsRowState {
+    fn default() -> Self {
+        Self {
+            prev_pp_info_list: [[-1; 2]; 28],
+            prev_pv_buf_size: 0,
+            evs_dpb: [[0; 28]; 3],
+            prev_fop_yonly: [0; 28],
+            prev_evs_dpb_index: [28; 28],
+            prev_evs_dpb_reactivated_yonly: [0; 28],
+            prev_comp_luma_freq_occur_pos: [0; 28],
+        }
+    }
+}
+
+impl IscEvsRowState {
+    /// Reset all EVS/UBVS row-history state at the start of an LCU row inside a patch.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/* =========================================================================
  * Coding Unit Information
  * ========================================================================= */
 
@@ -1242,6 +1399,7 @@ pub struct CuInfo {
     pub sub_mv: [[Mv; 2]; 4],
     pub sub_ref_idx: [[i8; 2]; 4],
     pub amvr_idx: u8,      // 0..=4
+    pub extend_mvr_flag: u8, // EMVR flag (0 | 1, Sec 9.5.7.6.4)
     pub umve_flag: u8,     // 0 | 1
     pub umve_mv_idx: u8,   // 0 | 1
     pub umve_step_idx: u8, // 0..=4 (step_set=0) or 0..=7 (step_set=1)
@@ -1269,7 +1427,8 @@ pub struct CuInfo {
     pub cbvp_idx: u8,      // 0..=6
     pub abvr_idx: u8,      // 0 = 1-pel (AbvrIndex=0), 1 = 4-pel (AbvrIndex=2)
 
-    /* ISC (Ordinary String) Parameters — pool slice range keeps CuInfo Copy */
+    /* ISC (Ordinary String & EVS/UBVS) Parameters — pool slice range keeps CuInfo Copy */
+    pub isc_subtype_flag: u8, // 0 = OS (Table 40), 1 = EVS/UBVS (Tables 41 & 42)
     pub isc_parts_start: u32,
     pub isc_parts_len: u16,
 
@@ -1309,6 +1468,7 @@ impl Default for CuInfo {
             sub_mv: [[Mv::ZERO; 2]; 4],
             sub_ref_idx: [[-1, -1]; 4],
             amvr_idx: 0,
+            extend_mvr_flag: 0,
             umve_flag: 0,
             umve_mv_idx: 0,
             umve_step_idx: 0,
@@ -1329,6 +1489,7 @@ impl Default for CuInfo {
             bvp: Mv::ZERO,
             cbvp_idx: 0,
             abvr_idx: 0,
+            isc_subtype_flag: 0,
             isc_parts_start: 0,
             isc_parts_len: 0,
             ctp_zero_flag: 0,

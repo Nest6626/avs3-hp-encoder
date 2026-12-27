@@ -4,15 +4,16 @@
 
 use crate::bitstream::Bitstream;
 use crate::tables::{
-    find_level_by_id, fps_to_frame_rate_code, frame_rate_code_to_fps, level_max_dpb,
-    select_level_id_with_bbv, AVS3_ESAO_TABLE_UV,
+    build_wq_parametric_matrices, find_level_by_id, fps_to_frame_rate_code,
+    frame_rate_code_to_fps, level_max_dpb, select_level_id_with_bbv, AVS3_ESAO_TABLE_UV,
+    AVS3_WQ_DEFAULT_4X4, AVS3_WQ_DEFAULT_8X8,
 };
 use crate::types::{
     align_up, avs3_log2, clip3, AlfPicParam, Avs3Cfg, Avs3PatchHdr, Avs3PicHdr, Avs3Sqh,
-    CcsaoPicParam, EsaoPicParam, PicType, Rpl, AVS3_MAX_DPB_SIZE, AVS3_MAX_HMVP_CAND,
-    AVS3_MAX_INTRA_HMVP_CAND, AVS3_MAX_PATCHES, AVS3_MINI_SIZE, AVS3_MIN_CU_SIZE,
-    AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8, AVS3_SC_INTER_PIC, AVS3_SC_INTRA_PIC,
-    AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START, AVS3_SC_USER_DATA,
+    CcsaoPicParam, EsaoPicParam, PicType, Rpl, WeightQuantPicParam, AVS3_MAX_DPB_SIZE,
+    AVS3_MAX_HMVP_CAND, AVS3_MAX_INTRA_HMVP_CAND, AVS3_MAX_PATCHES, AVS3_MINI_SIZE,
+    AVS3_MIN_CU_SIZE, AVS3_PROFILE_HIGH_10, AVS3_PROFILE_HIGH_8, AVS3_SC_INTER_PIC,
+    AVS3_SC_INTRA_PIC, AVS3_SC_PATCH_END, AVS3_SC_SEQ_END, AVS3_SC_SEQ_START, AVS3_SC_USER_DATA,
 };
 
 /* =========================================================================
@@ -317,7 +318,29 @@ pub fn sqh_init(cfg: &Avs3Cfg) -> Result<Avs3Sqh, String> {
     sqh.num_of_hmvp_cand = cfg.num_hmvp_cand.min(AVS3_MAX_HMVP_CAND) as u8;
     sqh.umve_enable_flag = u8::from(cfg.umve_enable);
     sqh.umve_enhancement_enable_flag = sqh.umve_enable_flag; // Mandatory 1 in HP when UMVE enabled (Table 14)
-    sqh.emvr_enable_flag = 0;
+    sqh.emvr_enable_flag = u8::from(
+        cfg.emvr_enable && sqh.num_of_hmvp_cand != 0 && sqh.amvr_enable_flag != 0,
+    );
+    sqh.weight_quant_enable_flag = u8::from(cfg.weight_quant_enable);
+    sqh.load_seq_weight_quant_data_flag =
+        u8::from(cfg.weight_quant_enable && cfg.load_seq_weight_quant_data);
+    if sqh.load_seq_weight_quant_data_flag != 0 {
+        for r in 0..4 {
+            for c in 0..4 {
+                let d = if r == 0 && c == 0 { 0 } else { 2 };
+                sqh.seq_wqm_4x4[r][c] = AVS3_WQ_DEFAULT_4X4[r][c].saturating_add(d).clamp(1, 255);
+            }
+        }
+        for r in 0..8 {
+            for c in 0..8 {
+                let d = if r == 0 && c == 0 { 0 } else { 2 };
+                sqh.seq_wqm_8x8[r][c] = AVS3_WQ_DEFAULT_8X8[r][c].saturating_add(d).clamp(1, 255);
+            }
+        }
+    } else {
+        sqh.seq_wqm_4x4 = AVS3_WQ_DEFAULT_4X4;
+        sqh.seq_wqm_8x8 = AVS3_WQ_DEFAULT_8X8;
+    }
     sqh.tscpm_enable_flag = u8::from(cfg.tscpm_enable);
     sqh.enhanced_tscpm_enable_flag = sqh.tscpm_enable_flag;
     sqh.ist_enable_flag = u8::from(cfg.ist_enable);
@@ -401,6 +424,50 @@ pub fn pic_hdr_init(
     /* Note: PictureTsEnableFlag enables Transform Skip (Sec 9.6.3.5) and
      * enhanced_ts_flag syntax (Table 35), NOT IST/SBT (which use IstEnableFlag
      * / SbtEnableFlag directly). Keep 0 unless Transform Skip is used. */
+    ph.wq = WeightQuantPicParam::default();
+    if sqh.weight_quant_enable_flag != 0 {
+        ph.wq.pic_enable = true;
+        ph.wq.data_index = cfg.weight_quant_data_index.min(2);
+        ph.wq.param_index = cfg.weight_quant_param_index.min(2);
+        ph.wq.model = cfg.weight_quant_model.min(2);
+        match ph.wq.data_index {
+            0 => {
+                if sqh.load_seq_weight_quant_data_flag != 0 {
+                    ph.wq.active_4x4 = sqh.seq_wqm_4x4;
+                    ph.wq.active_8x8 = sqh.seq_wqm_8x8;
+                } else {
+                    ph.wq.active_4x4 = AVS3_WQ_DEFAULT_4X4;
+                    ph.wq.active_8x8 = AVS3_WQ_DEFAULT_8X8;
+                }
+            }
+            1 => {
+                if ph.wq.param_index == 1 {
+                    ph.wq.delta1 = [0, -4, -2, 0, 2, 4];
+                } else if ph.wq.param_index == 2 {
+                    ph.wq.delta2 = [0, 2, 2, 4, 4, 6];
+                }
+                let (m4, m8) = build_wq_parametric_matrices(
+                    ph.wq.param_index,
+                    ph.wq.model,
+                    &ph.wq.delta1,
+                    &ph.wq.delta2,
+                );
+                ph.wq.active_4x4 = m4;
+                ph.wq.active_8x8 = m8;
+            }
+            _ => {
+                ph.wq.custom_4x4 = AVS3_WQ_DEFAULT_4X4;
+                ph.wq.custom_8x8 = AVS3_WQ_DEFAULT_8X8;
+                ph.wq.active_4x4 = ph.wq.custom_4x4;
+                ph.wq.active_8x8 = ph.wq.custom_8x8;
+            }
+        }
+        ph.wq.active = true;
+        ph.picture_weight_quant_enable_flag = 1;
+    } else {
+        ph.picture_weight_quant_enable_flag = 0;
+    }
+
     ph.picture_ts_enable_flag = 0;
     ph.affine_subblock_size_flag = 0; // 0 = 4x4 uni-pred / 8x8 bi-pred
     ph.picture_awp_refine_index = 0;
@@ -412,7 +479,8 @@ pub fn pic_hdr_init(
     ph.alf.luma_filter_num = 1;
     ph.picture_ibc_enable_flag = sqh.ibc_enable_flag;
     ph.picture_isc_os_enable_flag = sqh.isc_enable_flag;
-    ph.picture_isc_evs_ubvs_enable_flag = 0;
+    ph.picture_isc_evs_ubvs_enable_flag =
+        u8::from(sqh.isc_enable_flag != 0 && cfg.isc_evs_enable);
     ph.picture_umve_step_set_index = if sqh.umve_enhancement_enable_flag != 0 {
         cfg.umve_step_set.min(1)
     } else {
@@ -539,6 +607,9 @@ pub fn write_sqh(bs: &mut Bitstream, sqh: &Avs3Sqh) {
     bs.write1(sqh.weight_quant_enable_flag as u32);
     if sqh.weight_quant_enable_flag != 0 {
         bs.write1(sqh.load_seq_weight_quant_data_flag as u32);
+        if sqh.load_seq_weight_quant_data_flag != 0 {
+            write_weight_quant_matrix(bs, &sqh.seq_wqm_4x4, &sqh.seq_wqm_8x8);
+        }
     }
 
     bs.write1(sqh.st_enable_flag as u32);
@@ -794,6 +865,53 @@ pub fn write_alf_pic_hdr(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
     }
 }
 
+pub fn write_weight_quant_matrix(
+    bs: &mut Bitstream,
+    m4x4: &[[u8; 4]; 4],
+    m8x8: &[[u8; 8]; 8],
+) {
+    for row in m4x4 {
+        for &coeff in row {
+            bs.write_ue(u32::from(coeff.max(1)));
+        }
+    }
+    for row in m8x8 {
+        for &coeff in row {
+            bs.write_ue(u32::from(coeff.max(1)));
+        }
+    }
+}
+
+pub fn write_pic_weight_quant(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
+    if sqh.weight_quant_enable_flag == 0 {
+        return;
+    }
+    let en = ph.wq.pic_enable || ph.picture_weight_quant_enable_flag != 0;
+    bs.write1(u32::from(en));
+    if en {
+        let data_idx = ph.wq.data_index.min(2);
+        bs.write_bits(u32::from(data_idx), 2);
+        if data_idx == 1 {
+            bs.write1(0); // reserved_bits r(1)
+            let param_idx = ph.wq.param_index.min(2);
+            let model = ph.wq.model.min(2);
+            bs.write_bits(u32::from(param_idx), 2);
+            bs.write_bits(u32::from(model), 2);
+            if param_idx == 1 {
+                for &d in &ph.wq.delta1 {
+                    bs.write_se(i32::from(d));
+                }
+            } else if param_idx == 2 {
+                for &d in &ph.wq.delta2 {
+                    bs.write_se(i32::from(d));
+                }
+            }
+        } else if data_idx == 2 {
+            write_weight_quant_matrix(bs, &ph.wq.custom_4x4, &ph.wq.custom_8x8);
+        }
+    }
+}
+
 fn write_pic_dbf_and_chroma_qp(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHdr) {
     let is_hp = sqh.profile_id == AVS3_PROFILE_HIGH_8 || sqh.profile_id == AVS3_PROFILE_HIGH_10;
 
@@ -821,9 +939,7 @@ fn write_pic_dbf_and_chroma_qp(bs: &mut Bitstream, sqh: &Avs3Sqh, ph: &Avs3PicHd
         bs.write_se(ph.chroma_quant_param_delta_cr as i32);
     }
 
-    if sqh.weight_quant_enable_flag != 0 {
-        bs.write1(ph.picture_weight_quant_enable_flag as u32);
-    }
+    write_pic_weight_quant(bs, sqh, ph);
     if sqh.esao_enable_flag != 0 {
         write_esao_pic_hdr(bs, ph);
     }
@@ -1586,5 +1702,168 @@ mod tests {
         assert_eq!(sqh_both.ibc_enable_flag, 1);
         assert_eq!(sqh_both.isc_enable_flag, 1);
         assert_eq!(sqh_both.num_of_intra_hmvp_cand, 12);
+    }
+
+    #[test]
+    fn test_m9_wave1_emvr_and_weight_quant_hls() {
+        use crate::tables::{AVS3_WQ_DEFAULT_4X4, AVS3_WQ_DEFAULT_8X8, AVS3_WQ_PARAM_DEFAULT};
+
+        // 1. EMVR SQH gating: requires num_of_hmvp_cand != 0 && amvr_enable_flag != 0
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.emvr_enable = true;
+        cfg.amvr_enable = false;
+        cfg.num_hmvp_cand = 8;
+        assert_eq!(sqh_init(&cfg).unwrap().emvr_enable_flag, 0);
+
+        cfg.amvr_enable = true;
+        cfg.num_hmvp_cand = 0;
+        assert_eq!(sqh_init(&cfg).unwrap().emvr_enable_flag, 0);
+
+        cfg.num_hmvp_cand = 8;
+        let sqh_emvr = sqh_init(&cfg).unwrap();
+        assert_eq!(sqh_emvr.emvr_enable_flag, 1);
+        let mut cfg_no_emvr = cfg.clone();
+        cfg_no_emvr.emvr_enable = false;
+        let sqh_no_emvr = sqh_init(&cfg_no_emvr).unwrap();
+        let mut bs_emvr = Bitstream::new();
+        write_sqh(&mut bs_emvr, &sqh_emvr);
+        let mut bs_no_emvr = Bitstream::new();
+        write_sqh(&mut bs_no_emvr, &sqh_no_emvr);
+        assert_ne!(bs_emvr.as_slice(), bs_no_emvr.as_slice());
+
+        // 2. Weight Quant data_index = 0 (default Appendix D vs SQH custom)
+        let mut cfg_wq0 = Avs3Cfg::default();
+        cfg_wq0.width = 256;
+        cfg_wq0.height = 128;
+        cfg_wq0.weight_quant_enable = true;
+        cfg_wq0.weight_quant_data_index = 0;
+        cfg_wq0.load_seq_weight_quant_data = false;
+        let sqh_wq0 = sqh_init(&cfg_wq0).unwrap();
+        assert_eq!(sqh_wq0.weight_quant_enable_flag, 1);
+        assert_eq!(sqh_wq0.load_seq_weight_quant_data_flag, 0);
+        let ph_wq0 = pic_hdr_init(&sqh_wq0, &cfg_wq0, PicType::I, 0, 0, 28);
+        assert!(ph_wq0.wq.active);
+        assert_eq!(ph_wq0.wq.active_4x4, AVS3_WQ_DEFAULT_4X4);
+        assert_eq!(ph_wq0.wq.active_8x8, AVS3_WQ_DEFAULT_8X8);
+        assert_eq!(ph_wq0.wq.wqm_entry(4, 4, 3, 3), 96);
+        assert_eq!(ph_wq0.wq.wqm_entry(8, 8, 7, 7), 216);
+        assert_eq!(ph_wq0.wq.wqm_entry(16, 16, 14, 14), 216);
+        assert_eq!(ph_wq0.wq.wqm_entry(64, 64, 31, 31), 80); // 31>>3=3, [3][3]=80
+        assert_eq!(ph_wq0.wq.wqm_entry(64, 64, 32, 0), 0); // Sec 9.2.7.4 zero-out
+        assert_eq!(ph_wq0.wq.wqm_entry(64, 64, 0, 32), 0);
+
+        let mut cfg_wq0_seq = cfg_wq0.clone();
+        cfg_wq0_seq.load_seq_weight_quant_data = true;
+        let sqh_wq0_seq = sqh_init(&cfg_wq0_seq).unwrap();
+        assert_eq!(sqh_wq0_seq.load_seq_weight_quant_data_flag, 1);
+        assert_eq!(sqh_wq0_seq.seq_wqm_4x4[0][0], 64);
+        assert_eq!(sqh_wq0_seq.seq_wqm_4x4[3][3], 98);
+        assert_eq!(sqh_wq0_seq.seq_wqm_8x8[7][7], 218);
+        let ph_wq0_seq = pic_hdr_init(&sqh_wq0_seq, &cfg_wq0_seq, PicType::P, 1, 1, 28);
+        assert_eq!(ph_wq0_seq.wq.active_4x4, sqh_wq0_seq.seq_wqm_4x4);
+        assert_eq!(ph_wq0_seq.wq.active_8x8, sqh_wq0_seq.seq_wqm_8x8);
+
+        let mut bs_sqh_def = Bitstream::new();
+        write_sqh(&mut bs_sqh_def, &sqh_wq0);
+        let mut bs_sqh_seq = Bitstream::new();
+        write_sqh(&mut bs_sqh_seq, &sqh_wq0_seq);
+        assert!(bs_sqh_seq.byte_count() > bs_sqh_def.byte_count());
+
+        // 3. Weight Quant data_index = 1 (parametric), all models (0/1/2) & param_index (0/1/2)
+        for model in 0..=2u8 {
+            for param_idx in 0..=2u8 {
+                let mut c = cfg_wq0.clone();
+                c.weight_quant_data_index = 1;
+                c.weight_quant_model = model;
+                c.weight_quant_param_index = param_idx;
+                let s = sqh_init(&c).unwrap();
+                let ph_i = pic_hdr_init(&s, &c, PicType::I, 0, 0, 28);
+                let ph_p = pic_hdr_init(&s, &c, PicType::P, 1, 1, 28);
+                assert!(ph_i.wq.active);
+                if param_idx == 0 {
+                    assert_eq!(ph_i.wq.active_4x4[0][0], AVS3_WQ_PARAM_DEFAULT[0]);
+                    assert_eq!(ph_i.wq.active_4x4[3][3], AVS3_WQ_PARAM_DEFAULT[5]);
+                    assert_eq!(ph_i.wq.active_8x8[0][0], AVS3_WQ_PARAM_DEFAULT[0]);
+                    assert_eq!(ph_i.wq.active_8x8[7][7], AVS3_WQ_PARAM_DEFAULT[5]);
+                }
+                let mut bs_i = Bitstream::new();
+                write_intra_pic_hdr(&mut bs_i, &s, &ph_i);
+                let mut bs_p = Bitstream::new();
+                write_inter_pic_hdr(&mut bs_p, &s, &ph_p);
+                assert_eq!(&bs_i.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB3]);
+                assert_eq!(&bs_p.as_slice()[0..4], &[0x00, 0x00, 0x01, 0xB6]);
+            }
+        }
+        // Verify model 0, 1, 2 produce distinct 4x4/8x8 matrices for param_idx = 0
+        let (m4_0, m8_0) = build_wq_parametric_matrices(0, 0, &[0; 6], &[0; 6]);
+        let (m4_1, m8_1) = build_wq_parametric_matrices(0, 1, &[0; 6], &[0; 6]);
+        let (m4_2, m8_2) = build_wq_parametric_matrices(0, 2, &[0; 6], &[0; 6]);
+        assert_ne!(m4_0, m4_1);
+        assert_ne!(m4_0, m4_2);
+        assert_ne!(m4_1, m4_2);
+        assert_ne!(m8_0, m8_1);
+        assert_ne!(m8_0, m8_2);
+        assert_ne!(m8_1, m8_2);
+
+        // 4. Weight Quant data_index = 2 (PicHdr custom matrix)
+        let mut cfg_wq2 = cfg_wq0.clone();
+        cfg_wq2.weight_quant_data_index = 2;
+        let sqh_wq2 = sqh_init(&cfg_wq2).unwrap();
+        let ph_wq2_i = pic_hdr_init(&sqh_wq2, &cfg_wq2, PicType::I, 0, 0, 28);
+        let ph_wq2_p = pic_hdr_init(&sqh_wq2, &cfg_wq2, PicType::P, 1, 1, 28);
+        assert_eq!(ph_wq2_i.wq.active_4x4, AVS3_WQ_DEFAULT_4X4);
+        assert_eq!(ph_wq2_i.wq.active_8x8, AVS3_WQ_DEFAULT_8X8);
+        let mut bs_wq0_i = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_wq0_i, &sqh_wq0, &ph_wq0);
+        let mut bs_wq2_i = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_wq2_i, &sqh_wq2, &ph_wq2_i);
+        let mut bs_wq2_p = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_wq2_p, &sqh_wq2, &ph_wq2_p);
+        assert!(bs_wq2_i.byte_count() > bs_wq0_i.byte_count());
+        assert!(bs_wq2_p.byte_count() > 20);
+    }
+
+    #[test]
+    fn test_m9_wave2_isc_evs_pic_hdr_flag() {
+        let mut cfg = Avs3Cfg::default();
+        cfg.width = 256;
+        cfg.height = 128;
+        cfg.isc_enable = true;
+        cfg.isc_evs_enable = true;
+        cfg.num_intra_hmvp_cand = 12;
+
+        let sqh = sqh_init(&cfg).unwrap();
+        let ph_i = pic_hdr_init(&sqh, &cfg, PicType::I, 0, 0, 28);
+        let ph_p = pic_hdr_init(&sqh, &cfg, PicType::P, 1, 1, 28);
+        assert_eq!(ph_i.picture_isc_os_enable_flag, 1);
+        assert_eq!(ph_i.picture_isc_evs_ubvs_enable_flag, 1);
+        assert_eq!(ph_p.picture_isc_evs_ubvs_enable_flag, 1);
+
+        let mut cfg_off = cfg.clone();
+        cfg_off.isc_evs_enable = false;
+        let ph_i_off = pic_hdr_init(&sqh, &cfg_off, PicType::I, 0, 0, 28);
+        let ph_p_off = pic_hdr_init(&sqh, &cfg_off, PicType::P, 1, 1, 28);
+        assert_eq!(ph_i_off.picture_isc_evs_ubvs_enable_flag, 0);
+
+        let mut bs_i_on = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_i_on, &sqh, &ph_i);
+        let mut bs_i_off = Bitstream::new();
+        write_intra_pic_hdr(&mut bs_i_off, &sqh, &ph_i_off);
+        assert_ne!(bs_i_on.as_slice(), bs_i_off.as_slice());
+
+        let mut bs_p_on = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_p_on, &sqh, &ph_p);
+        let mut bs_p_off = Bitstream::new();
+        write_inter_pic_hdr(&mut bs_p_off, &sqh, &ph_p_off);
+        assert_ne!(bs_p_on.as_slice(), bs_p_off.as_slice());
+
+        // Gated on sqh.isc_enable_flag != 0
+        let mut cfg_no_isc = cfg.clone();
+        cfg_no_isc.isc_enable = false;
+        let sqh_no_isc = sqh_init(&cfg_no_isc).unwrap();
+        let ph_no_isc = pic_hdr_init(&sqh_no_isc, &cfg_no_isc, PicType::I, 0, 0, 28);
+        assert_eq!(ph_no_isc.picture_isc_evs_ubvs_enable_flag, 0);
     }
 }
