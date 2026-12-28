@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::bitstream::Bitstream;
 use crate::cabac_syntax::{
@@ -20,9 +20,11 @@ use crate::deblock::{
     dbf_hor_edge_ranges, dbf_ver_band_ranges, deblock_chroma_hor_band, deblock_chroma_ver_band,
     deblock_luma_hor_band, deblock_luma_ver_band, deblock_pic,
 };
+#[cfg(test)]
+use crate::loop_filter::alf_encode_picture;
 use crate::loop_filter::{
-    alf_encode_picture, alf_encode_picture_par, ccsao_encode_picture, ccsao_encode_picture_par,
-    esao_encode_picture, esao_encode_picture_par,
+    alf_encode_picture_par_with_hist, alf_encode_picture_with_hist, ccsao_encode_picture,
+    ccsao_encode_picture_par, esao_encode_picture, esao_encode_picture_par, AlfHistory,
 };
 use crate::dpb::{
     dpb_build_rpl_ldp, dpb_init, dpb_insert_pic, dpb_pop_output, dpb_take_free_slot,
@@ -65,21 +67,23 @@ use crate::mvp::{
 };
 use crate::preset::{resolve_threads, MeSubpel, Preset, PresetParams, RdoqMode};
 use crate::quant::{
-    dequant_block_wq, quant_block_rdoq_wq, quant_block_wq, recon_block, satd, sse, sub_block,
-    tq_block_with_scratch_wq,
+    dequant_block_wq, quant_block_rdoq_wq, quant_block_rdoq_wq_psy, quant_block_wq, recon_block,
+    satd, sse, sub_block, tq_block_with_scratch_wq,
 };
-use crate::rc::RateControl;
-use crate::simd::{awp_blended_sad, sad_u16, sad_u8};
+use crate::rc::{
+    read_pass1_stats_file, write_pass1_stats_file, Pass1FrameStat, RateControl, TwoPassPlan,
+};
+use crate::simd::{ac_energy_4x4_map, ac_energy_u16, awp_blended_sad, sad_u16, sad_u8, sad_x4_u8};
 use crate::tables::derive_chroma_qp;
 use crate::transform::{fwd_trans_2d, inv_trans_2d, TrType};
 use crate::types::{
     clip3, clip_pel, is_inter_mode, is_intra_like, rounding_shift, AlfPicParam, Avs3Cfg,
     Avs3PatchHdr, Avs3Pic, Avs3PicHdr, Avs3Sqh, CcsaoPicParam, Coeff, ConsPred, CuInfo, Dpb,
     EncStat, EsaoPicParam, InterDir, IscEvsCu, IscEvsRowState, IscPart, Mv, Pel, PicType, PredMode,
-    Res, Rpl, SplitMode, TreeComp, WeightQuantPicParam, AVS3_MAX_DPB_SIZE, AVS3_MAX_LCU_SIZE,
-    AVS3_MAX_REFS, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM, CHROMA_TSCPM_L,
-    CHROMA_TSCPM_LT, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, INTRA_BI, INTRA_DC, INTRA_HOR,
-    INTRA_PCM, INTRA_PLANE, INTRA_VER, NUM_INTRA_MODES,
+    Res, Rpl, ScuHot, SplitMode, TreeComp, WeightQuantPicParam, AVS3_MAX_DPB_SIZE,
+    AVS3_MAX_LCU_SIZE, AVS3_MAX_REFS, CHROMA_BI, CHROMA_DC, CHROMA_DM, CHROMA_HOR, CHROMA_TSCPM,
+    CHROMA_TSCPM_L, CHROMA_TSCPM_LT, CHROMA_TSCPM_T, CHROMA_VER, COMP_U, COMP_V, INTRA_BI,
+    INTRA_DC, INTRA_HOR, INTRA_PCM, INTRA_PLANE, INTRA_VER, NUM_INTRA_MODES,
 };
 use crate::yuv_io::{pic_pad_border, pic_pad_coded_area};
 
@@ -131,7 +135,7 @@ impl GopSlot {
 }
 
 /// Deterministic half-resolution scenecut statistics (0-LSB `SIMD == Scalar`).
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ScenecutStats {
     total_intra: u64,
     total_inter: u64,
@@ -162,6 +166,18 @@ fn eval_scenecut(st: ScenecutStats, dist: i32, ip: i32, sc_thresh: u32) -> bool 
     p_ratio > cutoff && (intra_frac >= 0.45 || p_ratio > 0.90)
 }
 
+/// Reusable per-block-row output scratch for row-parallel `HalfResAnalyzer`.
+#[derive(Default)]
+struct HalfResRowOut {
+    intra: Vec<u32>,
+    inter: Vec<u32>,
+    mvx: Vec<i16>,
+    mvy: Vec<i16>,
+    total_intra: u64,
+    total_inter: u64,
+    intra_win_cnt: usize,
+}
+
 /// Reusable zero-per-frame-allocation half-resolution luma analysis core shared by
 /// `LookaheadQueue` and zero-lookahead scenecut detection (`eff_la_depth == 0`).
 struct HalfResAnalyzer {
@@ -169,9 +185,11 @@ struct HalfResAnalyzer {
     hh: usize,
     bw: usize,
     bh: usize,
-    cur_half_y: Vec<u8>,
-    prev_half_y: Vec<u8>,
+    cur_half_y: Arc<Vec<u8>>,
+    prev_half_y: Arc<Vec<u8>>,
     has_prev_half: bool,
+    row_out: Arc<Vec<Mutex<HalfResRowOut>>>,
+    ds_chunks: Arc<Vec<Mutex<Vec<u8>>>>,
 }
 
 impl HalfResAnalyzer {
@@ -186,21 +204,24 @@ impl HalfResAnalyzer {
             hh,
             bw,
             bh,
-            cur_half_y: vec![0u8; len],
-            prev_half_y: vec![0u8; len],
+            cur_half_y: Arc::new(vec![0u8; len]),
+            prev_half_y: Arc::new(vec![0u8; len]),
             has_prev_half: false,
+            row_out: Arc::new(Vec::new()),
+            ds_chunks: Arc::new(Vec::new()),
         }
     }
 
-    fn downsample_half_y(hw: usize, hh: usize, src: &Avs3Pic, dst: &mut [u8]) {
+    #[inline]
+    fn downsample_half_y_rows(hw: usize, y0: usize, y1: usize, src: &Avs3Pic, dst: &mut [u8]) {
         let shift = (src.bit_depth - 8).max(0) as u32;
         let y_orig = src.y_origin;
         let stride = src.stride_y;
         let y_buf = &src.y_buf;
-        for hy in 0..hh {
+        for hy in y0..y1 {
             let r0 = y_orig + (hy << 1) * stride;
             let r1 = r0 + stride;
-            let d0 = hy * hw;
+            let d0 = (hy - y0) * hw;
             for hx in 0..hw {
                 let x2 = hx << 1;
                 let s = (y_buf[r0 + x2] as u32)
@@ -234,105 +255,142 @@ impl HalfResAnalyzer {
         )
     }
 
-    fn analyze_frame(
-        &mut self,
-        src: &Avs3Pic,
-        mut out_intra: Option<&mut [u32]>,
-        mut out_inter: Option<&mut [u32]>,
-        mut out_mvx: Option<&mut [i16]>,
-        mut out_mvy: Option<&mut [i16]>,
-    ) -> (ScenecutStats, f64) {
-        let hw = self.hw;
-        let hh = self.hh;
-        let bw = self.bw;
-        let bh = self.bh;
-        let nb = bw * bh;
-        Self::downsample_half_y(hw, hh, src, &mut self.cur_half_y);
-
-        let cur = &self.cur_half_y;
-        let prev = &self.prev_half_y;
-        let has_prev = self.has_prev_half;
-
+    /// Analyze one half-resolution 16x16 block row `by` (Intra cost + 4-way batched diamond ME).
+    /// Bit-exact between `1T` and `NT`, and between `SIMD` and `Scalar`.
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_block_row(
+        cur: &[u8],
+        prev: &[u8],
+        has_prev: bool,
+        hw: usize,
+        hh: usize,
+        bw: usize,
+        by: usize,
+        want_arrays: bool,
+        out: &mut HalfResRowOut,
+    ) {
+        if want_arrays {
+            out.intra.resize(bw, 0);
+            out.inter.resize(bw, 0);
+            out.mvx.resize(bw, 0);
+            out.mvy.resize(bw, 0);
+        }
         let mut total_intra = 0u64;
         let mut total_inter = 0u64;
         let mut intra_win_cnt = 0usize;
 
-        for by in 0..bh {
-            let cy = by * 16;
-            let bh_px = (hh - cy).min(16);
-            for bx in 0..bw {
-                let cx = bx * 16;
-                let bw_px = (hw - cx).min(16);
-                let idx = by * bw + bx;
+        let cy = by * 16;
+        let bh_px = (hh - cy).min(16);
+        let max_ry = (hh - bh_px) as i32;
 
-                /* Fast half-res Intra cost: min(DC, Hor, Ver) SAD */
-                let dc_val: i32 = if bx == 0 && by == 0 {
-                    128
+        for bx in 0..bw {
+            let cx = bx * 16;
+            let bw_px = (hw - cx).min(16);
+
+            /* Fast half-res Intra cost: min(DC, Hor, Ver) SAD */
+            let dc_val: i32 = if bx == 0 && by == 0 {
+                128
+            } else {
+                let mut acc = 0u32;
+                let mut cnt = 0u32;
+                if by > 0 {
+                    let r = (cy - 1) * hw + cx;
+                    for i in 0..bw_px {
+                        acc += cur[r + i] as u32;
+                    }
+                    cnt += bw_px as u32;
+                }
+                if bx > 0 {
+                    for j in 0..bh_px {
+                        acc += cur[(cy + j) * hw + (cx - 1)] as u32;
+                    }
+                    cnt += bh_px as u32;
+                }
+                ((acc + (cnt >> 1)) / cnt.max(1)) as i32
+            };
+
+            let mut sad_dc = 0u32;
+            let mut sad_h = 0u32;
+            let mut sad_v = 0u32;
+            for j in 0..bh_px {
+                let r = (cy + j) * hw + cx;
+                let left_p = if bx > 0 {
+                    cur[(cy + j) * hw + (cx - 1)] as i32
                 } else {
-                    let mut acc = 0u32;
-                    let mut cnt = 0u32;
-                    if by > 0 {
-                        let r = (cy - 1) * hw + cx;
-                        for i in 0..bw_px {
-                            acc += cur[r + i] as u32;
-                        }
-                        cnt += bw_px as u32;
-                    }
-                    if bx > 0 {
-                        for j in 0..bh_px {
-                            acc += cur[(cy + j) * hw + (cx - 1)] as u32;
-                        }
-                        cnt += bh_px as u32;
-                    }
-                    ((acc + (cnt >> 1)) / cnt.max(1)) as i32
+                    dc_val
                 };
-
-                let mut sad_dc = 0u32;
-                let mut sad_h = 0u32;
-                let mut sad_v = 0u32;
-                for j in 0..bh_px {
-                    let r = (cy + j) * hw + cx;
-                    let left_p = if bx > 0 {
-                        cur[(cy + j) * hw + (cx - 1)] as i32
+                for i in 0..bw_px {
+                    let p = cur[r + i] as i32;
+                    let top_p = if by > 0 {
+                        cur[(cy - 1) * hw + cx + i] as i32
                     } else {
                         dc_val
                     };
-                    for i in 0..bw_px {
-                        let p = cur[r + i] as i32;
-                        let top_p = if by > 0 {
-                            cur[(cy - 1) * hw + cx + i] as i32
-                        } else {
-                            dc_val
-                        };
-                        sad_dc += (p - dc_val).unsigned_abs();
-                        sad_h += (p - left_p).unsigned_abs();
-                        sad_v += (p - top_p).unsigned_abs();
-                    }
+                    sad_dc += (p - dc_val).unsigned_abs();
+                    sad_h += (p - left_p).unsigned_abs();
+                    sad_v += (p - top_p).unsigned_abs();
                 }
-                let ic = sad_dc.min(sad_h).min(sad_v).max(16);
-                total_intra += ic as u64;
-                if let Some(ref mut v) = out_intra {
-                    v[idx] = ic;
-                }
+            }
+            let ic = sad_dc.min(sad_h).min(sad_v).max(16);
+            total_intra += ic as u64;
+            if want_arrays {
+                out.intra[bx] = ic;
+            }
 
-                if has_prev {
-                    /* Fast coarse diamond ME vs previous half-res frame (range +/-16 half-pel = +/-32 full) */
-                    let mut best_dx = 0i32;
-                    let mut best_dy = 0i32;
-                    let mut best_sad =
-                        Self::half_sad_16x16(cur, prev, hw, cx, cy, cx, cy, bw_px, bh_px);
-                    let max_rx = (hw - bw_px) as i32;
-                    let max_ry = (hh - bh_px) as i32;
-                    for &step in &[8i32, 4, 2, 1] {
-                        let c_dx = best_dx;
-                        let c_dy = best_dy;
+            if has_prev {
+                /* Fast coarse diamond ME vs previous half-res frame (range +/-16 half-pel = +/-32 full) */
+                let mut best_dx = 0i32;
+                let mut best_dy = 0i32;
+                let mut best_sad =
+                    Self::half_sad_16x16(cur, prev, hw, cx, cy, cx, cy, bw_px, bh_px);
+                let max_rx = (hw - bw_px) as i32;
+                let cxi = cx as i32;
+                let cyi = cy as i32;
+
+                for &step in &[8i32, 4, 2, 1] {
+                    let c_dx = best_dx;
+                    let c_dy = best_dy;
+                    if bw_px == 16
+                        && bh_px == 16
+                        && c_dx - step >= -16
+                        && c_dx + step <= 16
+                        && c_dy - step >= -16
+                        && c_dy + step <= 16
+                        && cxi + c_dx - step >= 0
+                        && cxi + c_dx + step <= max_rx
+                        && cyi + c_dy - step >= 0
+                        && cyi + c_dy + step <= max_ry
+                    {
+                        let pts = [
+                            (c_dx - step, c_dy),
+                            (c_dx + step, c_dy),
+                            (c_dx, c_dy - step),
+                            (c_dx, c_dy + step),
+                        ];
+                        let refs = [
+                            &prev[((cyi + pts[0].1) as usize) * hw + ((cxi + pts[0].0) as usize)..],
+                            &prev[((cyi + pts[1].1) as usize) * hw + ((cxi + pts[1].0) as usize)..],
+                            &prev[((cyi + pts[2].1) as usize) * hw + ((cxi + pts[2].0) as usize)..],
+                            &prev[((cyi + pts[3].1) as usize) * hw + ((cxi + pts[3].0) as usize)..],
+                        ];
+                        let sads = sad_x4_u8(&cur[cy * hw + cx..], hw, refs, hw, 16, 16);
+                        for i in 0..4 {
+                            let (adx, ady) = pts[i];
+                            let s = sads[i] + ((adx.unsigned_abs() + ady.unsigned_abs()) << 2);
+                            if s < best_sad {
+                                best_sad = s;
+                                best_dx = adx;
+                                best_dy = ady;
+                            }
+                        }
+                    } else {
                         for &(ox, oy) in &[(-step, 0), (step, 0), (0, -step), (0, step)] {
                             let ndx = (c_dx + ox).clamp(-16, 16);
                             let ndy = (c_dy + oy).clamp(-16, 16);
-                            let rx = (cx as i32 + ndx).clamp(0, max_rx);
-                            let ry = (cy as i32 + ndy).clamp(0, max_ry);
-                            let adx = rx - cx as i32;
-                            let ady = ry - cy as i32;
+                            let rx = (cxi + ndx).clamp(0, max_rx);
+                            let ry = (cyi + ndy).clamp(0, max_ry);
+                            let adx = rx - cxi;
+                            let ady = ry - cyi;
                             let s = Self::half_sad_16x16(
                                 cur,
                                 prev,
@@ -351,25 +409,168 @@ impl HalfResAnalyzer {
                             }
                         }
                     }
-                    let capped_inter = best_sad.min(ic);
-                    total_inter += capped_inter as u64;
-                    if best_sad >= ic {
-                        intra_win_cnt += 1;
-                    }
-                    if let Some(ref mut v) = out_inter {
-                        v[idx] = best_sad;
-                    }
-                    if let Some(ref mut v) = out_mvx {
-                        v[idx] = best_dx as i16;
-                    }
-                    if let Some(ref mut v) = out_mvy {
-                        v[idx] = best_dy as i16;
-                    }
-                } else {
-                    total_inter += ic as u64;
-                    if let Some(ref mut v) = out_inter {
-                        v[idx] = ic;
-                    }
+                }
+                let capped_inter = best_sad.min(ic);
+                total_inter += capped_inter as u64;
+                if best_sad >= ic {
+                    intra_win_cnt += 1;
+                }
+                if want_arrays {
+                    out.inter[bx] = best_sad;
+                    out.mvx[bx] = best_dx as i16;
+                    out.mvy[bx] = best_dy as i16;
+                }
+            } else {
+                total_inter += ic as u64;
+                if want_arrays {
+                    out.inter[bx] = ic;
+                    out.mvx[bx] = 0;
+                    out.mvy[bx] = 0;
+                }
+            }
+        }
+
+        out.total_intra = total_intra;
+        out.total_inter = total_inter;
+        out.intra_win_cnt = intra_win_cnt;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_frame(
+        &mut self,
+        src: &Arc<Avs3Pic>,
+        mut out_intra: Option<&mut [u32]>,
+        mut out_inter: Option<&mut [u32]>,
+        mut out_mvx: Option<&mut [i16]>,
+        mut out_mvy: Option<&mut [i16]>,
+        pool: Option<&Avs3ThreadPool>,
+    ) -> (ScenecutStats, f64) {
+        let hw = self.hw;
+        let hh = self.hh;
+        let bw = self.bw;
+        let bh = self.bh;
+        let nb = bw * bh;
+        let has_prev = self.has_prev_half;
+        let want_arrays = out_intra.is_some()
+            || out_inter.is_some()
+            || out_mvx.is_some()
+            || out_mvy.is_some();
+
+        /* Step 1: 2x2 half-resolution luma downsampling (parallelized by row chunks when hh >= 32) */
+        if let Some(p) = pool.filter(|_| hh >= 32) {
+            let n_chunks = (hh / 16).clamp(2, 16);
+            {
+                let chunks = Arc::get_mut(&mut self.ds_chunks).expect("unique ds_chunks");
+                while chunks.len() < n_chunks {
+                    chunks.push(Mutex::new(Vec::new()));
+                }
+            }
+            let src_c = Arc::clone(src);
+            let chunks_c = Arc::clone(&self.ds_chunks);
+            p.parallel_for(
+                n_chunks,
+                Arc::new(move |c| {
+                    let y0 = (c * hh) / n_chunks;
+                    let y1 = ((c + 1) * hh) / n_chunks;
+                    let mut buf = chunks_c[c].lock().unwrap();
+                    buf.resize((y1 - y0) * hw, 0);
+                    Self::downsample_half_y_rows(hw, y0, y1, &src_c, &mut buf);
+                }),
+            );
+            let dst = Arc::get_mut(&mut self.cur_half_y).expect("unique cur_half_y");
+            let chunks_m = Arc::get_mut(&mut self.ds_chunks).expect("unique ds_chunks");
+            for c in 0..n_chunks {
+                let y0 = (c * hh) / n_chunks;
+                let y1 = ((c + 1) * hh) / n_chunks;
+                let buf = chunks_m[c].get_mut().unwrap();
+                dst[y0 * hw..y1 * hw].copy_from_slice(&buf[..(y1 - y0) * hw]);
+            }
+        } else {
+            let dst = Arc::get_mut(&mut self.cur_half_y).expect("unique cur_half_y");
+            Self::downsample_half_y_rows(hw, 0, hh, src, dst);
+        }
+
+        /* Step 2: Half-res Intra cost + 4-way batched diamond ME (row-parallel when bh >= 4) */
+        let mut total_intra = 0u64;
+        let mut total_inter = 0u64;
+        let mut intra_win_cnt = 0usize;
+
+        if let Some(p) = pool.filter(|_| bh >= 4) {
+            {
+                let ro = Arc::get_mut(&mut self.row_out).expect("unique row_out");
+                while ro.len() < bh {
+                    ro.push(Mutex::new(HalfResRowOut::default()));
+                }
+            }
+            let cur_c = Arc::clone(&self.cur_half_y);
+            let prev_c = Arc::clone(&self.prev_half_y);
+            let ro_c = Arc::clone(&self.row_out);
+            p.parallel_for(
+                bh,
+                Arc::new(move |by| {
+                    let mut out = ro_c[by].lock().unwrap();
+                    Self::analyze_block_row(
+                        &cur_c,
+                        &prev_c,
+                        has_prev,
+                        hw,
+                        hh,
+                        bw,
+                        by,
+                        want_arrays,
+                        &mut out,
+                    );
+                }),
+            );
+
+            let ro_m = Arc::get_mut(&mut self.row_out).expect("unique row_out");
+            for by in 0..bh {
+                let out = ro_m[by].get_mut().unwrap();
+                total_intra += out.total_intra;
+                total_inter += out.total_inter;
+                intra_win_cnt += out.intra_win_cnt;
+                let base = by * bw;
+                if let Some(ref mut v) = out_intra {
+                    v[base..base + bw].copy_from_slice(&out.intra[..bw]);
+                }
+                if let Some(ref mut v) = out_inter {
+                    v[base..base + bw].copy_from_slice(&out.inter[..bw]);
+                }
+                if let Some(ref mut v) = out_mvx {
+                    v[base..base + bw].copy_from_slice(&out.mvx[..bw]);
+                }
+                if let Some(ref mut v) = out_mvy {
+                    v[base..base + bw].copy_from_slice(&out.mvy[..bw]);
+                }
+            }
+        } else {
+            {
+                let ro = Arc::get_mut(&mut self.row_out).expect("unique row_out");
+                if ro.is_empty() {
+                    ro.push(Mutex::new(HalfResRowOut::default()));
+                }
+            }
+            let cur = &self.cur_half_y;
+            let prev = &self.prev_half_y;
+            let ro_m = Arc::get_mut(&mut self.row_out).expect("unique row_out");
+            let out = ro_m[0].get_mut().unwrap();
+            for by in 0..bh {
+                Self::analyze_block_row(cur, prev, has_prev, hw, hh, bw, by, want_arrays, out);
+                total_intra += out.total_intra;
+                total_inter += out.total_inter;
+                intra_win_cnt += out.intra_win_cnt;
+                let base = by * bw;
+                if let Some(ref mut v) = out_intra {
+                    v[base..base + bw].copy_from_slice(&out.intra[..bw]);
+                }
+                if let Some(ref mut v) = out_inter {
+                    v[base..base + bw].copy_from_slice(&out.inter[..bw]);
+                }
+                if let Some(ref mut v) = out_mvx {
+                    v[base..base + bw].copy_from_slice(&out.mvx[..bw]);
+                }
+                if let Some(ref mut v) = out_mvy {
+                    v[base..base + bw].copy_from_slice(&out.mvy[..bw]);
                 }
             }
         }
@@ -388,8 +589,12 @@ impl HalfResAnalyzer {
     }
 
     #[inline]
-    fn analyze_scenecut_only(&mut self, src: &Avs3Pic) -> ScenecutStats {
-        self.analyze_frame(src, None, None, None, None).0
+    fn analyze_scenecut_only(
+        &mut self,
+        src: &Arc<Avs3Pic>,
+        pool: Option<&Avs3ThreadPool>,
+    ) -> ScenecutStats {
+        self.analyze_frame(src, None, None, None, None, pool).0
     }
 }
 
@@ -414,6 +619,7 @@ struct LookaheadQueue {
     sc_thresh: u32,
     analyzer: HalfResAnalyzer,
     queue: VecDeque<LookaheadFrame>,
+    pic_pool: Vec<Avs3Pic>,
     prop_scratch: Vec<Vec<f64>>,
 }
 
@@ -431,6 +637,7 @@ impl LookaheadQueue {
             sc_thresh,
             analyzer: HalfResAnalyzer::new(coded_w, coded_h, depth > 0),
             queue: VecDeque::with_capacity(if depth > 0 { depth + 2 } else { 0 }),
+            pic_pool: Vec::with_capacity(if depth > 0 { depth + 2 } else { 0 }),
             prop_scratch: Vec::new(),
         }
     }
@@ -455,10 +662,24 @@ impl LookaheadQueue {
         self.queue.is_empty()
     }
 
-    fn push_frame(&mut self, src: &Avs3Pic, lcu_size: usize) {
-        let mut pic = Avs3Pic::new(src.width, src.height, lcu_size, src.bit_depth, false);
+    /// Return a consumed `Arc<Avs3Pic>` to the zero-allocation reuse pool if unique.
+    #[inline]
+    fn recycle_pic(&mut self, pic: Arc<Avs3Pic>) {
+        if let Ok(owned) = Arc::try_unwrap(pic) {
+            if self.pic_pool.len() < self.depth + 4 {
+                self.pic_pool.push(owned);
+            }
+        }
+    }
+
+    fn push_frame(&mut self, src: &Avs3Pic, lcu_size: usize, pool: Option<&Avs3ThreadPool>) {
+        let mut pic = self
+            .pic_pool
+            .pop()
+            .unwrap_or_else(|| Avs3Pic::new(src.width, src.height, lcu_size, src.bit_depth, false));
         copy_pic_pixels(&mut pic, src);
         pic.poi = src.poi;
+        let pic_arc = Arc::new(pic);
 
         let nb = self.analyzer.bw * self.analyzer.bh;
         let mut intra_cost = vec![0u32; nb];
@@ -467,11 +688,12 @@ impl LookaheadQueue {
         let mut mv_y = vec![0i16; nb];
 
         let (sc_stats, frame_cplx) = self.analyzer.analyze_frame(
-            &pic,
+            &pic_arc,
             Some(&mut intra_cost),
             Some(&mut inter_cost),
             Some(&mut mv_x),
             Some(&mut mv_y),
+            pool,
         );
 
         let raw_scenecut = if self.sc_thresh > 0
@@ -488,7 +710,7 @@ impl LookaheadQueue {
         };
 
         self.queue.push_back(LookaheadFrame {
-            pic: Arc::new(pic),
+            pic: pic_arc,
             poi: src.poi,
             intra_cost,
             inter_cost,
@@ -1066,8 +1288,7 @@ impl WorkerScratch {
                 s.bit_depth,
                 true,
             );
-            p.coded_flag.fill(0);
-            p.patch_id.fill(u16::MAX);
+            p.clear_maps_uncoded();
             p
         });
         Self {
@@ -1092,14 +1313,13 @@ impl WorkerScratch {
                 sqh.bit_depth,
                 true,
             );
-            p.coded_flag.fill(0);
-            p.patch_id.fill(u16::MAX);
+            p.clear_maps_uncoded();
             self.rec_pic = Some(p);
         }
     }
 }
 
-/// Compact per-patch output buffer (only `[px0..px1, py0..py1]` Y/U/V + SCU slices +
+/// Compact per-patch output buffer (only `[px0..px1, py0..py1]` Y/U/V + Hot/Cold SCU slices +
 /// bitstream bytes + optional Stage-3 plan) reused across frames to eliminate full-frame
 /// copies during persistent-pool patch parallelization.
 #[derive(Default)]
@@ -1110,23 +1330,10 @@ struct CompactPatchResult {
     y_buf: Vec<Pel>,
     u_buf: Vec<Pel>,
     v_buf: Vec<Pel>,
-    coded_flag: Vec<u8>,
-    cu_id: Vec<u32>,
-    patch_id: Vec<u16>,
-    qp_map: Vec<u8>,
-    cbf_y: Vec<u8>,
-    intra_mode: Vec<u8>,
-    pred_mode: Vec<u8>,
-    mv0: Vec<Mv>,
-    mv1: Vec<Mv>,
-    ref_idx0: Vec<i8>,
-    ref_idx1: Vec<i8>,
-    bv: Vec<Mv>,
-    affine_flag: Vec<u8>,
-    bgc_flag: Vec<u8>,
-    bgc_idx: Vec<u8>,
-    isc_cbvp_ok: Vec<u8>,
-    cu_pos_size: Vec<(u16, u16, u8, u8)>,
+    scu_hot: Vec<ScuHot>,
+    scu_cu_id: Vec<u32>,
+    scu_bv: Vec<Mv>,
+    scu_affine_pos: Vec<(u16, u16)>,
     bs_bytes: Vec<u8>,
     plan_buf: PatchPlanBuf,
 }
@@ -1312,12 +1519,13 @@ struct FppFrameInput {
     cutree_qp_off: Option<Arc<Vec<i8>>>,
 }
 
-/// Completed RA-B FPP frame queued for strict DOI-order DPB/RC/bitstream commit.
+/// Completed FPP wave frame (RA-B or AI) queued for strict DOI-order DPB/RC/bitstream commit.
 struct FppReadyFrame {
     rec_pic: Avs3Pic,
     ph: Avs3PicHdr,
     pkt_bytes: Vec<u8>,
     patch_ranges: Vec<(usize, usize)>,
+    sqh_prefix_bytes: usize,
     stat: EncStat,
 }
 
@@ -1341,6 +1549,14 @@ struct FrameWork<'a> {
     rc_lcu_qp_off: i32,
     cutree_qp_map: Option<&'a [i8]>,
     cutree_bw: usize,
+    vaq_qp_map: Option<&'a [i8]>,
+    vaq_bw: usize,
+    orig_ac_prefix: Option<&'a [u64]>,
+    orig_ac_pw: usize,
+    psy_rd_scale: f64,
+    psy_rdoq: f64,
+    chroma_wt_cb: f64,
+    chroma_wt_cr: f64,
     lcu_x0: usize,
     lcu_y0: usize,
 }
@@ -1360,6 +1576,9 @@ struct EncCore {
     main_ws: WorkerScratch,
     pool: Option<Avs3ThreadPool>,
     patch_out: Arc<Vec<Mutex<CompactPatchResult>>>,
+    lcu_exports: Arc<Vec<RwLock<CompactLcuExport>>>,
+    row_plans: Arc<Vec<Mutex<PatchPlanBuf>>>,
+    row_ae_snaps: Arc<Vec<Mutex<MaecRdoState>>>,
     dbf_bands: Arc<Vec<Mutex<Vec<Pel>>>>,
     fpp_rec_pool: Vec<Avs3Pic>,
     last_coded_doi: i32,
@@ -1367,6 +1586,7 @@ struct EncCore {
     seq_hdr_emitted: bool,
     replay_pic: Option<Avs3Pic>,
     ccsao_dbf_pic: Option<Avs3Pic>,
+    alf_history: AlfHistory,
     st_patch_plans: Vec<PatchPlanBuf>,
 }
 
@@ -1382,6 +1602,8 @@ pub struct Avs3Encoder {
     ready_head: usize,
     ready_cnt: usize,
     fpp_cache: VecDeque<FppReadyFrame>,
+    ai_pending: VecDeque<Arc<Avs3Pic>>,
+    ai_in_pool: Vec<Arc<Avs3Pic>>,
     la_queue: LookaheadQueue,
     sc_analyzer: Option<HalfResAnalyzer>,
 }
@@ -1427,17 +1649,22 @@ fn clear_scu_region(pic: &mut Avs3Pic, x0: usize, y0: usize, w: usize, h: usize)
     let sy0 = y0 >> 2;
     let sx1 = x_end >> 2;
     let sy1 = y_end >> 2;
+    let scu_w = pic.scu_w;
     for sy in sy0..sy1 {
-        let row = sy * pic.scu_w;
-        for sx in sx0..sx1 {
-            let idx = row + sx;
-            pic.coded_flag[idx] = 0;
-            pic.cu_id[idx] = 0;
-            pic.affine_flag[idx] = 0;
-            pic.bgc_flag[idx] = 0;
-            pic.bgc_idx[idx] = 0;
-            pic.isc_cbvp_ok[idx] = 0;
-            pic.cu_pos_size[idx] = (0, 0, 0, 0);
+        let row = sy * scu_w;
+        pic.scu_hot[row + sx0..row + sx1].fill(ScuHot::UNCODED_PATCH);
+        pic.scu_cu_id[row + sx0..row + sx1].fill(0);
+    }
+    if !pic.scu_bv.is_empty() {
+        for sy in sy0..sy1 {
+            let row = sy * scu_w;
+            pic.scu_bv[row + sx0..row + sx1].fill(Mv::ZERO);
+        }
+    }
+    if !pic.scu_affine_pos.is_empty() {
+        for sy in sy0..sy1 {
+            let row = sy * scu_w;
+            pic.scu_affine_pos[row + sx0..row + sx1].fill((0, 0));
         }
     }
 }
@@ -1513,8 +1740,9 @@ fn get_prev_cu_qp(
     if x == state.cudqp.group_x && y == state.cudqp.group_y {
         if x > 0 {
             let l_scu = (y >> 2) * pic.scu_w + ((x - 1) >> 2);
-            if pic.coded_flag[l_scu] != 0 && pic.patch_id[l_scu] == patch_id {
-                return pic.qp_map[l_scu] as i32;
+            let h = pic.scu_hot[l_scu];
+            if h.is_avail(patch_id) {
+                return h.qp as i32;
             }
         }
         return pht.patch_qp as i32;
@@ -1536,7 +1764,7 @@ fn derive_cu_qps(
         if !fixed_qp && fw.ph.cu_delta_qp_flag != 0 {
             let br_x = (cu.x + cu.w - 4) >> 2;
             let br_y = (cu.y + cu.h - 4) >> 2;
-            cu.qp_y = pic.qp_map[br_y * pic.scu_w + br_x] as i32;
+            cu.qp_y = pic.scu_hot[br_y * pic.scu_w + br_x].qp as i32;
         } else {
             cu.qp_y = fw.pht.patch_qp as i32;
         }
@@ -2289,6 +2517,7 @@ fn tq_block_parity(
     parity: ParityReq,
     rdoq_ctx: Option<(&MaecEncoder, f64, bool)>,
     wq: &WeightQuantPicParam,
+    psy_rdoq: f64,
 ) -> usize {
     let n = w * h;
     let fwd = &mut fwd_coeff[..n];
@@ -2296,7 +2525,7 @@ fn tq_block_parity(
 
     fwd_trans_2d(res_in, res_in_stride, fwd, w, h, tr_h, tr_v);
     let mut nnz = if let Some((ae_ro, lambda_sse, srcc_is_intra)) = rdoq_ctx {
-        quant_block_rdoq_wq(
+        quant_block_rdoq_wq_psy(
             fwd,
             qcoeff,
             w,
@@ -2308,6 +2537,7 @@ fn tq_block_parity(
             lambda_sse,
             ae_ro,
             wq,
+            psy_rdoq,
         )
     } else {
         quant_block_wq(fwd, qcoeff, w, h, qp, is_intra, wq)
@@ -2539,7 +2769,278 @@ fn sbt_geometry(w: usize, h: usize, sbt_info: u8) -> (usize, usize, usize, usize
     (off_x, off_y, tb_w, tb_h, tr_h, tr_v)
 }
 
-/// Spatial-variance adaptive CU delta QP for CUDQP (`cu_delta_qp_flag == 1`, Section 9.5.2).
+/// Exact lookup table for `2^(-off / 4)` where `off = (idx as i32) - 8` in `-8..=8`
+/// (AVS3 uses 8 QP steps per Qstep doubling => 4 QP steps per `lambda_sse` doubling).
+const AQ_WT_LUT: [f64; 17] = [
+    4.0,                 // -8
+    3.363585661014858,   // -7
+    2.8284271247461903,  // -6
+    2.378414230005442,   // -5
+    2.0,                 // -4
+    1.681792830507429,   // -3
+    1.4142135623730951,  // -2
+    1.189207115002721,   // -1
+    1.0,                 //  0
+    0.8408964152537145,  // +1
+    0.7071067811865476,  // +2
+    0.5946035575013605,  // +3
+    0.5,                 // +4
+    0.42044820762685725, // +5
+    0.3535533905932738,  // +6
+    0.29730177875068026, // +7
+    0.25,                // +8
+];
+
+#[inline]
+fn block_var_sum_8x8(
+    buf: &[Pel],
+    origin: usize,
+    stride: usize,
+    x0: usize,
+    y0: usize,
+) -> (u64, u64) {
+    let mut sum = 0u64;
+    let mut sum_sq = 0u64;
+    for j in 0..8 {
+        let base = origin + (y0 + j) * stride + x0;
+        let row = &buf[base..base + 8];
+        for &p in row {
+            let v = p as u64;
+            sum += v;
+            sum_sq += v * v;
+        }
+    }
+    let var = sum_sq.saturating_sub((sum * sum) >> 6);
+    (var, sum)
+}
+
+/// Deterministic frame-level 16×16 Spatial Variance Adaptive Quantization (VAQ) QP offset map:
+/// - Mode 1: VAQ (fixed sensitivity)
+/// - Mode 2: Auto-VAQ (variance-spread adaptive sensitivity)
+/// - Mode 3: Auto-VAQ + Dark-region bias (`luma_mean8 < 96`)
+/// Pure `u64` integer variance accumulation guarantees 0B `SIMD == Scalar` & `ST == MT`.
+fn compute_vaq_qp_map(
+    orig_pic: &Avs3Pic,
+    aq_mode: u8,
+    aq_strength: f32,
+    bit_depth: i32,
+) -> Option<(Arc<Vec<i8>>, usize)> {
+    if aq_mode == 0 || aq_strength <= 0.0 {
+        return None;
+    }
+    let aq_bw = (orig_pic.coded_w + 15) >> 4;
+    let aq_bh = (orig_pic.coded_h + 15) >> 4;
+    if aq_bw == 0 || aq_bh == 0 {
+        return None;
+    }
+    let valid_bw = ((orig_pic.width + 15) >> 4).min(aq_bw).max(1);
+    let valid_bh = ((orig_pic.height + 15) >> 4).min(aq_bh).max(1);
+    let n_valid_usize = valid_bw * valid_bh;
+    let n_valid = n_valid_usize as f64;
+
+    let bd_delta = (bit_depth - 8).max(0) as u32;
+    let bd_shift = 2 * bd_delta;
+    let mean_shift = 8 + bd_delta;
+
+    let mut log_es = vec![0.0f64; n_valid_usize];
+    let mut luma_means = vec![0.0f64; n_valid_usize];
+    let mut sum_log = 0.0f64;
+
+    for by in 0..valid_bh {
+        let y0 = by << 4;
+        let cy0 = by << 3;
+        for bx in 0..valid_bw {
+            let x0 = bx << 4;
+            let cx0 = bx << 3;
+            let (vy00, sy00) =
+                block_var_sum_8x8(&orig_pic.y_buf, orig_pic.y_origin, orig_pic.stride_y, x0, y0);
+            let (vy01, sy01) = block_var_sum_8x8(
+                &orig_pic.y_buf,
+                orig_pic.y_origin,
+                orig_pic.stride_y,
+                x0 + 8,
+                y0,
+            );
+            let (vy10, sy10) = block_var_sum_8x8(
+                &orig_pic.y_buf,
+                orig_pic.y_origin,
+                orig_pic.stride_y,
+                x0,
+                y0 + 8,
+            );
+            let (vy11, sy11) = block_var_sum_8x8(
+                &orig_pic.y_buf,
+                orig_pic.y_origin,
+                orig_pic.stride_y,
+                x0 + 8,
+                y0 + 8,
+            );
+            let (vu, _) =
+                block_var_sum_8x8(&orig_pic.u_buf, orig_pic.c_origin, orig_pic.stride_c, cx0, cy0);
+            let (vv, _) =
+                block_var_sum_8x8(&orig_pic.v_buf, orig_pic.c_origin, orig_pic.stride_c, cx0, cy0);
+
+            let energy = ((vy00 + vy01 + vy10 + vy11 + vu + vv) >> bd_shift).max(1);
+            let log_e = (energy as f64).log2();
+            let luma_mean8 = ((sy00 + sy01 + sy10 + sy11) >> mean_shift) as f64;
+
+            let vidx = by * valid_bw + bx;
+            log_es[vidx] = log_e;
+            luma_means[vidx] = luma_mean8;
+            sum_log += log_e;
+        }
+    }
+
+    let mean_log = sum_log / n_valid;
+    let mut sum_sq_dev = 0.0f64;
+    for &le in &log_es {
+        let d = le - mean_log;
+        sum_sq_dev += d * d;
+    }
+    let sigma_log = (sum_sq_dev / n_valid).max(0.0).sqrt();
+
+    let strength = (aq_strength as f64).clamp(0.0, 3.0);
+    let adapt = 1.35 * (2.5 / sigma_log.max(1.25)).clamp(0.70, 1.45);
+
+    let mut map = vec![0i8; aq_bw * aq_bh];
+    for by in 0..valid_bh {
+        for bx in 0..valid_bw {
+            let vidx = by * valid_bw + bx;
+            let diff = log_es[vidx] - mean_log;
+            let qoff = match aq_mode {
+                1 => (strength * 1.25 * diff).round().clamp(-6.0, 6.0) as i8,
+                2 => (strength * adapt * diff).round().clamp(-6.0, 6.0) as i8,
+                3 => {
+                    let luma_mean8 = luma_means[vidx];
+                    let dark_bias = if luma_mean8 < 96.0 {
+                        let d = (96.0 - luma_mean8) / 96.0;
+                        -strength * 2.5 * d * d
+                    } else {
+                        0.0
+                    };
+                    (strength * adapt * diff + dark_bias).round().clamp(-8.0, 6.0) as i8
+                }
+                _ => 0,
+            };
+            map[by * aq_bw + bx] = qoff;
+        }
+    }
+    /* Clamp padding blocks beyond display extent to nearest valid boundary block */
+    if aq_bw > valid_bw || aq_bh > valid_bh {
+        for by in 0..aq_bh {
+            let sy = by.min(valid_bh - 1);
+            for bx in 0..aq_bw {
+                if bx >= valid_bw || by >= valid_bh {
+                    let sx = bx.min(valid_bw - 1);
+                    map[by * aq_bw + bx] = map[sy * aq_bw + sx];
+                }
+            }
+        }
+    }
+    Some((Arc::new(map), aq_bw))
+}
+
+/// Precompute frame-level 2D prefix sum of original 4×4 Hadamard AC energies for O(1) Psy-RD lookup.
+fn compute_orig_ac_prefix(orig_pic: &Avs3Pic) -> (Arc<Vec<u64>>, usize) {
+    let w4 = orig_pic.coded_w >> 2;
+    let h4 = orig_pic.coded_h >> 2;
+    let pw = w4 + 1;
+    let mut ac_grid = vec![0u32; w4 * h4];
+    ac_energy_4x4_map(
+        &orig_pic.y_buf[orig_pic.y_origin..],
+        orig_pic.stride_y,
+        w4,
+        h4,
+        &mut ac_grid,
+    );
+    let mut prefix = vec![0u64; (h4 + 1) * pw];
+    for by in 0..h4 {
+        let mut row_acc = 0u64;
+        let g_row = by * w4;
+        let prev_row = by * pw;
+        let cur_row = (by + 1) * pw;
+        for bx in 0..w4 {
+            row_acc += ac_grid[g_row + bx] as u64;
+            prefix[cur_row + bx + 1] = prefix[prev_row + bx + 1] + row_acc;
+        }
+    }
+    (Arc::new(prefix), pw)
+}
+
+#[inline]
+fn orig_ac_energy_rect(
+    prefix: &[u64],
+    pw: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> u64 {
+    let x0 = x >> 2;
+    let y0 = y >> 2;
+    let x1 = (x + (w & !3)) >> 2;
+    let y1 = (y + (h & !3)) >> 2;
+    if x1 <= x0 || y1 <= y0 || pw == 0 {
+        return 0;
+    }
+    prefix[y1 * pw + x1] + prefix[y0 * pw + x0] - prefix[y1 * pw + x0] - prefix[y0 * pw + x1]
+}
+
+/// Combined CU-level AQ QP offset (VAQ + Cutree + CBR LCU nudge) clamped to `[-8, 8]`.
+#[inline]
+fn calc_cu_aq_offset(fw: &FrameWork<'_>, x: usize, y: usize, w: usize, h: usize) -> i32 {
+    if fw.ph.fixed_picture_qp_flag != 0
+        || fw.pht.fixed_patch_qp_flag != 0
+        || fw.ph.cu_delta_qp_flag == 0
+    {
+        return 0;
+    }
+    let vaq_off = if let Some(vmap) = fw.vaq_qp_map {
+        if fw.vaq_bw > 0 {
+            let bx0 = x >> 4;
+            let by0 = y >> 4;
+            let bx1 = ((x + w.max(1) - 1) >> 4).min(fw.vaq_bw - 1);
+            let aq_bh = vmap.len() / fw.vaq_bw;
+            let by1 = ((y + h.max(1) - 1) >> 4).min(aq_bh.saturating_sub(1));
+            if bx0 == bx1 && by0 == by1 {
+                vmap[by0 * fw.vaq_bw + bx0] as i32
+            } else {
+                let mut sum = 0i32;
+                let mut cnt = 0i32;
+                for by in by0..=by1 {
+                    let row = by * fw.vaq_bw;
+                    for bx in bx0..=bx1 {
+                        sum += vmap[row + bx] as i32;
+                        cnt += 1;
+                    }
+                }
+                if sum >= 0 {
+                    (sum + (cnt >> 1)) / cnt
+                } else {
+                    -(((-sum) + (cnt >> 1)) / cnt)
+                }
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let cutree_off = fw.cutree_qp_map.map_or(0, |m| {
+        if fw.cutree_bw == 0 {
+            return 0;
+        }
+        let bx = (x + (w >> 1)) >> 5;
+        let by = (y + (h >> 1)) >> 5;
+        m.get(by * fw.cutree_bw + bx).copied().unwrap_or(0) as i32
+    });
+
+    clip3(-8, 8, vaq_off + cutree_off + fw.rc_lcu_qp_off)
+}
+
+/// Spatial-variance & Cutree adaptive CU delta QP for CUDQP (`cu_delta_qp_flag == 1`, Section 9.5.2).
+#[inline]
 fn calc_cudqp_delta(
     fw: &FrameWork<'_>,
     state: &TreeState,
@@ -2555,55 +3056,96 @@ fn calc_cudqp_delta(
     {
         return 0;
     }
-
-    let n = (w * h) as u64;
-    let mut sum = 0u64;
-    let mut sum_sq = 0u64;
-    for j in 0..h {
-        let off = fw.orig_pic.y_offset(x as isize, (y + j) as isize);
-        let row = &fw.orig_pic.y_buf[off..off + w];
-        for &p in row {
-            let v = p as u64;
-            sum += v;
-            sum_sq += v * v;
-        }
-    }
-    let mean = sum / n;
-    let var = (sum_sq / n).saturating_sub(mean * mean);
-    let bd_shift = 2 * (fw.sqh.bit_depth - 8).max(0) as u32;
-    let var8 = var >> bd_shift;
-
-    /* Classic variance-based AQ offset around PatchQp in [-2, +2] */
-    let target_off = if var8 < 64 {
-        -2
-    } else if var8 < 256 {
-        -1
-    } else if var8 < 1024 {
-        0
-    } else if var8 < 3072 {
-        1
-    } else {
-        2
-    };
-
-    let cutree_off = fw.cutree_qp_map.map_or(0, |m| {
-        if fw.cutree_bw == 0 {
-            return 0;
-        }
-        let bx = (x + (w >> 1)) >> 5;
-        let by = (y + (h >> 1)) >> 5;
-        m.get(by * fw.cutree_bw + bx).copied().unwrap_or(0) as i32
-    });
-
+    let off = calc_cu_aq_offset(fw, x, y, w, h);
     let max_qp = 63 + 8 * (fw.sqh.bit_depth - 8);
-    let target_qp = clip3(
-        0,
-        max_qp,
-        fw.pht.patch_qp as i32 + target_off + fw.rc_lcu_qp_off + cutree_off,
-    );
+    let target_qp = clip3(0, max_qp, fw.pht.patch_qp as i32 + off);
     let prev_qp = get_prev_cu_qp(state, rec_pic, fw.pht, x, y, fw.patch_id);
-    let delta_lim = if fw.cutree_qp_map.is_some() { 6 } else { 4 };
-    clip3(-delta_lim, delta_lim, target_qp - prev_qp)
+    clip3(-8, 8, target_qp - prev_qp)
+}
+
+/// Per-CU AQ distortion weight `2^(-off / 4)` from `AQ_WT_LUT` (zero `powf`, `1.0` when AQ/Cutree inactive).
+#[inline]
+fn calc_cu_aq_dist_weight(fw: &FrameWork<'_>, x: usize, y: usize, w: usize, h: usize) -> f64 {
+    if fw.ph.cu_delta_qp_flag == 0
+        || (fw.vaq_qp_map.is_none() && fw.cutree_qp_map.is_none())
+    {
+        return 1.0;
+    }
+    let off = calc_cu_aq_offset(fw, x, y, w, h);
+    AQ_WT_LUT[(off + 8) as usize]
+}
+
+/// Energy-preserving Hadamard AC-energy Psy-RD penalty (`0.0` when disabled or chroma-only).
+#[inline]
+fn calc_cu_psy_penalty(
+    fw: &FrameWork<'_>,
+    rec_pic: &Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tree_comp: TreeComp,
+) -> f64 {
+    if fw.psy_rd_scale <= 0.0 || tree_comp == TreeComp::Chroma || w < 4 || h < 4 {
+        return 0.0;
+    }
+    let Some(prefix) = fw.orig_ac_prefix else {
+        return 0.0;
+    };
+    let e_orig = orig_ac_energy_rect(prefix, fw.orig_ac_pw, x, y, w, h);
+    let e_rec = ac_energy_u16(
+        &rec_pic.y_buf[rec_pic.y_offset(x as isize, y as isize)..],
+        rec_pic.stride_y,
+        w,
+        h,
+    ) as u64;
+    fw.psy_rd_scale * (e_orig.abs_diff(e_rec) as f64)
+}
+
+/// Unified AQ-weighted + Psy-RD distortion metric for CU mode & partition RDO.
+#[inline]
+fn calc_cu_rd_dist(
+    fw: &FrameWork<'_>,
+    rec_pic: &Avs3Pic,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tree_comp: TreeComp,
+    sse_total: u64,
+) -> f64 {
+    let wt = calc_cu_aq_dist_weight(fw, x, y, w, h);
+    let psy = calc_cu_psy_penalty(fw, rec_pic, x, y, w, h, tree_comp);
+    (sse_total as f64) * wt + psy
+}
+
+/// Scale chroma SSE by `lambda_Y / lambda_C = 2^((QP_Y - QP_C) / 4)` so CU RDO
+/// matches `tq_chroma_block`'s per-plane chroma Lagrangian multiplier.
+#[inline]
+fn weight_chroma_sse(sse_c: u64, wt: f64) -> u64 {
+    if wt == 1.0 {
+        sse_c
+    } else {
+        ((sse_c as f64) * wt).round() as u64
+    }
+}
+
+#[inline]
+fn calc_chroma_rdo_weights(ph: &Avs3PicHdr, bit_depth: i32) -> (f64, f64) {
+    let qp_y_pic = ph.picture_qp as i32;
+    let qp_cb_pic = derive_chroma_qp(qp_y_pic, ph.chroma_quant_param_delta_cb as i32, bit_depth);
+    let qp_cr_pic = derive_chroma_qp(qp_y_pic, ph.chroma_quant_param_delta_cr as i32, bit_depth);
+    let chroma_wt_cb = if qp_cb_pic == qp_y_pic {
+        1.0
+    } else {
+        2.0_f64.powf((qp_y_pic - qp_cb_pic) as f64 / 4.0)
+    };
+    let chroma_wt_cr = if qp_cr_pic == qp_y_pic {
+        1.0
+    } else {
+        2.0_f64.powf((qp_y_pic - qp_cr_pic) as f64 / 4.0)
+    };
+    (chroma_wt_cb, chroma_wt_cr)
 }
 
 /* =========================================================================
@@ -2668,7 +3210,8 @@ fn encode_and_commit_cu_ext(
      * ----------------------------------------------------------------- */
     if cu.tree_comp == TreeComp::Chroma {
         let br_scu = ((y + h - 4) >> 2) * rec_pic.scu_w + ((x + w - 4) >> 2);
-        let br_pm = rec_pic.pred_mode[br_scu];
+        let br_h = rec_pic.scu_hot[br_scu];
+        let br_pm = br_h.pred_mode();
         let is_intra = is_intra_like(br_pm);
         cu.ctp_zero_flag = 0;
         cu.sbtmvp_flag = 0;
@@ -2685,7 +3228,7 @@ fn encode_and_commit_cu_ext(
             let dm_luma = if br_pm == PredMode::Ibc as u8 || br_pm == PredMode::Isc as u8 {
                 INTRA_DC
             } else {
-                rec_pic.intra_mode[br_scu]
+                br_h.intra_mode
             };
             let ref_u = get_chroma_ref(rec_pic, COMP_U, cx, cy, cw, ch, fw.patch_id);
             let ref_v = get_chroma_ref(rec_pic, COMP_V, cx, cy, cw, ch, fw.patch_id);
@@ -2720,10 +3263,8 @@ fn encode_and_commit_cu_ext(
             );
         } else {
             cu.pred_mode = PredMode::Inter;
-            cu.mv[0] = rec_pic.mv[0][br_scu];
-            cu.mv[1] = rec_pic.mv[1][br_scu];
-            cu.ref_idx[0] = rec_pic.ref_idx[0][br_scu];
-            cu.ref_idx[1] = rec_pic.ref_idx[1][br_scu];
+            cu.mv = br_h.mv;
+            cu.ref_idx = br_h.ref_idx;
             cu.inter_dir = if cu.ref_idx[0] >= 0 && cu.ref_idx[1] >= 0 {
                 InterDir::Bi
             } else if cu.ref_idx[1] >= 0 {
@@ -2839,8 +3380,14 @@ fn encode_and_commit_cu_ext(
         write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
         write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
 
-        sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
-        sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+        sse_total += weight_chroma_sse(
+            sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch),
+            fw.chroma_wt_cb,
+        );
+        sse_total += weight_chroma_sse(
+            sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch),
+            fw.chroma_wt_cr,
+        );
 
         cabac_encode_cu_with_isc_full(
             ae,
@@ -2981,6 +3528,7 @@ fn encode_and_commit_cu_ext(
                     None
                 },
                 &fw.ph.wq,
+                fw.psy_rdoq,
             );
             cu.cbf[0] = u8::from(nnz_y > 0);
             if nnz_y == 0 {
@@ -3130,8 +3678,14 @@ fn encode_and_commit_cu_ext(
 
             write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
             write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
-            sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
-            sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+            sse_total += weight_chroma_sse(
+                sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch),
+                fw.chroma_wt_cb,
+            );
+            sse_total += weight_chroma_sse(
+                sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch),
+                fw.chroma_wt_cr,
+            );
         }
     } else if cu.pred_mode == PredMode::Ibc {
         /* Section 9.5.6.4 & 9.7.2: Intra Block Copy (IBC) */
@@ -3214,6 +3768,7 @@ fn encode_and_commit_cu_ext(
                 None
             },
             &fw.ph.wq,
+            fw.psy_rdoq,
         );
         cu.cbf[0] = u8::from(nnz_y > 0);
         if nnz_y > 0 {
@@ -3354,8 +3909,14 @@ fn encode_and_commit_cu_ext(
 
             write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
             write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
-            sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
-            sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+            sse_total += weight_chroma_sse(
+                sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch),
+                fw.chroma_wt_cb,
+            );
+            sse_total += weight_chroma_sse(
+                sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch),
+                fw.chroma_wt_cr,
+            );
         }
 
         /* Table 35 p.74: IBC with LumaChroma and all-zero CBF signals ctp_zero_flag = 1 */
@@ -3454,8 +4015,14 @@ fn encode_and_commit_cu_ext(
             let orig_v = &fw.orig_pic.v_buf[fw.orig_pic.c_offset(cx as isize, cy as isize)..];
             write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
             write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
-            sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
-            sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+            sse_total += weight_chroma_sse(
+                sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch),
+                fw.chroma_wt_cb,
+            );
+            sse_total += weight_chroma_sse(
+                sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch),
+                fw.chroma_wt_cr,
+            );
         }
     } else {
         /* Inter / Skip / Direct (including Enhanced UMVE, AMVR, SMVD, AWP & Affine) */
@@ -4046,8 +4613,14 @@ fn encode_and_commit_cu_ext(
                 scratch.rec_v[..area_c].copy_from_slice(&scratch.pred_v[..area_c]);
                 write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
                 write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
-                sse_total += sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch);
-                sse_total += sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+                sse_total += weight_chroma_sse(
+                    sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch),
+                    fw.chroma_wt_cb,
+                );
+                sse_total += weight_chroma_sse(
+                    sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch),
+                    fw.chroma_wt_cr,
+                );
             }
         } else {
             /* Compute residual + TQ for Y and (if has_chroma) U, V */
@@ -4097,6 +4670,7 @@ fn encode_and_commit_cu_ext(
                         None
                     },
                     &fw.ph.wq,
+                    fw.psy_rdoq,
                 );
                 cu.cbf[0] = u8::from(nnz_y > 0);
                 scratch.rec_y[..area_y].copy_from_slice(&scratch.pred_y[..area_y]);
@@ -4154,6 +4728,7 @@ fn encode_and_commit_cu_ext(
                         None
                     },
                     &fw.ph.wq,
+                    fw.psy_rdoq,
                 );
                 cu.cbf[0] = u8::from(nnz_y > 0);
                 if nnz_y == 0 {
@@ -4273,8 +4848,13 @@ fn encode_and_commit_cu_ext(
 
                 write_u_block(rec_pic, cx, cy, cw, ch, &scratch.rec_u[..area_c], cw);
                 write_v_block(rec_pic, cx, cy, cw, ch, &scratch.rec_v[..area_c], cw);
-                sse_uv_cur = sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch)
-                    + sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch);
+                sse_uv_cur = weight_chroma_sse(
+                    sse(orig_u, fw.orig_pic.stride_c, &scratch.rec_u[..area_c], cw, cw, ch),
+                    fw.chroma_wt_cb,
+                ) + weight_chroma_sse(
+                    sse(orig_v, fw.orig_pic.stride_c, &scratch.rec_v[..area_c], cw, cw, ch),
+                    fw.chroma_wt_cr,
+                );
                 sse_total += sse_uv_cur;
             }
 
@@ -4404,7 +4984,7 @@ fn encode_and_commit_cu_ext(
     scratch.last_affine_commit = affine_commit;
     scratch.last_sse_uv = sse_uv_cur;
 
-    /* Commit SCU metadata maps across all 4x4 SCUs of this CU */
+    /* Commit SCU metadata maps across all 4x4 SCUs of this CU (single-pass ScuHot fill for 95%+ CUs) */
     state.next_cu_id += 1;
     let cid = state.next_cu_id;
     let cbf_any = u8::from(cu.cbf[0] != 0 || cu.cbf[1] != 0 || cu.cbf[2] != 0);
@@ -4412,37 +4992,83 @@ fn encode_and_commit_cu_ext(
     let sy0 = y >> 2;
     let sw = w >> 2;
     let sh = h >> 2;
+    let scu_w = rec_pic.scu_w;
+    let pm = cu.pred_mode as u8;
 
-    for dy in 0..sh {
-        let row = (sy0 + dy) * rec_pic.scu_w + sx0;
-        for dx in 0..sw {
-            let idx = row + dx;
-            rec_pic.coded_flag[idx] = 1;
-            rec_pic.cu_id[idx] = cid;
-            rec_pic.patch_id[idx] = fw.patch_id;
-            rec_pic.qp_map[idx] = cu.qp_y as u8;
-            rec_pic.cbf_y[idx] = cbf_any;
-            rec_pic.isc_cbvp_ok[idx] = 0;
-            if cu.pred_mode == PredMode::Intra {
-                rec_pic.intra_mode[idx] = cu.luma_mode;
-            } else if matches!(cu.pred_mode, PredMode::Ibc | PredMode::Isc) {
-                rec_pic.intra_mode[idx] = INTRA_DC;
+    if awp_commit.is_none() && affine_commit.is_none() && cu.sbtmvp_flag == 0 {
+        let (mv0, mv1, r0, r1, bf, bi) = if is_intra_like(pm) {
+            (Mv::ZERO, Mv::ZERO, -1i8, -1i8, 0u8, 0u8)
+        } else {
+            let m0 = if cu.inter_dir == InterDir::L1 { Mv::ZERO } else { cu.mv[0] };
+            let m1 = if cu.inter_dir == InterDir::L0 { Mv::ZERO } else { cu.mv[1] };
+            let rf0 = if cu.inter_dir == InterDir::L1 { -1 } else { cu.ref_idx[0] };
+            let rf1 = if cu.inter_dir == InterDir::L0 { -1 } else { cu.ref_idx[1] };
+            let (f, i) = if cu.inter_dir == InterDir::Bi && cu.bgc_flag != 0 {
+                (1u8, cu.bgc_idx & 1)
+            } else {
+                (0u8, 0u8)
+            };
+            (m0, m1, rf0, rf1, f, i)
+        };
+        let hot_val = ScuHot {
+            mv: [mv0, mv1],
+            ref_idx: [r0, r1],
+            patch_id: fw.patch_id,
+            flags: ScuHot::pack_flags(true, pm, cbf_any, bf, bi, 0),
+            intra_mode: if cu.pred_mode == PredMode::Intra {
+                cu.luma_mode
+            } else {
+                INTRA_DC
+            },
+            qp: cu.qp_y as u8,
+            size_aff: ScuHot::pack_size_aff(w, h, 0),
+        };
+        for dy in 0..sh {
+            let row = (sy0 + dy) * scu_w + sx0;
+            rec_pic.scu_hot[row..row + sw].fill(hot_val);
+            rec_pic.scu_cu_id[row..row + sw].fill(cid);
+        }
+        if cu.pred_mode == PredMode::Ibc {
+            let bv_buf = rec_pic.ensure_scu_bv();
+            for dy in 0..sh {
+                let row = (sy0 + dy) * scu_w + sx0;
+                bv_buf[row..row + sw].fill(cu.bv);
+            }
+        } else if !rec_pic.scu_bv.is_empty() {
+            for dy in 0..sh {
+                let row = (sy0 + dy) * scu_w + sx0;
+                rec_pic.scu_bv[row..row + sw].fill(Mv::ZERO);
             }
         }
-    }
-    if let Some((awp_eff, m0, m1)) = awp_commit {
-        store_cu_motion_awp(rec_pic, &cu, awp_eff, m0, m1);
-    } else if let Some((num_cp, sub_size)) = affine_commit {
-        store_cu_motion_affine(
-            rec_pic,
-            &cu,
-            num_cp,
-            sub_size,
-            &scratch.affine_mv_l0,
-            &scratch.affine_mv_l1,
-        );
     } else {
-        store_cu_motion(rec_pic, &cu);
+        let base_hot = ScuHot {
+            mv: [Mv::ZERO; 2],
+            ref_idx: [-1, -1],
+            patch_id: fw.patch_id,
+            flags: ScuHot::pack_flags(true, pm, cbf_any, 0, 0, 0),
+            intra_mode: INTRA_DC,
+            qp: cu.qp_y as u8,
+            size_aff: ScuHot::pack_size_aff(w, h, 0),
+        };
+        for dy in 0..sh {
+            let row = (sy0 + dy) * scu_w + sx0;
+            rec_pic.scu_hot[row..row + sw].fill(base_hot);
+            rec_pic.scu_cu_id[row..row + sw].fill(cid);
+        }
+        if let Some((awp_eff, m0, m1)) = awp_commit {
+            store_cu_motion_awp(rec_pic, &cu, awp_eff, m0, m1);
+        } else if let Some((num_cp, sub_size)) = affine_commit {
+            store_cu_motion_affine(
+                rec_pic,
+                &cu,
+                num_cp,
+                sub_size,
+                &scratch.affine_mv_l0,
+                &scratch.affine_mv_l1,
+            );
+        } else {
+            store_cu_motion(rec_pic, &cu);
+        }
     }
     state.last_luma_cu_qp = cu.qp_y;
 
@@ -4744,19 +5370,25 @@ fn commit_logged_cu_cabac_only(
     let sy0 = cu.y >> 2;
     let sw = cu.w >> 2;
     let sh = cu.h >> 2;
+    let scu_w = replay_pic.scu_w;
     let pm = cu.pred_mode as u8;
+    let imode_opt = if cu.pred_mode == PredMode::Intra {
+        Some(cu.luma_mode)
+    } else if matches!(cu.pred_mode, PredMode::Ibc | PredMode::Isc) {
+        Some(INTRA_DC)
+    } else {
+        None
+    };
     for dy in 0..sh {
-        let row = (sy0 + dy) * replay_pic.scu_w + sx0;
-        for dx in 0..sw {
-            let idx = row + dx;
-            replay_pic.coded_flag[idx] = 1;
-            replay_pic.cu_id[idx] = cid;
-            replay_pic.patch_id[idx] = patch_id;
-            replay_pic.pred_mode[idx] = pm;
-            if cu.pred_mode == PredMode::Intra {
-                replay_pic.intra_mode[idx] = cu.luma_mode;
-            } else if matches!(cu.pred_mode, PredMode::Ibc | PredMode::Isc) {
-                replay_pic.intra_mode[idx] = INTRA_DC;
+        let row = (sy0 + dy) * scu_w + sx0;
+        replay_pic.scu_cu_id[row..row + sw].fill(cid);
+        for h in &mut replay_pic.scu_hot[row..row + sw] {
+            h.set_coded(true);
+            h.patch_id = patch_id;
+            h.set_pred_mode(pm);
+            h.set_cu_size(cu.w, cu.h);
+            if let Some(im) = imode_opt {
+                h.intra_mode = im;
             }
         }
     }
@@ -5006,6 +5638,17 @@ fn select_chroma_intra_mode(
         None
     };
 
+    let wt_cb_sqrt = if fw.chroma_wt_cb == 1.0 {
+        1.0
+    } else {
+        fw.chroma_wt_cb.sqrt()
+    };
+    let wt_cr_sqrt = if fw.chroma_wt_cr == 1.0 {
+        1.0
+    } else {
+        fw.chroma_wt_cr.sqrt()
+    };
+
     let mut best_mode = CHROMA_DM;
     let mut best_cost = 1e30_f64;
 
@@ -5035,9 +5678,15 @@ fn select_chroma_intra_mode(
             cw,
         );
 
-        let dist = (satd(orig_u, fw.orig_pic.stride_c, &scratch.pred_u[..area_c], cw, cw, ch)
-            as u64)
-            + (satd(orig_v, fw.orig_pic.stride_c, &scratch.pred_v[..area_c], cw, cw, ch) as u64);
+        let satd_u =
+            satd(orig_u, fw.orig_pic.stride_c, &scratch.pred_u[..area_c], cw, cw, ch) as f64;
+        let satd_v =
+            satd(orig_v, fw.orig_pic.stride_c, &scratch.pred_v[..area_c], cw, cw, ch) as f64;
+        let dist = if wt_cb_sqrt == 1.0 && wt_cr_sqrt == 1.0 {
+            satd_u + satd_v
+        } else {
+            satd_u * wt_cb_sqrt + satd_v * wt_cr_sqrt
+        };
 
         let bits = if fast_bits {
             if m == CHROMA_DM {
@@ -5053,7 +5702,7 @@ fn select_chroma_intra_mode(
             cabac_encode_intra_chroma_mode(ae_rdo, sqh, m, dm_luma_mode);
             (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0)
         };
-        let cost = dist as f64 + fw.lambda_sad * bits;
+        let cost = dist + fw.lambda_sad * bits;
 
         if cost < best_cost {
             best_cost = cost;
@@ -5586,6 +6235,7 @@ fn search_intra_cu(
                             None
                         },
                         &fw_s.ph.wq,
+                        fw_s.psy_rdoq,
                     );
                     if nnz_tmp > 0 {
                         recon_block(
@@ -5636,7 +6286,8 @@ fn search_intra_cu(
             );
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw_s.lambda_sse * bits;
+            let cost =
+                calc_cu_rd_dist(&fw_s, rec_pic, x, y, w, h, tree_comp, dist) + fw_s.lambda_sse * bits;
 
             if track_local_top2 {
                 local_top2.push(cand, cost);
@@ -5731,6 +6382,7 @@ fn search_intra_cu(
                         None
                     },
                     &fw_s.ph.wq,
+                    fw_s.psy_rdoq,
                 );
                 if nnz_tmp > 0 {
                     recon_block(
@@ -5788,7 +6440,8 @@ fn search_intra_cu(
                 None,
             );
             let dbits = ae_rdo.bits_q8() - b0;
-            let cost = dist as f64 + fw_s.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+            let cost = calc_cu_rd_dist(&fw_s, rec_pic, x, y, w, h, tree_comp, dist)
+                + fw_s.lambda_sse * (dbits as f64 * (1.0 / 256.0));
             if track_local_top2 {
                 local_top2.push(cand, cost);
             }
@@ -5861,7 +6514,8 @@ fn search_intra_cu(
             let dist = encode_and_commit_cu(&fw_s, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw_s.lambda_sse * bits;
+            let cost =
+                calc_cu_rd_dist(&fw_s, rec_pic, x, y, w, h, tree_comp, dist) + fw_s.lambda_sse * bits;
 
             if track_local_top2 {
                 local_top2.push(cand, cost);
@@ -5956,7 +6610,8 @@ fn search_intra_cu(
             let dist = encode_and_commit_cu(&fw_s, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw_s.lambda_sse * bits;
+            let cost =
+                calc_cu_rd_dist(&fw_s, rec_pic, x, y, w, h, tree_comp, dist) + fw_s.lambda_sse * bits;
 
             if cost < best_cost {
                 best_cost = cost;
@@ -6025,7 +6680,8 @@ fn search_intra_cu(
             let dist = encode_and_commit_cu(&fw_s, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
             let dbits = ae_rdo.bits_q8() - b0;
             let bits = dbits as f64 * (1.0 / 256.0);
-            let cost = dist as f64 + fw_s.lambda_sse * bits;
+            let cost =
+                calc_cu_rd_dist(&fw_s, rec_pic, x, y, w, h, tree_comp, dist) + fw_s.lambda_sse * bits;
 
             if cost < best_cost {
                 best_cost = cost;
@@ -6050,7 +6706,8 @@ fn search_intra_cu(
                 let b0 = ae_rdo.bits_q8();
                 let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &best_cu, isc_pool);
                 let dbits = ae_rdo.bits_q8() - b0;
-                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                let cost = calc_cu_rd_dist(fw, rec_pic, x, y, w, h, tree_comp, dist)
+                    + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
                 best_cost = cost;
                 best_dist = dist;
                 best_bits_q8 = dbits;
@@ -6075,7 +6732,8 @@ fn search_intra_cu(
                 let b0 = ae_rdo.bits_q8();
                 let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
                 let dbits = ae_rdo.bits_q8() - b0;
-                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                let cost = calc_cu_rd_dist(fw, rec_pic, x, y, w, h, tree_comp, dist)
+                    + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
                 if cost < best_cost {
                     best_cost = cost;
                     best_cu = cand;
@@ -6750,7 +7408,17 @@ fn eval_inter_cand(
     let b0 = ae_rdo.bits_q8();
     let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, cand, &[]);
     let bits = (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0);
-    (dist as f64 + fw.lambda_sse * bits, dist)
+    let rd_d = calc_cu_rd_dist(
+        fw,
+        rec_pic,
+        cand.x,
+        cand.y,
+        cand.w,
+        cand.h,
+        cand.tree_comp,
+        dist,
+    );
+    (rd_d + fw.lambda_sse * bits, dist)
 }
 
 /// P0-3: Capture the winning residual-capable Inter CU (`best_res_inter`) right after
@@ -6864,6 +7532,7 @@ fn eval_inter_luma_tq_only(
                 None
             },
             &fw.ph.wq,
+            fw.psy_rdoq,
         );
         cu.cbf[0] = u8::from(nnz_y > 0);
         scratch.rec_y[..area_y].copy_from_slice(&scratch.sbt_base.pred_y[..area_y]);
@@ -6921,6 +7590,7 @@ fn eval_inter_luma_tq_only(
                 None
             },
             &fw.ph.wq,
+            fw.psy_rdoq,
         );
         cu.cbf[0] = u8::from(nnz_y > 0);
         if nnz_y == 0 {
@@ -7005,31 +7675,70 @@ fn eval_inter_luma_tq_only(
     let sy0 = y >> 2;
     let sw = w >> 2;
     let sh = h >> 2;
-    for dy in 0..sh {
-        let row = (sy0 + dy) * rec_pic.scu_w + sx0;
-        for dx in 0..sw {
-            let idx = row + dx;
-            rec_pic.coded_flag[idx] = 1;
-            rec_pic.cu_id[idx] = cid;
-            rec_pic.patch_id[idx] = fw.patch_id;
-            rec_pic.qp_map[idx] = cu.qp_y as u8;
-            rec_pic.cbf_y[idx] = cbf_any;
-            rec_pic.isc_cbvp_ok[idx] = 0;
+    let scu_w = rec_pic.scu_w;
+    let pm = cu.pred_mode as u8;
+    if scratch.sbt_base.awp_commit.is_none()
+        && scratch.sbt_base.affine_commit.is_none()
+        && cu.sbtmvp_flag == 0
+    {
+        let mv0 = if cu.inter_dir == InterDir::L1 { Mv::ZERO } else { cu.mv[0] };
+        let mv1 = if cu.inter_dir == InterDir::L0 { Mv::ZERO } else { cu.mv[1] };
+        let r0 = if cu.inter_dir == InterDir::L1 { -1 } else { cu.ref_idx[0] };
+        let r1 = if cu.inter_dir == InterDir::L0 { -1 } else { cu.ref_idx[1] };
+        let (bf, bi) = if cu.inter_dir == InterDir::Bi && cu.bgc_flag != 0 {
+            (1u8, cu.bgc_idx & 1)
+        } else {
+            (0u8, 0u8)
+        };
+        let hot_val = ScuHot {
+            mv: [mv0, mv1],
+            ref_idx: [r0, r1],
+            patch_id: fw.patch_id,
+            flags: ScuHot::pack_flags(true, pm, cbf_any, bf, bi, 0),
+            intra_mode: INTRA_DC,
+            qp: cu.qp_y as u8,
+            size_aff: ScuHot::pack_size_aff(w, h, 0),
+        };
+        for dy in 0..sh {
+            let row = (sy0 + dy) * scu_w + sx0;
+            rec_pic.scu_hot[row..row + sw].fill(hot_val);
+            rec_pic.scu_cu_id[row..row + sw].fill(cid);
         }
-    }
-    if let Some((awp_eff, m0, m1)) = scratch.sbt_base.awp_commit {
-        store_cu_motion_awp(rec_pic, &cu, awp_eff, m0, m1);
-    } else if let Some((num_cp, sub_size)) = scratch.sbt_base.affine_commit {
-        store_cu_motion_affine(
-            rec_pic,
-            &cu,
-            num_cp,
-            sub_size,
-            &scratch.sbt_base.affine_mv_l0,
-            &scratch.sbt_base.affine_mv_l1,
-        );
+        if !rec_pic.scu_bv.is_empty() {
+            for dy in 0..sh {
+                let row = (sy0 + dy) * scu_w + sx0;
+                rec_pic.scu_bv[row..row + sw].fill(Mv::ZERO);
+            }
+        }
     } else {
-        store_cu_motion(rec_pic, &cu);
+        let base_hot = ScuHot {
+            mv: [Mv::ZERO; 2],
+            ref_idx: [-1, -1],
+            patch_id: fw.patch_id,
+            flags: ScuHot::pack_flags(true, pm, cbf_any, 0, 0, 0),
+            intra_mode: INTRA_DC,
+            qp: cu.qp_y as u8,
+            size_aff: ScuHot::pack_size_aff(w, h, 0),
+        };
+        for dy in 0..sh {
+            let row = (sy0 + dy) * scu_w + sx0;
+            rec_pic.scu_hot[row..row + sw].fill(base_hot);
+            rec_pic.scu_cu_id[row..row + sw].fill(cid);
+        }
+        if let Some((awp_eff, m0, m1)) = scratch.sbt_base.awp_commit {
+            store_cu_motion_awp(rec_pic, &cu, awp_eff, m0, m1);
+        } else if let Some((num_cp, sub_size)) = scratch.sbt_base.affine_commit {
+            store_cu_motion_affine(
+                rec_pic,
+                &cu,
+                num_cp,
+                sub_size,
+                &scratch.sbt_base.affine_mv_l0,
+                &scratch.sbt_base.affine_mv_l1,
+            );
+        } else {
+            store_cu_motion(rec_pic, &cu);
+        }
     }
     state.last_luma_cu_qp = cu.qp_y;
     if is_inter_mode(cu.pred_mode as u8)
@@ -7047,7 +7756,8 @@ fn eval_inter_luma_tq_only(
     }
 
     let bits = (ae_rdo.bits_q8() - b0) as f64 * (1.0 / 256.0);
-    (sse_total as f64 + fw.lambda_sse * bits, sse_total)
+    let rd_d = calc_cu_rd_dist(fw, rec_pic, x, y, w, h, cu.tree_comp, sse_total);
+    (rd_d + fw.lambda_sse * bits, sse_total)
 }
 
 /// P0-5: Fast 1-pass luma `bi_pred_avg_bgc` + `sad_u16` pre-screen for regular Bi / SMVD BGC.
@@ -9712,7 +10422,8 @@ fn search_inter_and_intra_cu(
                 let b0 = ae_rdo.bits_q8();
                 let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &best_cu, isc_pool);
                 let dbits = ae_rdo.bits_q8() - b0;
-                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                let cost = calc_cu_rd_dist(fw, rec_pic, x, y, w, h, tree_comp, dist)
+                    + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
                 best_cost = cost;
                 best_inter_sse = dist;
                 best_bits_q8 = dbits;
@@ -9746,7 +10457,8 @@ fn search_inter_and_intra_cu(
                 let b0 = ae_rdo.bits_q8();
                 let dist = encode_and_commit_cu(fw, ae_rdo, state, scratch, rec_pic, &cand, isc_pool);
                 let dbits = ae_rdo.bits_q8() - b0;
-                let cost = dist as f64 + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
+                let cost = calc_cu_rd_dist(fw, rec_pic, x, y, w, h, tree_comp, dist)
+                    + fw.lambda_sse * (dbits as f64 * (1.0 / 256.0));
                 if cost < best_cost {
                     best_cost = cost;
                     best_inter_sse = dist;
@@ -10128,7 +10840,7 @@ fn search_tree_node(
 
         if sp == SplitMode::None {
             if !pruned {
-                let (best_leaf, _leaf_cost, leaf_dist, leaf_bits_q8, already_committed) =
+                let (best_leaf, leaf_cost, leaf_dist, _leaf_bits_q8, already_committed) =
                     search_inter_and_intra_cu(
                         fw,
                         ae_rdo,
@@ -10156,7 +10868,7 @@ fn search_tree_node(
                 };
 
                 let csse = if already_committed {
-                    total_cost += leaf_dist as f64 + fw.lambda_sse * (leaf_bits_q8 as f64 * (1.0 / 256.0));
+                    total_cost += leaf_cost;
                     leaf_dist
                 } else {
                     let cb0 = ae_rdo.bits_q8();
@@ -10170,7 +10882,8 @@ fn search_tree_node(
                         &arena.isc_pool,
                     );
                     let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
-                    total_cost += d as f64 + fw.lambda_sse * cbits;
+                    total_cost += calc_cu_rd_dist(fw, rec_pic, x0, y0, w, h, tree_comp, d)
+                        + fw.lambda_sse * cbits;
                     d
                 };
                 if fw.ph.picture_isc_os_enable_flag != 0 && tree_comp != TreeComp::Chroma {
@@ -10186,14 +10899,15 @@ fn search_tree_node(
                     let area_f = (w * h) as f64;
                     let bd_scale = (1u32 << (2 * (sqh.bit_depth - 8))) as f64;
                     let scu0 = (y0 >> 2) * rec_pic.scu_w + (x0 >> 2);
-                    let cbf_zero = rec_pic.cbf_y[scu0] == 0;
+                    let cbf_zero = rec_pic.scu_hot[scu0].cbf_y() == 0;
                     let is_skip = best_leaf.pred_mode == PredMode::Skip;
+                    let w_csse = (csse as f64) * calc_cu_aq_dist_weight(fw, x0, y0, w, h);
 
-                    if (cbf_zero && (csse as f64) <= 0.25 * bd_scale * area_f)
-                        || (prune_lvl >= 1 && is_skip && (csse as f64) <= 4.0 * fw.lambda_sse)
+                    if (cbf_zero && w_csse <= 0.25 * bd_scale * area_f)
+                        || (prune_lvl >= 1 && is_skip && w_csse <= 4.0 * fw.lambda_sse)
                         || (fw.params.skip_early_exit_scale > 0.0
                             && is_skip
-                            && (csse as f64)
+                            && w_csse
                                 <= fw.params.skip_early_exit_scale * fw.lambda_sse * (area_f * 0.25))
                     {
                         early_stop = true;
@@ -10215,22 +10929,19 @@ fn search_tree_node(
                             2 => 8.0,
                             _ => 12.0,
                         };
-                        if is_skip
-                            && (csse as f64)
-                                <= (mse_k * size_att * area_f).max(bits_k) * fw.lambda_sse
+                        if is_skip && w_csse <= (mse_k * size_att * area_f).max(bits_k) * fw.lambda_sse
                         {
                             early_stop = true;
                         } else if cbf_zero
                             && w <= 32
                             && h <= 32
                             && is_inter_mode(best_leaf.pred_mode as u8)
-                            && (csse as f64)
-                                <= (0.5 * mse_k * area_f).max(0.5 * bits_k) * fw.lambda_sse
+                            && w_csse <= (0.5 * mse_k * area_f).max(0.5 * bits_k) * fw.lambda_sse
                         {
                             early_stop = true;
                         } else if cbf_zero && w <= 32 && h <= 32 && prune_lvl >= 2 {
                             let intra_k = if prune_lvl >= 3 { 0.08 } else { 0.04 };
-                            if (csse as f64) <= (intra_k * area_f).max(4.0) * fw.lambda_sse {
+                            if w_csse <= (intra_k * area_f).max(4.0) * fw.lambda_sse {
                                 early_stop = true;
                             }
                         }
@@ -10246,21 +10957,17 @@ fn search_tree_node(
                         {
                             let l_scu = (y0 >> 2) * rec_pic.scu_w + ((x0 - 4) >> 2);
                             let t_scu = ((y0 - 4) >> 2) * rec_pic.scu_w + (x0 >> 2);
-                            if rec_pic.coded_flag[l_scu] != 0
-                                && rec_pic.coded_flag[t_scu] != 0
-                                && rec_pic.patch_id[l_scu] == fw.patch_id
-                                && rec_pic.patch_id[t_scu] == fw.patch_id
+                            let h_l = rec_pic.scu_hot[l_scu];
+                            let h_t = rec_pic.scu_hot[t_scu];
+                            if h_l.is_avail(fw.patch_id)
+                                && h_t.is_avail(fw.patch_id)
+                                && h_l.cu_w() >= w
+                                && h_l.cu_h() >= h
+                                && h_t.cu_w() >= w
+                                && h_t.cu_h() >= h
                             {
-                                let (_, _, lw, lh) = rec_pic.cu_pos_size[l_scu];
-                                let (_, _, tw, th) = rec_pic.cu_pos_size[t_scu];
-                                if (lw as usize) >= w
-                                    && (lh as usize) >= h
-                                    && (tw as usize) >= w
-                                    && (th as usize) >= h
-                                {
-                                    skip_bt = true;
-                                    skip_eqt = true;
-                                }
+                                skip_bt = true;
+                                skip_eqt = true;
                             }
                         }
                     }
@@ -10437,13 +11144,14 @@ fn search_tree_node(
                 ch_cu.cons_pred = ConsPred::None;
 
                 let br_scu = ((y0 + h - 4) >> 2) * rec_pic.scu_w + ((x0 + w - 4) >> 2);
-                let br_pm = rec_pic.pred_mode[br_scu];
+                let br_h = rec_pic.scu_hot[br_scu];
+                let br_pm = br_h.pred_mode();
                 if is_intra_like(br_pm) {
                     ch_cu.pred_mode = PredMode::Intra;
                     let dm_luma = if br_pm == PredMode::Ibc as u8 || br_pm == PredMode::Isc as u8 {
                         INTRA_DC
                     } else {
-                        rec_pic.intra_mode[br_scu]
+                        br_h.intra_mode
                     };
                     ch_cu.chroma_mode = select_chroma_intra_mode(
                         fw, ae_rdo, scratch, rec_pic, x0, y0, w, h, dm_luma, None,
@@ -10472,7 +11180,8 @@ fn search_tree_node(
                     &arena.isc_pool,
                 );
                 let cbits = (ae_rdo.bits_q8() - cb0) as f64 * (1.0 / 256.0);
-                total_cost += csse as f64 + fw.lambda_sse * cbits;
+                total_cost += calc_cu_rd_dist(fw, rec_pic, x0, y0, w, h, TreeComp::Chroma, csse)
+                    + fw.lambda_sse * cbits;
                 if use_ab && total_cost >= cur_bound {
                     pruned = true;
                 }
@@ -11385,7 +12094,7 @@ fn encode_lcu_single_pass(
             scratch.isc_search.index_cu(rec_pic, x0, y0, w, h);
         }
         let scu0 = (y0 >> 2) * rec_pic.scu_w + (x0 >> 2);
-        let cbf_bonus = if rec_pic.cbf_y[scu0] != 0 {
+        let cbf_bonus = if rec_pic.scu_hot[scu0].cbf_y() != 0 {
             ((w * h) >> 4).max(8) as u64
         } else {
             0
@@ -11468,7 +12177,7 @@ fn encode_lcu_single_pass(
         ch_cu.tree_comp = TreeComp::Chroma;
         ch_cu.cons_pred = ConsPred::None;
         let br_scu = ((y0 + h - 4) >> 2) * rec_pic.scu_w + ((x0 + w - 4) >> 2);
-        let br_pm = rec_pic.pred_mode[br_scu];
+        let br_pm = rec_pic.scu_hot[br_scu].pred_mode();
         if is_intra_like(br_pm) {
             ch_cu.pred_mode = PredMode::Intra;
             ch_cu.chroma_mode = CHROMA_DM;
@@ -11530,44 +12239,35 @@ fn extract_compact_patch(
     let sw = pw >> 2;
     let sh = ph >> 2;
     let n_scu = sw * sh;
-    out.coded_flag.resize(n_scu, 0);
-    out.cu_id.resize(n_scu, 0);
-    out.patch_id.resize(n_scu, 0);
-    out.qp_map.resize(n_scu, 0);
-    out.cbf_y.resize(n_scu, 0);
-    out.intra_mode.resize(n_scu, 0);
-    out.pred_mode.resize(n_scu, 0);
-    out.mv0.resize(n_scu, Mv::ZERO);
-    out.mv1.resize(n_scu, Mv::ZERO);
-    out.ref_idx0.resize(n_scu, -1);
-    out.ref_idx1.resize(n_scu, -1);
-    out.bv.resize(n_scu, Mv::ZERO);
-    out.affine_flag.resize(n_scu, 0);
-    out.bgc_flag.resize(n_scu, 0);
-    out.bgc_idx.resize(n_scu, 0);
-    out.isc_cbvp_ok.resize(n_scu, 0);
-    out.cu_pos_size.resize(n_scu, (0, 0, 0, 0));
+    out.scu_hot.resize(n_scu, ScuHot::EMPTY);
+    out.scu_cu_id.resize(n_scu, 0);
 
     for j in 0..sh {
         let row_s = (sy0 + j) * src.scu_w + sx0;
         let row_d = j * sw;
-        out.coded_flag[row_d..row_d + sw].copy_from_slice(&src.coded_flag[row_s..row_s + sw]);
-        out.cu_id[row_d..row_d + sw].copy_from_slice(&src.cu_id[row_s..row_s + sw]);
-        out.patch_id[row_d..row_d + sw].copy_from_slice(&src.patch_id[row_s..row_s + sw]);
-        out.qp_map[row_d..row_d + sw].copy_from_slice(&src.qp_map[row_s..row_s + sw]);
-        out.cbf_y[row_d..row_d + sw].copy_from_slice(&src.cbf_y[row_s..row_s + sw]);
-        out.intra_mode[row_d..row_d + sw].copy_from_slice(&src.intra_mode[row_s..row_s + sw]);
-        out.pred_mode[row_d..row_d + sw].copy_from_slice(&src.pred_mode[row_s..row_s + sw]);
-        out.mv0[row_d..row_d + sw].copy_from_slice(&src.mv[0][row_s..row_s + sw]);
-        out.mv1[row_d..row_d + sw].copy_from_slice(&src.mv[1][row_s..row_s + sw]);
-        out.ref_idx0[row_d..row_d + sw].copy_from_slice(&src.ref_idx[0][row_s..row_s + sw]);
-        out.ref_idx1[row_d..row_d + sw].copy_from_slice(&src.ref_idx[1][row_s..row_s + sw]);
-        out.bv[row_d..row_d + sw].copy_from_slice(&src.bv[row_s..row_s + sw]);
-        out.affine_flag[row_d..row_d + sw].copy_from_slice(&src.affine_flag[row_s..row_s + sw]);
-        out.bgc_flag[row_d..row_d + sw].copy_from_slice(&src.bgc_flag[row_s..row_s + sw]);
-        out.bgc_idx[row_d..row_d + sw].copy_from_slice(&src.bgc_idx[row_s..row_s + sw]);
-        out.isc_cbvp_ok[row_d..row_d + sw].copy_from_slice(&src.isc_cbvp_ok[row_s..row_s + sw]);
-        out.cu_pos_size[row_d..row_d + sw].copy_from_slice(&src.cu_pos_size[row_s..row_s + sw]);
+        out.scu_hot[row_d..row_d + sw].copy_from_slice(&src.scu_hot[row_s..row_s + sw]);
+        out.scu_cu_id[row_d..row_d + sw].copy_from_slice(&src.scu_cu_id[row_s..row_s + sw]);
+    }
+    if src.scu_bv.is_empty() {
+        out.scu_bv.clear();
+    } else {
+        out.scu_bv.resize(n_scu, Mv::ZERO);
+        for j in 0..sh {
+            let row_s = (sy0 + j) * src.scu_w + sx0;
+            let row_d = j * sw;
+            out.scu_bv[row_d..row_d + sw].copy_from_slice(&src.scu_bv[row_s..row_s + sw]);
+        }
+    }
+    if src.scu_affine_pos.is_empty() {
+        out.scu_affine_pos.clear();
+    } else {
+        out.scu_affine_pos.resize(n_scu, (0, 0));
+        for j in 0..sh {
+            let row_s = (sy0 + j) * src.scu_w + sx0;
+            let row_d = j * sw;
+            out.scu_affine_pos[row_d..row_d + sw]
+                .copy_from_slice(&src.scu_affine_pos[row_s..row_s + sw]);
+        }
     }
 }
 
@@ -11599,26 +12299,38 @@ fn apply_compact_patch(dst: &mut Avs3Pic, res: &CompactPatchResult, lcu_size: us
     let sy0 = py0 >> 2;
     let sw = pw >> 2;
     let sh = ph >> 2;
+    let scu_w = dst.scu_w;
     for j in 0..sh {
         let row_s = j * sw;
-        let row_d = (sy0 + j) * dst.scu_w + sx0;
-        dst.coded_flag[row_d..row_d + sw].copy_from_slice(&res.coded_flag[row_s..row_s + sw]);
-        dst.cu_id[row_d..row_d + sw].copy_from_slice(&res.cu_id[row_s..row_s + sw]);
-        dst.patch_id[row_d..row_d + sw].copy_from_slice(&res.patch_id[row_s..row_s + sw]);
-        dst.qp_map[row_d..row_d + sw].copy_from_slice(&res.qp_map[row_s..row_s + sw]);
-        dst.cbf_y[row_d..row_d + sw].copy_from_slice(&res.cbf_y[row_s..row_s + sw]);
-        dst.intra_mode[row_d..row_d + sw].copy_from_slice(&res.intra_mode[row_s..row_s + sw]);
-        dst.pred_mode[row_d..row_d + sw].copy_from_slice(&res.pred_mode[row_s..row_s + sw]);
-        dst.mv[0][row_d..row_d + sw].copy_from_slice(&res.mv0[row_s..row_s + sw]);
-        dst.mv[1][row_d..row_d + sw].copy_from_slice(&res.mv1[row_s..row_s + sw]);
-        dst.ref_idx[0][row_d..row_d + sw].copy_from_slice(&res.ref_idx0[row_s..row_s + sw]);
-        dst.ref_idx[1][row_d..row_d + sw].copy_from_slice(&res.ref_idx1[row_s..row_s + sw]);
-        dst.bv[row_d..row_d + sw].copy_from_slice(&res.bv[row_s..row_s + sw]);
-        dst.affine_flag[row_d..row_d + sw].copy_from_slice(&res.affine_flag[row_s..row_s + sw]);
-        dst.bgc_flag[row_d..row_d + sw].copy_from_slice(&res.bgc_flag[row_s..row_s + sw]);
-        dst.bgc_idx[row_d..row_d + sw].copy_from_slice(&res.bgc_idx[row_s..row_s + sw]);
-        dst.isc_cbvp_ok[row_d..row_d + sw].copy_from_slice(&res.isc_cbvp_ok[row_s..row_s + sw]);
-        dst.cu_pos_size[row_d..row_d + sw].copy_from_slice(&res.cu_pos_size[row_s..row_s + sw]);
+        let row_d = (sy0 + j) * scu_w + sx0;
+        dst.scu_hot[row_d..row_d + sw].copy_from_slice(&res.scu_hot[row_s..row_s + sw]);
+        dst.scu_cu_id[row_d..row_d + sw].copy_from_slice(&res.scu_cu_id[row_s..row_s + sw]);
+    }
+    if !res.scu_bv.is_empty() {
+        let dst_bv = dst.ensure_scu_bv();
+        for j in 0..sh {
+            let row_s = j * sw;
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst_bv[row_d..row_d + sw].copy_from_slice(&res.scu_bv[row_s..row_s + sw]);
+        }
+    } else if !dst.scu_bv.is_empty() {
+        for j in 0..sh {
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst.scu_bv[row_d..row_d + sw].fill(Mv::ZERO);
+        }
+    }
+    if !res.scu_affine_pos.is_empty() {
+        let dst_aff = dst.ensure_scu_affine_pos();
+        for j in 0..sh {
+            let row_s = j * sw;
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst_aff[row_d..row_d + sw].copy_from_slice(&res.scu_affine_pos[row_s..row_s + sw]);
+        }
+    } else if !dst.scu_affine_pos.is_empty() {
+        for j in 0..sh {
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst.scu_affine_pos[row_d..row_d + sw].fill((0, 0));
+        }
     }
 }
 
@@ -11630,30 +12342,283 @@ fn clear_patch_scu_region(pic: &mut Avs3Pic, pht: &Avs3PatchHdr, lcu_size: usize
     let py0 = pht.lcu_y * lcu_size;
     let px1 = ((pht.lcu_x + pht.lcu_w) * lcu_size).min(pic.coded_w);
     let py1 = ((pht.lcu_y + pht.lcu_h) * lcu_size).min(pic.coded_h);
-    let sx0 = px0 >> 2;
-    let sy0 = py0 >> 2;
-    let sx1 = px1 >> 2;
-    let sy1 = py1 >> 2;
-    for sy in sy0..sy1 {
-        let row = sy * pic.scu_w;
-        pic.coded_flag[row + sx0..row + sx1].fill(0);
-        pic.patch_id[row + sx0..row + sx1].fill(u16::MAX);
-        pic.cu_id[row + sx0..row + sx1].fill(0);
-        pic.mv[0][row + sx0..row + sx1].fill(Mv::ZERO);
-        pic.mv[1][row + sx0..row + sx1].fill(Mv::ZERO);
-        pic.ref_idx[0][row + sx0..row + sx1].fill(-1);
-        pic.ref_idx[1][row + sx0..row + sx1].fill(-1);
-        pic.bv[row + sx0..row + sx1].fill(Mv::ZERO);
-        pic.pred_mode[row + sx0..row + sx1].fill(PredMode::Intra as u8);
-        pic.intra_mode[row + sx0..row + sx1].fill(0);
-        pic.qp_map[row + sx0..row + sx1].fill(0);
-        pic.cbf_y[row + sx0..row + sx1].fill(0);
-        pic.affine_flag[row + sx0..row + sx1].fill(0);
-        pic.bgc_flag[row + sx0..row + sx1].fill(0);
-        pic.bgc_idx[row + sx0..row + sx1].fill(0);
-        pic.isc_cbvp_ok[row + sx0..row + sx1].fill(0);
-        pic.cu_pos_size[row + sx0..row + sx1].fill((0, 0, 0, 0));
+    clear_scu_region(pic, px0, py0, px1 - px0, py1 - py0);
+}
+
+/// Compact per-LCU export buffer (only one `[x0..x1, y0..y1]` LCU rectangle of Y/U/V
+/// pixels + Hot/Cold 4x4 SCU slices) for zero-`unsafe` lossless LCU-row wavefront (`Row-MT`).
+#[derive(Default)]
+struct CompactLcuExport {
+    x0: usize,
+    y0: usize,
+    pw: usize,
+    ph: usize,
+    y_buf: Vec<Pel>,
+    u_buf: Vec<Pel>,
+    v_buf: Vec<Pel>,
+    scu_hot: Vec<ScuHot>,
+    scu_cu_id: Vec<u32>,
+    scu_bv: Vec<Mv>,
+    scu_affine_pos: Vec<(u16, u16)>,
+}
+
+/// Extract reconstructed Y/U/V pixels and 4x4 SCU metadata for ONLY one LCU rectangle
+/// `[x0..min(x0+lcu_size, coded_w), y0..min(y0+lcu_size, coded_h)]`.
+fn extract_compact_lcu(
+    src: &Avs3Pic,
+    x0: usize,
+    y0: usize,
+    lcu_size: usize,
+    out: &mut CompactLcuExport,
+) {
+    let x1 = (x0 + lcu_size).min(src.coded_w);
+    let y1 = (y0 + lcu_size).min(src.coded_h);
+    let pw = x1 - x0;
+    let ph = y1 - y0;
+
+    out.x0 = x0;
+    out.y0 = y0;
+    out.pw = pw;
+    out.ph = ph;
+
+    out.y_buf.resize(pw * ph, 0);
+    for j in 0..ph {
+        let s0 = src.y_offset(x0 as isize, (y0 + j) as isize);
+        let d0 = j * pw;
+        out.y_buf[d0..d0 + pw].copy_from_slice(&src.y_buf[s0..s0 + pw]);
     }
+
+    let cx0 = x0 >> 1;
+    let cy0 = y0 >> 1;
+    let cw = pw >> 1;
+    let ch = ph >> 1;
+    out.u_buf.resize(cw * ch, 0);
+    out.v_buf.resize(cw * ch, 0);
+    for j in 0..ch {
+        let s0 = src.c_offset(cx0 as isize, (cy0 + j) as isize);
+        let d0 = j * cw;
+        out.u_buf[d0..d0 + cw].copy_from_slice(&src.u_buf[s0..s0 + cw]);
+        out.v_buf[d0..d0 + cw].copy_from_slice(&src.v_buf[s0..s0 + cw]);
+    }
+
+    let sx0 = x0 >> 2;
+    let sy0 = y0 >> 2;
+    let sw = pw >> 2;
+    let sh = ph >> 2;
+    let n_scu = sw * sh;
+    out.scu_hot.resize(n_scu, ScuHot::EMPTY);
+    out.scu_cu_id.resize(n_scu, 0);
+
+    for j in 0..sh {
+        let row_s = (sy0 + j) * src.scu_w + sx0;
+        let row_d = j * sw;
+        out.scu_hot[row_d..row_d + sw].copy_from_slice(&src.scu_hot[row_s..row_s + sw]);
+        out.scu_cu_id[row_d..row_d + sw].copy_from_slice(&src.scu_cu_id[row_s..row_s + sw]);
+    }
+    if src.scu_bv.is_empty() {
+        out.scu_bv.clear();
+    } else {
+        out.scu_bv.resize(n_scu, Mv::ZERO);
+        for j in 0..sh {
+            let row_s = (sy0 + j) * src.scu_w + sx0;
+            let row_d = j * sw;
+            out.scu_bv[row_d..row_d + sw].copy_from_slice(&src.scu_bv[row_s..row_s + sw]);
+        }
+    }
+    if src.scu_affine_pos.is_empty() {
+        out.scu_affine_pos.clear();
+    } else {
+        out.scu_affine_pos.resize(n_scu, (0, 0));
+        for j in 0..sh {
+            let row_s = (sy0 + j) * src.scu_w + sx0;
+            let row_d = j * sw;
+            out.scu_affine_pos[row_d..row_d + sw]
+                .copy_from_slice(&src.scu_affine_pos[row_s..row_s + sw]);
+        }
+    }
+}
+
+/// Merge one `CompactLcuExport` into a worker or master `Avs3Pic` (also syncing `y_buf_u8` on 8-bit).
+fn merge_compact_lcu(dst: &mut Avs3Pic, src: &CompactLcuExport) {
+    let x0 = src.x0;
+    let y0 = src.y0;
+    let pw = src.pw;
+    let ph = src.ph;
+
+    let sync_u8 = dst.bit_depth == 8 && dst.y_buf_u8.len() == dst.y_buf.len();
+    for j in 0..ph {
+        let s0 = j * pw;
+        let d0 = dst.y_offset(x0 as isize, (y0 + j) as isize);
+        let s_row = &src.y_buf[s0..s0 + pw];
+        dst.y_buf[d0..d0 + pw].copy_from_slice(s_row);
+        if sync_u8 {
+            let d_u8 = &mut dst.y_buf_u8[d0..d0 + pw];
+            for i in 0..pw {
+                d_u8[i] = s_row[i] as u8;
+            }
+        }
+    }
+
+    let cx0 = x0 >> 1;
+    let cy0 = y0 >> 1;
+    let cw = pw >> 1;
+    let ch = ph >> 1;
+    for j in 0..ch {
+        let s0 = j * cw;
+        let d0 = dst.c_offset(cx0 as isize, (cy0 + j) as isize);
+        dst.u_buf[d0..d0 + cw].copy_from_slice(&src.u_buf[s0..s0 + cw]);
+        dst.v_buf[d0..d0 + cw].copy_from_slice(&src.v_buf[s0..s0 + cw]);
+    }
+
+    let sx0 = x0 >> 2;
+    let sy0 = y0 >> 2;
+    let sw = pw >> 2;
+    let sh = ph >> 2;
+    let scu_w = dst.scu_w;
+    for j in 0..sh {
+        let row_s = j * sw;
+        let row_d = (sy0 + j) * scu_w + sx0;
+        dst.scu_hot[row_d..row_d + sw].copy_from_slice(&src.scu_hot[row_s..row_s + sw]);
+        dst.scu_cu_id[row_d..row_d + sw].copy_from_slice(&src.scu_cu_id[row_s..row_s + sw]);
+    }
+    if !src.scu_bv.is_empty() {
+        let dst_bv = dst.ensure_scu_bv();
+        for j in 0..sh {
+            let row_s = j * sw;
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst_bv[row_d..row_d + sw].copy_from_slice(&src.scu_bv[row_s..row_s + sw]);
+        }
+    } else if !dst.scu_bv.is_empty() {
+        for j in 0..sh {
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst.scu_bv[row_d..row_d + sw].fill(Mv::ZERO);
+        }
+    }
+    if !src.scu_affine_pos.is_empty() {
+        let dst_aff = dst.ensure_scu_affine_pos();
+        for j in 0..sh {
+            let row_s = j * sw;
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst_aff[row_d..row_d + sw].copy_from_slice(&src.scu_affine_pos[row_s..row_s + sw]);
+        }
+    } else if !dst.scu_affine_pos.is_empty() {
+        for j in 0..sh {
+            let row_d = (sy0 + j) * scu_w + sx0;
+            dst.scu_affine_pos[row_d..row_d + sw].fill((0, 0));
+        }
+    }
+}
+
+/// Clear ONLY `coded_flag` inside one LCU rectangle `[x0..x1, y0..y1]` before causal
+/// `replay_tree_node_cabac_only` emission on a committed LCU.
+#[inline]
+fn clear_lcu_coded_flag(pic: &mut Avs3Pic, x0: usize, y0: usize, lcu_size: usize) {
+    let x1 = (x0 + lcu_size).min(pic.coded_w);
+    let y1 = (y0 + lcu_size).min(pic.coded_h);
+    let sx0 = x0 >> 2;
+    let sy0 = y0 >> 2;
+    let sx1 = x1 >> 2;
+    let sy1 = y1 >> 2;
+    let scu_w = pic.scu_w;
+    for sy in sy0..sy1 {
+        let row = sy * scu_w;
+        for h in &mut pic.scu_hot[row + sx0..row + sx1] {
+            h.set_coded(false);
+        }
+    }
+}
+
+/// Clear all 6 vectors of a `PatchPlanBuf` while preserving heap capacities.
+#[inline]
+fn clear_patch_plan_buf(pb: &mut PatchPlanBuf) {
+    pb.recs.clear();
+    pb.lcu_ranges.clear();
+    pb.isc_parts.clear();
+    pb.evs_cus.clear();
+    pb.cu_logs.clear();
+    pb.coeffs.clear();
+}
+
+/// Append one LCU-row `PatchPlanBuf` onto a full-patch `PatchPlanBuf` with exact offset fixups
+/// for `lcu_ranges`, `coeffs`, `isc_parts`, and `evs_cus`.
+fn append_patch_plan_buf(dst: &mut PatchPlanBuf, src: &mut PatchPlanBuf) {
+    let rec_base = dst.recs.len();
+    let cu_base = dst.cu_logs.len();
+    let isc_base = dst.isc_parts.len() as u32;
+    let evs_base = dst.evs_cus.len() as u32;
+    let coeff_base = dst.coeffs.len() as u32;
+
+    dst.recs.extend_from_slice(&src.recs);
+    dst.lcu_ranges.reserve(src.lcu_ranges.len());
+    for &(rs, cs) in &src.lcu_ranges {
+        dst.lcu_ranges.push((rs + rec_base, cs + cu_base));
+    }
+    dst.isc_parts.extend_from_slice(&src.isc_parts);
+    dst.evs_cus.extend(src.evs_cus.drain(..));
+    dst.coeffs.extend_from_slice(&src.coeffs);
+
+    dst.cu_logs.reserve(src.cu_logs.len());
+    for mut log in src.cu_logs.iter().copied() {
+        if log.coeff_y_len > 0 {
+            log.coeff_y_off += coeff_base;
+        }
+        if log.coeff_u_len > 0 {
+            log.coeff_u_off += coeff_base;
+        }
+        if log.coeff_v_len > 0 {
+            log.coeff_v_off += coeff_base;
+        }
+        if log.cu.pred_mode == PredMode::Isc {
+            if log.cu.isc_subtype_flag == 1 {
+                log.cu.isc_parts_start += evs_base;
+            } else {
+                log.cu.isc_parts_start += isc_base;
+            }
+        }
+        dst.cu_logs.push(log);
+    }
+}
+
+/// Normative single-patch Row-MT AE-sync activation gate (shared by 1T, Row-MT NT, and FPP).
+#[inline]
+fn is_row_mt_ae_sync(
+    cfg: &Avs3Cfg,
+    params: PresetParams,
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    num_patches: usize,
+    two_stage_lf: bool,
+) -> bool {
+    let use_single_pass = params.single_pass_commit && !two_stage_lf;
+    let lcu_size = sqh.lcu_size;
+    cfg.row_mt
+        && num_patches == 1
+        && !use_single_pass
+        && pht.lcu_h >= 2
+        && (ph.cu_delta_qp_flag == 0 || lcu_size * lcu_size >= ph.cu_qp_group_area)
+}
+
+/// Compute `(lag_cols, sync_col, sync_rows)` dependency span for lossless LCU-row wavefront.
+#[inline]
+fn row_mt_dep_span(
+    ph: &Avs3PicHdr,
+    pht: &Avs3PatchHdr,
+    params: PresetParams,
+    lcu_size: usize,
+) -> (usize, usize, usize) {
+    let lag_cols = if ph.picture_ibc_enable_flag != 0 {
+        ((params.ibc_search_range + lcu_size - 1) / lcu_size).max(1) + 1
+    } else {
+        2
+    };
+    let sync_col = (lag_cols - 1).min(pht.lcu_w.saturating_sub(1));
+    let sync_rows = if ph.picture_ibc_enable_flag != 0 {
+        ((params.ibc_search_range + lcu_size - 1) / lcu_size).max(1)
+    } else {
+        1
+    };
+    (lag_cols, sync_col, sync_rows)
 }
 
 #[derive(Clone, Copy)]
@@ -12172,6 +13137,14 @@ fn encode_single_patch(
     rc: &RateControl,
     cutree_qp_map: Option<&[i8]>,
     cutree_bw: usize,
+    vaq_qp_map: Option<&[i8]>,
+    vaq_bw: usize,
+    orig_ac_prefix: Option<&[u64]>,
+    orig_ac_pw: usize,
+    psy_rd_scale: f64,
+    psy_rdoq: f64,
+    chroma_wt_cb: f64,
+    chroma_wt_cr: f64,
     bs: &mut Bitstream,
     ae_real: &mut MaecEncoder,
     ae_rdo: &mut MaecEncoder,
@@ -12180,19 +13153,16 @@ fn encode_single_patch(
     scratch: &mut EncScratch,
     rec_pic: &mut Avs3Pic,
     mut save_plan: Option<&mut PatchPlanBuf>,
+    row_mt_ae_sync: bool,
 ) {
     let lcu_size = sqh.lcu_size;
     let emit_bs = save_plan.is_none();
     let use_single_pass = params.single_pass_commit && emit_bs;
+    let row_mt_sync = row_mt_ae_sync && !use_single_pass && pht.lcu_h >= 2;
     if emit_bs {
         write_patch_hdr(bs, sqh, ph, pht);
     } else if let Some(pb) = save_plan.as_deref_mut() {
-        pb.recs.clear();
-        pb.lcu_ranges.clear();
-        pb.isc_parts.clear();
-        pb.evs_cus.clear();
-        pb.cu_logs.clear();
-        pb.coeffs.clear();
+        clear_patch_plan_buf(pb);
     }
     if rec_pic.bit_depth == 8 && rec_pic.y_buf_u8.len() == rec_pic.y_buf.len() {
         rec_pic.y_u8_valid = true;
@@ -12210,8 +13180,14 @@ fn encode_single_patch(
     let total_lcus = pht.lcu_w * pht.lcu_h;
     let pic_total_lcus = (sqh.pic_width_in_lcu * sqh.pic_height_in_lcu).max(1);
     let patch_area_frac = (total_lcus as f64) / (pic_total_lcus as f64);
+    let row_area_frac = patch_area_frac / (pht.lcu_h.max(1) as f64);
     let mut lcu_done = 0usize;
     let mut patch_bits_est = 0u64;
+
+    let (_lag_cols, sync_col, _sync_rows) = row_mt_dep_span(ph, pht, params, lcu_size);
+    let mut prev_row_snap = MaecRdoState::default();
+    let mut cur_row_snap = MaecRdoState::default();
+    let mut lcu_plan = PatchPlanBuf::default();
 
     let mut fw = FrameWork {
         sqh,
@@ -12231,19 +13207,40 @@ fn encode_single_patch(
         rc_lcu_qp_off: 0,
         cutree_qp_map,
         cutree_bw,
+        vaq_qp_map,
+        vaq_bw,
+        orig_ac_prefix,
+        orig_ac_pw,
+        psy_rd_scale,
+        psy_rdoq,
+        chroma_wt_cb,
+        chroma_wt_cr,
         lcu_x0: 0,
         lcu_y0: 0,
     };
 
-    for ly in pht.lcu_y..(pht.lcu_y + pht.lcu_h) {
+    for ry in 0..pht.lcu_h {
+        let ly = pht.lcu_y + ry;
         /* Section 9.4 Step 1: Reset Inter-HMVP and Intra-HMVP at start of every LCU row in patch */
         state.hmvp.reset(sqh.num_of_hmvp_cand as usize);
         state.intra_hmvp.reset(sqh.num_of_intra_hmvp_cand as usize);
         if ph.picture_isc_os_enable_flag != 0 {
             scratch.isc_search.reset_lcu_row();
         }
+        let mut row_bits_est = 0u64;
+        if row_mt_sync {
+            if ry == 0 {
+                ae_rdo.reset_rdo(ph.pic_type);
+            } else {
+                ae_rdo.load_rdo(&prev_row_snap);
+            }
+            state.cudqp = CudqpState::default();
+            state.next_cu_id = ((patch_id as u32) << 24) | ((ry as u32) << 16);
+            state.last_luma_cu_qp = pht.patch_qp as i32;
+        }
 
-        for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
+        for cx in 0..pht.lcu_w {
+            let lx = pht.lcu_x + cx;
             let x0 = lx * lcu_size;
             let y0 = ly * lcu_size;
             fw.lcu_x0 = x0;
@@ -12277,15 +13274,168 @@ fn encode_single_patch(
                 }
             }
 
-            /* Deterministic patch-local CBR QP nudge when CUDQP is active */
+            /* Deterministic patch-local (or row-local under Row-MT) CBR QP nudge when CUDQP is active */
             fw.rc_lcu_qp_off = if rc.enabled && ph.cu_delta_qp_flag != 0 {
-                rc.patch_row_qp_offset(patch_area_frac, lcu_done, total_lcus, patch_bits_est)
+                if row_mt_sync {
+                    rc.patch_row_qp_offset(row_area_frac, cx, pht.lcu_w, row_bits_est)
+                } else {
+                    rc.patch_row_qp_offset(patch_area_frac, lcu_done, total_lcus, patch_bits_est)
+                }
             } else {
                 0
             };
 
             lcu_done += 1;
             let is_last_lcu = lcu_done == total_lcus;
+
+            if row_mt_sync {
+                /* Lossless Row-MT AE-sync protocol (0B identical to encode_single_patch_row_mt):
+                 * Both Phase 1 & Phase 2 use `ae_rdo` (snapshotted at `cx == sync_col`), and
+                 * direct `!two_stage_lf` emission replays logged CUs/coeffs via CABAC-only `ae_real`. */
+                let mut st_lcu = MaecRdoState::default();
+                ae_rdo.save_rdo(&mut st_lcu);
+                let b_lcu_start = ae_rdo.bits_q8();
+                let state_lcu = state.clone();
+
+                /* Phase 1: RDO partition + mode search */
+                arena.cur_plan_len = 0;
+                arena.isc_pool.clear();
+                search_tree_node(
+                    &fw,
+                    ae_rdo,
+                    state,
+                    arena,
+                    scratch,
+                    rec_pic,
+                    x0,
+                    y0,
+                    lcu_size,
+                    lcu_size,
+                    0,
+                    true,
+                    TreeComp::LumaChroma,
+                    ConsPred::None,
+                    1e30_f64,
+                    0,
+                    SplitMode::None,
+                );
+                row_bits_est += (ae_rdo.bits_q8().saturating_sub(b_lcu_start) >> 8) as u64;
+
+                /* Phase 2: Deterministic commit with `ae_rdo` (matching Row-MT worker RDOQ context!) */
+                *state = state_lcu;
+                clear_scu_region(rec_pic, x0, y0, lcu_size, lcu_size);
+                ae_rdo.load_rdo(&st_lcu);
+
+                if let Some(pb) = save_plan.as_deref_mut() {
+                    let rec_start = pb.recs.len();
+                    let cu_log_start = pb.cu_logs.len();
+                    pb.recs.extend_from_slice(&arena.cur_plan[..arena.cur_plan_len]);
+                    pb.lcu_ranges.push((rec_start, cu_log_start));
+
+                    let mut cursor = 0usize;
+                    replay_tree_node(
+                        &fw,
+                        ae_rdo,
+                        state,
+                        scratch,
+                        rec_pic,
+                        x0,
+                        y0,
+                        lcu_size,
+                        lcu_size,
+                        0,
+                        true,
+                        TreeComp::LumaChroma,
+                        ConsPred::None,
+                        &arena.cur_plan,
+                        &arena.isc_pool,
+                        &mut cursor,
+                        Some(pb),
+                    );
+                } else {
+                    let cu_id_before = state.next_cu_id;
+                    let cudqp_before = state.cudqp;
+                    clear_patch_plan_buf(&mut lcu_plan);
+                    lcu_plan
+                        .recs
+                        .extend_from_slice(&arena.cur_plan[..arena.cur_plan_len]);
+
+                    let mut cursor = 0usize;
+                    replay_tree_node(
+                        &fw,
+                        ae_rdo,
+                        state,
+                        scratch,
+                        rec_pic,
+                        x0,
+                        y0,
+                        lcu_size,
+                        lcu_size,
+                        0,
+                        true,
+                        TreeComp::LumaChroma,
+                        ConsPred::None,
+                        &arena.cur_plan,
+                        &arena.isc_pool,
+                        &mut cursor,
+                        Some(&mut lcu_plan),
+                    );
+
+                    /* Emit exact logged CUs/coeffs to real sequential `ae_real` */
+                    let cu_id_after = state.next_cu_id;
+                    let cudqp_after = state.cudqp;
+                    state.next_cu_id = cu_id_before;
+                    state.cudqp = cudqp_before;
+                    clear_lcu_coded_flag(rec_pic, x0, y0, lcu_size);
+
+                    cabac_encode_lcu_hdr(
+                        ae_real,
+                        sqh,
+                        ph,
+                        Some(pht),
+                        0,
+                        Some(&mut prev_delta_qp),
+                        None,
+                        None,
+                        None,
+                    );
+                    let mut rec_cursor = 0usize;
+                    let mut cu_cursor = 0usize;
+                    replay_tree_node_cabac_only(
+                        sqh,
+                        ph,
+                        pht,
+                        patch_id,
+                        ae_real,
+                        state,
+                        rec_pic,
+                        x0,
+                        y0,
+                        lcu_size,
+                        lcu_size,
+                        0,
+                        true,
+                        TreeComp::LumaChroma,
+                        ConsPred::None,
+                        &lcu_plan,
+                        &mut rec_cursor,
+                        &mut cu_cursor,
+                    );
+                    cabac_encode_lcu_end(ae_real, is_last_lcu);
+                    debug_assert_eq!(state.next_cu_id, cu_id_after);
+                    debug_assert_eq!(state.cudqp, cudqp_after);
+                }
+
+                if ph.picture_isc_os_enable_flag != 0 {
+                    let iw = lcu_size.min(rec_pic.coded_w.saturating_sub(x0));
+                    let ih = lcu_size.min(rec_pic.coded_h.saturating_sub(y0));
+                    scratch.isc_search.index_cu(rec_pic, x0, y0, iw, ih);
+                }
+                if cx == sync_col {
+                    ae_rdo.save_rdo(&mut cur_row_snap);
+                }
+                continue;
+            }
 
             /* LCU header */
             cabac_encode_lcu_hdr(
@@ -12390,6 +13540,9 @@ fn encode_single_patch(
 
             cabac_encode_lcu_end(ae_real, is_last_lcu);
         }
+        if row_mt_sync {
+            prev_row_snap = cur_row_snap;
+        }
     }
 
     if emit_bs {
@@ -12414,6 +13567,7 @@ fn replay_single_patch_with_lf(
     ae_real: &mut MaecEncoder,
     state: &mut TreeState,
     replay_pic: &mut Avs3Pic,
+    row_mt_ae_sync: bool,
 ) {
     let lcu_size = sqh.lcu_size;
     write_patch_hdr(bs, sqh, ph, pht);
@@ -12426,8 +13580,14 @@ fn replay_single_patch_with_lf(
     let total_lcus = pht.lcu_w * pht.lcu_h;
     let mut lcu_done = 0usize;
 
-    for ly in pht.lcu_y..(pht.lcu_y + pht.lcu_h) {
-        for lx in pht.lcu_x..(pht.lcu_x + pht.lcu_w) {
+    for ry in 0..pht.lcu_h {
+        let ly = pht.lcu_y + ry;
+        if row_mt_ae_sync {
+            state.cudqp = CudqpState::default();
+            state.next_cu_id = ((patch_id as u32) << 24) | ((ry as u32) << 16);
+        }
+        for cx in 0..pht.lcu_w {
+            let lx = pht.lcu_x + cx;
             let x0 = lx * lcu_size;
             let y0 = ly * lcu_size;
             let lcu_idx = ly * sqh.pic_width_in_lcu + lx;
@@ -12501,7 +13661,515 @@ fn need_hpel_for_pic(
     true
 }
 
+/// Pure-`u64` deterministic saturation-adaptive per-frame chroma QP delta derivation (`[-16, 16]`).
+/// Independently evaluates Cb and Cr active display planes (`width/2 x height/2`) via
+/// `score = 0.65 * sat + 0.35 * std` normalized to 8-bit scale, lowering chroma QP on saturated
+/// planes and slightly raising chroma QP on monochrome/neutral planes.
+fn compute_adaptive_chroma_qp_deltas(
+    orig_pic: &Avs3Pic,
+    bit_depth: i32,
+    base_cb: i32,
+    base_cr: i32,
+) -> (i8, i8) {
+    let cw = orig_pic.width >> 1;
+    let ch = orig_pic.height >> 1;
+    let n = (cw * ch) as u64;
+    if n == 0 {
+        return (clip3(-16, 16, base_cb) as i8, clip3(-16, 16, base_cr) as i8);
+    }
+    let mid = 1u64 << (bit_depth - 1);
+    let bd_shift = (bit_depth - 8).max(0) as u32;
+    let scale1 = (1u64 << bd_shift) as f64;
+    let scale2 = (1u64 << (2 * bd_shift)) as f64;
+    let nf = n as f64;
+
+    let plane_adapt = |buf: &[Pel]| -> i32 {
+        let mut sum_abs_dev = 0u64;
+        let mut sum = 0u64;
+        let mut sum_sq = 0u64;
+        for y in 0..ch {
+            let off = orig_pic.c_origin + y * orig_pic.stride_c;
+            let row = &buf[off..off + cw];
+            for &p in row {
+                let v = p as u64;
+                sum_abs_dev += v.abs_diff(mid);
+                sum += v;
+                sum_sq += v * v;
+            }
+        }
+        let sat = ((sum_abs_dev as f64) / nf) / scale1;
+        let mean = (sum as f64) / nf;
+        let var = ((sum_sq as f64) / nf - mean * mean).max(0.0);
+        let std = (var / scale2).sqrt();
+        let score = 0.65 * sat + 0.35 * std;
+        if score < 4.0 {
+            2
+        } else if score < 10.0 {
+            1
+        } else if score < 22.0 {
+            0
+        } else if score < 36.0 {
+            -1
+        } else if score < 52.0 {
+            -2
+        } else if score < 72.0 {
+            -3
+        } else {
+            -4
+        }
+    };
+
+    let adapt_cb = plane_adapt(&orig_pic.u_buf);
+    let adapt_cr = plane_adapt(&orig_pic.v_buf);
+    (
+        clip3(-16, 16, base_cb + adapt_cb) as i8,
+        clip3(-16, 16, base_cr + adapt_cr) as i8,
+    )
+}
+
 impl EncCore {
+    /// Zero-`unsafe`, deadlock-free, 0B `1T == NT` lossless single-patch LCU-row wavefront
+    /// (`Row-MT`) over `Avs3ThreadPool::parallel_for_with_scratch`.
+    /// When `save_plan == false` (`!two_stage_lf`), emits exact patch CABAC bitstream into `self.bs`;
+    /// when `save_plan == true` (`two_stage_lf`), concatenates per-row `PatchPlanBuf`s into
+    /// `self.st_patch_plans[0]` for seamless Stage 2 parallel LF + Stage 3 CABAC replay.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_single_patch_row_mt(
+        &mut self,
+        ph_arc: &Arc<Avs3PicHdr>,
+        pht: &Avs3PatchHdr,
+        orig_pic: &Arc<Avs3Pic>,
+        lambda_sse: f64,
+        lambda_sad: f64,
+        rdoq_mode: RdoqMode,
+        pir_refresh_col: Option<usize>,
+        cutree_qp_map: Option<&Arc<Vec<i8>>>,
+        cutree_bw: usize,
+        vaq_qp_map: Option<&Arc<Vec<i8>>>,
+        vaq_bw: usize,
+        orig_ac_prefix: Option<&Arc<Vec<u64>>>,
+        orig_ac_pw: usize,
+        psy_rd_scale: f64,
+        psy_rdoq: f64,
+        chroma_wt_cb: f64,
+        chroma_wt_cr: f64,
+        rec_arc: &mut Arc<Avs3Pic>,
+        save_plan: bool,
+    ) {
+        let lcu_size = self.sqh.lcu_size;
+        let lcu_w = pht.lcu_w;
+        let lcu_h = pht.lcu_h;
+        let total_lcus = lcu_w * lcu_h;
+        let patch_id = 0u16;
+        let (lag_cols, sync_col, sync_rows) = row_mt_dep_span(ph_arc, pht, self.params, lcu_size);
+
+        let pic_total_lcus = (self.sqh.pic_width_in_lcu * self.sqh.pic_height_in_lcu).max(1);
+        let patch_area_frac = (total_lcus as f64) / (pic_total_lcus as f64);
+        let row_area_frac = patch_area_frac / (lcu_h.max(1) as f64);
+
+        {
+            let exps = Arc::get_mut(&mut self.lcu_exports).expect("unique lcu_exports");
+            while exps.len() < total_lcus {
+                exps.push(RwLock::new(CompactLcuExport::default()));
+            }
+            let rps = Arc::get_mut(&mut self.row_plans).expect("unique row_plans");
+            while rps.len() < lcu_h {
+                rps.push(Mutex::new(PatchPlanBuf::default()));
+            }
+            let snaps = Arc::get_mut(&mut self.row_ae_snaps).expect("unique row_ae_snaps");
+            while snaps.len() < lcu_h {
+                snaps.push(Mutex::new(MaecRdoState::default()));
+            }
+        }
+
+        let next_row = Arc::new(AtomicUsize::new(0));
+        let row_done_cols = Arc::new(
+            (0..lcu_h)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<_>>(),
+        );
+        let row_notify = Arc::new(
+            (0..lcu_h)
+                .map(|_| (Mutex::new(0usize), Condvar::new()))
+                .collect::<Vec<_>>(),
+        );
+        let pht_arc = Arc::new(pht.clone());
+
+        let sqh_c = Arc::clone(&self.sqh);
+        let dpb_c = Arc::clone(&self.dpb);
+        let ph_c = Arc::clone(ph_arc);
+        let pht_c = Arc::clone(&pht_arc);
+        let orig_c = Arc::clone(orig_pic);
+        let rc_c = Arc::clone(&self.rc);
+        let ct_c = cutree_qp_map.map(Arc::clone);
+        let vaq_c = vaq_qp_map.map(Arc::clone);
+        let ac_c = orig_ac_prefix.map(Arc::clone);
+        let lcu_exports_c = Arc::clone(&self.lcu_exports);
+        let row_plans_c = Arc::clone(&self.row_plans);
+        let row_ae_snaps_c = Arc::clone(&self.row_ae_snaps);
+        let next_row_c = Arc::clone(&next_row);
+        let row_done_cols_c = Arc::clone(&row_done_cols);
+        let row_notify_c = Arc::clone(&row_notify);
+        let params = self.params;
+        let is_placebo = self.is_placebo;
+
+        let num_workers = self.eff_threads.min(lcu_h);
+        self.pool.as_ref().unwrap().parallel_for_with_scratch(
+            &mut self.main_ws,
+            num_workers,
+            move |ws, _worker_slot| {
+                let mut claimed_any = false;
+                let mut local_synced_cols: Vec<usize> = Vec::new();
+
+                loop {
+                    let ry = next_row_c.fetch_add(1, Ordering::Relaxed);
+                    if ry >= lcu_h {
+                        break;
+                    }
+                    if !claimed_any {
+                        claimed_any = true;
+                        local_synced_cols.resize(lcu_h, 0);
+                        ws.init_rec_pic(&sqh_c);
+                        let ws_rec = ws.rec_pic.as_mut().unwrap();
+                        ws_rec.doi = ph_c.doi;
+                        ws_rec.doi_mod = ph_c.decode_order_index as i32;
+                        ws_rec.poi = ph_c.poi;
+                        ws_rec.temporal_id = ph_c.temporal_id;
+                        ws_rec.pic_type = ph_c.pic_type;
+                        ws_rec.qp = ph_c.picture_qp as i32;
+                        ws_rec.cu_delta_qp_flag = ph_c.cu_delta_qp_flag;
+                        if ws_rec.bit_depth == 8 && ws_rec.y_buf_u8.len() == ws_rec.y_buf.len() {
+                            ws_rec.y_u8_valid = true;
+                        }
+                    }
+
+                    let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    clear_patch_plan_buf(&mut ws.plan_buf);
+
+                    /* Row-start resets (exact match to sequential encode_single_patch) */
+                    ws.state.hmvp.reset(sqh_c.num_of_hmvp_cand as usize);
+                    ws.state
+                        .intra_hmvp
+                        .reset(sqh_c.num_of_intra_hmvp_cand as usize);
+                    if ph_c.picture_isc_os_enable_flag != 0 {
+                        ws.scratch.isc_search.reset_lcu_row();
+                    }
+                    ws.state.cudqp = CudqpState::default();
+                    ws.state.next_cu_id = ((patch_id as u32) << 24) | ((ry as u32) << 16);
+                    ws.state.last_luma_cu_qp = pht_c.patch_qp as i32;
+                    let mut row_bits_est = 0u64;
+
+                    if ry == 0 {
+                        ws.ae_rdo.reset_rdo(ph_c.pic_type);
+                    }
+
+                    let mut fw = FrameWork {
+                        sqh: &sqh_c,
+                        dpb: &dpb_c,
+                        ph: &ph_c,
+                        pht: &pht_c,
+                        orig_pic: &orig_c,
+                        patch_id,
+                        lambda_sse,
+                        lambda_sad,
+                        params,
+                        rdoq_enable: rdoq_mode.is_enabled(),
+                        rdoq_mode,
+                        is_placebo,
+                        pir_force_intra: false,
+                        pir_max_ref_x: None,
+                        rc_lcu_qp_off: 0,
+                        cutree_qp_map: ct_c.as_deref().map(|v| v.as_slice()),
+                        cutree_bw,
+                        vaq_qp_map: vaq_c.as_deref().map(|v| v.as_slice()),
+                        vaq_bw,
+                        orig_ac_prefix: ac_c.as_deref().map(|v| v.as_slice()),
+                        orig_ac_pw,
+                        psy_rd_scale,
+                        psy_rdoq,
+                        chroma_wt_cb,
+                        chroma_wt_cr,
+                        lcu_x0: 0,
+                        lcu_y0: 0,
+                    };
+
+                    let ly = pht_c.lcu_y + ry;
+                    for cx in 0..lcu_w {
+                        if ry > 0 {
+                            let need_prev = (cx + lag_cols).min(lcu_w);
+                            if row_done_cols_c[ry - 1].load(Ordering::Acquire) < need_prev {
+                                let (ref lock, ref cvar) = row_notify_c[ry - 1];
+                                let mut g = lock.lock().unwrap();
+                                while *g < need_prev {
+                                    g = cvar.wait(g).unwrap();
+                                }
+                                let _ = row_done_cols_c[ry - 1].load(Ordering::Acquire);
+                            }
+                            if cx == 0 {
+                                let snap = row_ae_snaps_c[ry - 1].lock().unwrap();
+                                ws.ae_rdo.load_rdo(&snap);
+                            }
+                            for r in ry.saturating_sub(sync_rows)..ry {
+                                let avail = row_done_cols_c[r].load(Ordering::Acquire);
+                                if local_synced_cols[r] < avail {
+                                    for c in local_synced_cols[r]..avail {
+                                        let exp = lcu_exports_c[r * lcu_w + c].read().unwrap();
+                                        merge_compact_lcu(ws_rec, &exp);
+                                    }
+                                    local_synced_cols[r] = avail;
+                                }
+                            }
+                        }
+
+                        let lx = pht_c.lcu_x + cx;
+                        let x0 = lx * lcu_size;
+                        let y0 = ly * lcu_size;
+                        fw.lcu_x0 = x0;
+                        fw.lcu_y0 = y0;
+                        if fw.params.cu_cache_enable {
+                            ws.scratch.lcu_cache.reset();
+                        }
+                        if ph_c.picture_isc_evs_ubvs_enable_flag != 0 {
+                            ws.scratch.evs_pool.clear();
+                            isc_evs_on_lcu_start(
+                                &mut ws.state.isc_evs_row,
+                                ws_rec,
+                                x0,
+                                y0,
+                                lcu_size,
+                                pht_c.lcu_x * lcu_size,
+                            );
+                        }
+
+                        if let Some(ref_col) = pir_refresh_col {
+                            if lx == ref_col {
+                                fw.pir_force_intra = true;
+                                fw.pir_max_ref_x = None;
+                            } else if lx < ref_col {
+                                fw.pir_force_intra = false;
+                                fw.pir_max_ref_x = Some((ref_col * lcu_size) as i32);
+                            } else {
+                                fw.pir_force_intra = false;
+                                fw.pir_max_ref_x = None;
+                            }
+                        }
+
+                        fw.rc_lcu_qp_off = if rc_c.enabled && ph_c.cu_delta_qp_flag != 0 {
+                            rc_c.patch_row_qp_offset(row_area_frac, cx, lcu_w, row_bits_est)
+                        } else {
+                            0
+                        };
+
+                        /* Snapshot LCU-start `ae_rdo` + `state` */
+                        let mut st_lcu = MaecRdoState::default();
+                        ws.ae_rdo.save_rdo(&mut st_lcu);
+                        let b_lcu_start = ws.ae_rdo.bits_q8();
+                        let state_lcu = ws.state.clone();
+
+                        /* Phase 1: RDO partition + mode search */
+                        ws.arena.cur_plan_len = 0;
+                        ws.arena.isc_pool.clear();
+                        search_tree_node(
+                            &fw,
+                            &mut ws.ae_rdo,
+                            &mut ws.state,
+                            &mut ws.arena,
+                            &mut ws.scratch,
+                            ws_rec,
+                            x0,
+                            y0,
+                            lcu_size,
+                            lcu_size,
+                            0,
+                            true,
+                            TreeComp::LumaChroma,
+                            ConsPred::None,
+                            1e30_f64,
+                            0,
+                            SplitMode::None,
+                        );
+                        row_bits_est +=
+                            (ws.ae_rdo.bits_q8().saturating_sub(b_lcu_start) >> 8) as u64;
+
+                        /* Phase 2: Deterministic commit with `ae_rdo` + log finalized CUs/coeffs */
+                        ws.state = state_lcu;
+                        clear_scu_region(ws_rec, x0, y0, lcu_size, lcu_size);
+                        ws.ae_rdo.load_rdo(&st_lcu);
+
+                        let rec_start = ws.plan_buf.recs.len();
+                        let cu_log_start = ws.plan_buf.cu_logs.len();
+                        ws.plan_buf
+                            .recs
+                            .extend_from_slice(&ws.arena.cur_plan[..ws.arena.cur_plan_len]);
+                        ws.plan_buf.lcu_ranges.push((rec_start, cu_log_start));
+
+                        let mut cursor = 0usize;
+                        replay_tree_node(
+                            &fw,
+                            &mut ws.ae_rdo,
+                            &mut ws.state,
+                            &mut ws.scratch,
+                            ws_rec,
+                            x0,
+                            y0,
+                            lcu_size,
+                            lcu_size,
+                            0,
+                            true,
+                            TreeComp::LumaChroma,
+                            ConsPred::None,
+                            &ws.arena.cur_plan,
+                            &ws.arena.isc_pool,
+                            &mut cursor,
+                            Some(&mut ws.plan_buf),
+                        );
+
+                        if ph_c.picture_isc_os_enable_flag != 0 {
+                            let iw = lcu_size.min(ws_rec.coded_w.saturating_sub(x0));
+                            let ih = lcu_size.min(ws_rec.coded_h.saturating_sub(y0));
+                            ws.scratch.isc_search.index_cu(ws_rec, x0, y0, iw, ih);
+                        }
+
+                        /* Publish CompactLcuExport + optional AE snapshot BEFORE Release progress */
+                        {
+                            let mut exp = lcu_exports_c[ry * lcu_w + cx].write().unwrap();
+                            extract_compact_lcu(ws_rec, x0, y0, lcu_size, &mut exp);
+                        }
+                        if cx == sync_col {
+                            let mut snap = row_ae_snaps_c[ry].lock().unwrap();
+                            ws.ae_rdo.save_rdo(&mut snap);
+                        }
+
+                        let done = cx + 1;
+                        row_done_cols_c[ry].store(done, Ordering::Release);
+                        let (ref lock, ref cvar) = row_notify_c[ry];
+                        {
+                            let mut g = lock.lock().unwrap();
+                            *g = done;
+                        }
+                        cvar.notify_all();
+                    }
+
+                    /* Row ry is already present in this worker's ws_rec if it claims ry+1 next */
+                    local_synced_cols[ry] = lcu_w;
+                    {
+                        let mut dst = row_plans_c[ry].lock().unwrap();
+                        std::mem::swap(&mut *dst, &mut ws.plan_buf);
+                    }
+                }
+
+                /* Preserve global clean-worker-rec_pic invariant for subsequent frames/stages */
+                if claimed_any {
+                    let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    ws_rec.clear_maps_uncoded();
+                }
+            },
+        );
+
+        /* Merge all finished LCU exports back into master rec_pic (including 8-bit y_buf_u8) */
+        {
+            let rec_m = Arc::get_mut(rec_arc).expect("unique rec_pic");
+            if rec_m.bit_depth == 8 && rec_m.y_buf_u8.len() == rec_m.y_buf.len() {
+                rec_m.y_u8_valid = true;
+            }
+            let exps = Arc::get_mut(&mut self.lcu_exports).expect("unique lcu_exports");
+            for idx in 0..total_lcus {
+                let exp = exps[idx].get_mut().unwrap();
+                merge_compact_lcu(rec_m, exp);
+            }
+        }
+
+        let row_plans_m = Arc::get_mut(&mut self.row_plans).expect("unique row_plans");
+        if save_plan {
+            if self.st_patch_plans.is_empty() {
+                self.st_patch_plans.push(PatchPlanBuf::default());
+            }
+            let dst = &mut self.st_patch_plans[0];
+            clear_patch_plan_buf(dst);
+            for ry in 0..lcu_h {
+                let rp = row_plans_m[ry].get_mut().unwrap();
+                append_patch_plan_buf(dst, rp);
+            }
+        } else {
+            let replay_pic = self.replay_pic.get_or_insert_with(|| {
+                Avs3Pic::new(
+                    self.sqh.horizontal_size as usize,
+                    self.sqh.vertical_size as usize,
+                    self.sqh.lcu_size,
+                    self.sqh.bit_depth,
+                    true,
+                )
+            });
+            replay_pic.doi = ph_arc.doi;
+            replay_pic.doi_mod = ph_arc.decode_order_index as i32;
+            replay_pic.poi = ph_arc.poi;
+            replay_pic.temporal_id = ph_arc.temporal_id;
+            replay_pic.pic_type = ph_arc.pic_type;
+            replay_pic.qp = ph_arc.picture_qp as i32;
+            replay_pic.cu_delta_qp_flag = ph_arc.cu_delta_qp_flag;
+            replay_pic.clear_maps_uncoded();
+
+            write_patch_hdr(&mut self.bs, &self.sqh, ph_arc, pht);
+            self.main_ws.ae_real.reset(ph_arc.pic_type);
+            self.main_ws.state.last_luma_cu_qp = pht.patch_qp as i32;
+            let mut prev_delta_qp = 0i32;
+            let mut lcu_done = 0usize;
+
+            for ry in 0..lcu_h {
+                self.main_ws.state.cudqp = CudqpState::default();
+                self.main_ws.state.next_cu_id =
+                    ((patch_id as u32) << 24) | ((ry as u32) << 16);
+                let rp = row_plans_m[ry].get_mut().unwrap();
+                let ly = pht.lcu_y + ry;
+                for cx in 0..lcu_w {
+                    let lx = pht.lcu_x + cx;
+                    let x0 = lx * lcu_size;
+                    let y0 = ly * lcu_size;
+                    let (rec_start, cu_start) = rp.lcu_ranges[cx];
+                    lcu_done += 1;
+                    let is_last_lcu = lcu_done == total_lcus;
+
+                    cabac_encode_lcu_hdr(
+                        &mut self.main_ws.ae_real,
+                        &self.sqh,
+                        ph_arc,
+                        Some(pht),
+                        0,
+                        Some(&mut prev_delta_qp),
+                        None,
+                        None,
+                        None,
+                    );
+                    let mut rec_cursor = rec_start;
+                    let mut cu_cursor = cu_start;
+                    replay_tree_node_cabac_only(
+                        &self.sqh,
+                        ph_arc,
+                        pht,
+                        patch_id,
+                        &mut self.main_ws.ae_real,
+                        &mut self.main_ws.state,
+                        replay_pic,
+                        x0,
+                        y0,
+                        lcu_size,
+                        lcu_size,
+                        0,
+                        true,
+                        TreeComp::LumaChroma,
+                        ConsPred::None,
+                        rp,
+                        &mut rec_cursor,
+                        &mut cu_cursor,
+                    );
+                    cabac_encode_lcu_end(&mut self.main_ws.ae_real, is_last_lcu);
+                }
+            }
+            self.main_ws.ae_real.finish(&mut self.bs);
+            write_patch_end(&mut self.bs);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_frame<F: FnMut(usize, &[u8])>(
         &mut self,
@@ -12526,6 +14194,17 @@ impl EncCore {
         /* Prepare Picture Header */
         let mut ph_raw = pic_hdr_init(&self.sqh, &self.cfg, pic_type, doi, poi, eff_qp);
         ph_raw.temporal_id = temporal_id;
+        if self.cfg.chroma_qp_adapt {
+            let (cb_d, cr_d) = compute_adaptive_chroma_qp_deltas(
+                orig_pic,
+                self.sqh.bit_depth,
+                self.cfg.cb_qp_delta,
+                self.cfg.cr_qp_delta,
+            );
+            ph_raw.chroma_quant_param_delta_cb = cb_d;
+            ph_raw.chroma_quant_param_delta_cr = cr_d;
+            ph_raw.chroma_quant_param_disable_flag = u8::from(cb_d == 0 && cr_d == 0);
+        }
 
         /* Build RPL0 / RPL1 before updating DPB (respecting preset max_refs_l0 / l1) */
         match pic_type {
@@ -12588,7 +14267,7 @@ impl EncCore {
         rec_pic_raw.pic_type = pic_type;
         rec_pic_raw.qp = ph_raw.picture_qp as i32;
         rec_pic_raw.cu_delta_qp_flag = ph_raw.cu_delta_qp_flag;
-        rec_pic_raw.patch_id.fill(u16::MAX);
+        rec_pic_raw.reset_patch_ids(u16::MAX);
 
         let mut rec_arc = Arc::new(rec_pic_raw);
         let mut ph_arc = Arc::new(ph_raw);
@@ -12626,6 +14305,35 @@ impl EncCore {
             || self.sqh.ccsao_enable_flag != 0
             || self.sqh.alf_enable_flag != 0;
 
+        /* Precompute deterministic frame-level VAQ map & 4x4 Hadamard AC prefix sum (once per frame) */
+        let (vaq_qp_map, vaq_bw) = if ph_arc.cu_delta_qp_flag != 0 {
+            compute_vaq_qp_map(
+                orig_pic,
+                self.cfg.aq_mode,
+                self.cfg.aq_strength,
+                self.sqh.bit_depth,
+            )
+            .map_or((None, 0), |(m, bw)| (Some(m), bw))
+        } else {
+            (None, 0)
+        };
+        let (orig_ac_prefix, orig_ac_pw) = if self.cfg.psy_rd > 0.0 {
+            let (p, pw) = compute_orig_ac_prefix(orig_pic);
+            (Some(p), pw)
+        } else {
+            (None, 0)
+        };
+        let psy_rdoq = self.cfg.psy_rdoq.max(0.0) as f64;
+        let alf_hist_view = if self.sqh.alf_enable_flag != 0 {
+            Some(self.alf_history.view_for(
+                pic_type,
+                temporal_id,
+                self.sqh.ealf_enable_flag != 0,
+            ))
+        } else {
+            None
+        };
+
         /* Deterministic CBR/VBV Underflow Re-encode Guard (runs once unless BBV budget exceeded) */
         let max_attempts = if use_bbv_delay && (self.rc.enabled || self.rc.vbv_capped) {
             4usize
@@ -12641,8 +14349,7 @@ impl EncCore {
                 }
                 {
                     let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
-                    rec_m.clear_maps();
-                    rec_m.patch_id.fill(u16::MAX);
+                    rec_m.clear_maps_uncoded();
                 }
                 {
                     let ph_m = Arc::get_mut(&mut ph_arc).expect("unique ph");
@@ -12661,11 +14368,29 @@ impl EncCore {
             }
             let lambda_sse = calc_lambda_sse(ph_arc.picture_qp as i32, pic_type);
             let lambda_sad = lambda_sse.sqrt();
+            let (chroma_wt_cb, chroma_wt_cr) =
+                calc_chroma_rdo_weights(&ph_arc, self.sqh.bit_depth);
+            let psy_rd_scale = if self.cfg.psy_rd > 0.0 {
+                (self.cfg.psy_rd as f64) * 0.25 * lambda_sad
+            } else {
+                0.0
+            };
             let rdoq_mode = if self.params.single_pass_commit && !two_stage_lf {
                 RdoqMode::Off
             } else {
                 self.params.resolve_rdoq_mode(self.cfg.rdoq_enable)
             };
+
+            let pht0 = patch_hdr_init(&self.sqh, &ph_arc, 0);
+            let row_mt_ae_sync = is_row_mt_ae_sync(
+                &self.cfg,
+                self.params,
+                &self.sqh,
+                &ph_arc,
+                &pht0,
+                num_patches,
+                two_stage_lf,
+            );
 
             if !two_stage_lf {
                 /* Direct zero-overhead path (ESAO, CCSAO & ALF/EALF disabled) */
@@ -12677,9 +14402,36 @@ impl EncCore {
                 after_pic_hdr_len = self.bs.byte_count();
                 patch_ranges.clear();
 
-                if num_patches <= 1 || self.pool.is_none() {
+                if row_mt_ae_sync && self.pool.is_some() {
+                    let p_start = self.bs.byte_count();
+                    self.encode_single_patch_row_mt(
+                        &ph_arc,
+                        &pht0,
+                        orig_pic,
+                        lambda_sse,
+                        lambda_sad,
+                        rdoq_mode,
+                        pir_refresh_col,
+                        cutree_qp_map,
+                        cutree_bw,
+                        vaq_qp_map.as_ref(),
+                        vaq_bw,
+                        orig_ac_prefix.as_ref(),
+                        orig_ac_pw,
+                        psy_rd_scale,
+                        psy_rdoq,
+                        chroma_wt_cb,
+                        chroma_wt_cr,
+                        &mut rec_arc,
+                        false,
+                    );
+                    let p_end = self.bs.byte_count();
+                    patch_ranges.push((p_start, p_end));
+                } else if num_patches <= 1 || self.pool.is_none() {
                     let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
                     let ct_slice = cutree_qp_map.map(|v| v.as_slice());
+                    let vaq_slice = vaq_qp_map.as_deref().map(|v| v.as_slice());
+                    let ac_slice = orig_ac_prefix.as_deref().map(|v| v.as_slice());
                     for p in 0..num_patches {
                         let pht = patch_hdr_init(&self.sqh, &ph_arc, p);
                         let p_start = self.bs.byte_count();
@@ -12699,6 +14451,14 @@ impl EncCore {
                             &self.rc,
                             ct_slice,
                             cutree_bw,
+                            vaq_slice,
+                            vaq_bw,
+                            ac_slice,
+                            orig_ac_pw,
+                            psy_rd_scale,
+                            psy_rdoq,
+                            chroma_wt_cb,
+                            chroma_wt_cr,
                             &mut self.bs,
                             &mut self.main_ws.ae_real,
                             &mut self.main_ws.ae_rdo,
@@ -12707,6 +14467,7 @@ impl EncCore {
                             &mut self.main_ws.scratch,
                             rec_m,
                             None,
+                            row_mt_ae_sync,
                         );
                         let p_end = self.bs.byte_count();
                         patch_ranges.push((p_start, p_end));
@@ -12730,6 +14491,8 @@ impl EncCore {
                     let orig_c = Arc::clone(orig_pic);
                     let rc_c = Arc::clone(&self.rc);
                     let ct_c = cutree_qp_map.map(Arc::clone);
+                    let vaq_c = vaq_qp_map.as_ref().map(Arc::clone);
+                    let ac_c = orig_ac_prefix.as_ref().map(Arc::clone);
                     let patch_out_c = Arc::clone(&self.patch_out);
                     let params = self.params;
                     let is_placebo = self.is_placebo;
@@ -12766,6 +14529,14 @@ impl EncCore {
                                 &rc_c,
                                 ct_c.as_deref().map(|v| v.as_slice()),
                                 cutree_bw,
+                                vaq_c.as_deref().map(|v| v.as_slice()),
+                                vaq_bw,
+                                ac_c.as_deref().map(|v| v.as_slice()),
+                                orig_ac_pw,
+                                psy_rd_scale,
+                                psy_rdoq,
+                                chroma_wt_cb,
+                                chroma_wt_cr,
                                 &mut ws.bs,
                                 &mut ws.ae_real,
                                 &mut ws.ae_rdo,
@@ -12774,6 +14545,7 @@ impl EncCore {
                                 &mut ws.scratch,
                                 ws_rec,
                                 None,
+                                false,
                             );
 
                             let mut out = patch_out_c[p].lock().unwrap();
@@ -12807,12 +14579,36 @@ impl EncCore {
                         .collect::<Vec<_>>(),
                 );
 
-                if num_patches <= 1 || self.pool.is_none() {
+                if row_mt_ae_sync && self.pool.is_some() {
+                    self.encode_single_patch_row_mt(
+                        &ph_arc,
+                        &patch_hdrs[0],
+                        orig_pic,
+                        lambda_sse,
+                        lambda_sad,
+                        rdoq_mode,
+                        pir_refresh_col,
+                        cutree_qp_map,
+                        cutree_bw,
+                        vaq_qp_map.as_ref(),
+                        vaq_bw,
+                        orig_ac_prefix.as_ref(),
+                        orig_ac_pw,
+                        psy_rd_scale,
+                        psy_rdoq,
+                        chroma_wt_cb,
+                        chroma_wt_cr,
+                        &mut rec_arc,
+                        true,
+                    );
+                } else if num_patches <= 1 || self.pool.is_none() {
                     while self.st_patch_plans.len() < num_patches {
                         self.st_patch_plans.push(PatchPlanBuf::default());
                     }
                     let rec_m = Arc::get_mut(&mut rec_arc).expect("unique rec_pic");
                     let ct_slice = cutree_qp_map.map(|v| v.as_slice());
+                    let vaq_slice = vaq_qp_map.as_deref().map(|v| v.as_slice());
+                    let ac_slice = orig_ac_prefix.as_deref().map(|v| v.as_slice());
                     for p in 0..num_patches {
                         encode_single_patch(
                             &self.sqh,
@@ -12830,6 +14626,14 @@ impl EncCore {
                             &self.rc,
                             ct_slice,
                             cutree_bw,
+                            vaq_slice,
+                            vaq_bw,
+                            ac_slice,
+                            orig_ac_pw,
+                            psy_rd_scale,
+                            psy_rdoq,
+                            chroma_wt_cb,
+                            chroma_wt_cr,
                             &mut self.bs,
                             &mut self.main_ws.ae_real,
                             &mut self.main_ws.ae_rdo,
@@ -12838,6 +14642,7 @@ impl EncCore {
                             &mut self.main_ws.scratch,
                             rec_m,
                             Some(&mut self.st_patch_plans[p]),
+                            row_mt_ae_sync,
                         );
                     }
                 } else {
@@ -12854,6 +14659,8 @@ impl EncCore {
                     let orig_c = Arc::clone(orig_pic);
                     let rc_c = Arc::clone(&self.rc);
                     let ct_c = cutree_qp_map.map(Arc::clone);
+                    let vaq_c = vaq_qp_map.as_ref().map(Arc::clone);
+                    let ac_c = orig_ac_prefix.as_ref().map(Arc::clone);
                     let patch_out_c = Arc::clone(&self.patch_out);
                     let params = self.params;
                     let is_placebo = self.is_placebo;
@@ -12889,6 +14696,14 @@ impl EncCore {
                                 &rc_c,
                                 ct_c.as_deref().map(|v| v.as_slice()),
                                 cutree_bw,
+                                vaq_c.as_deref().map(|v| v.as_slice()),
+                                vaq_bw,
+                                ac_c.as_deref().map(|v| v.as_slice()),
+                                orig_ac_pw,
+                                psy_rd_scale,
+                                psy_rdoq,
+                                chroma_wt_cb,
+                                chroma_wt_cr,
                                 &mut ws.bs,
                                 &mut ws.ae_real,
                                 &mut ws.ae_rdo,
@@ -12897,6 +14712,7 @@ impl EncCore {
                                 &mut ws.scratch,
                                 ws_rec,
                                 Some(&mut ws.plan_buf),
+                                false,
                             );
 
                             let mut out = patch_out_c[p].lock().unwrap();
@@ -12974,13 +14790,14 @@ impl EncCore {
                             );
                         }
                         if self.sqh.alf_enable_flag != 0 {
-                            alf_encode_picture_par(
+                            alf_encode_picture_par_with_hist(
                                 orig_pic,
                                 rec_m,
                                 &self.sqh,
                                 ph_m,
                                 lambda_sse,
                                 &par_for,
+                                alf_hist_view.as_ref(),
                             );
                         }
                     } else {
@@ -13002,7 +14819,14 @@ impl EncCore {
                             );
                         }
                         if self.sqh.alf_enable_flag != 0 {
-                            alf_encode_picture(orig_pic, rec_m, &self.sqh, ph_m, lambda_sse);
+                            alf_encode_picture_with_hist(
+                                orig_pic,
+                                rec_m,
+                                &self.sqh,
+                                ph_m,
+                                lambda_sse,
+                                alf_hist_view.as_ref(),
+                            );
                         }
                     }
                 }
@@ -13037,8 +14861,7 @@ impl EncCore {
                     replay_pic.pic_type = pic_type;
                     replay_pic.qp = ph_arc.picture_qp as i32;
                     replay_pic.cu_delta_qp_flag = ph_arc.cu_delta_qp_flag;
-                    replay_pic.clear_maps();
-                    replay_pic.patch_id.fill(u16::MAX);
+                    replay_pic.clear_maps_uncoded();
 
                     for p in 0..num_patches {
                         let p_start = self.bs.byte_count();
@@ -13052,6 +14875,7 @@ impl EncCore {
                             &mut self.main_ws.ae_real,
                             &mut self.main_ws.state,
                             replay_pic,
+                            row_mt_ae_sync,
                         );
                         let p_end = self.bs.byte_count();
                         patch_ranges.push((p_start, p_end));
@@ -13092,6 +14916,7 @@ impl EncCore {
                                 &mut ws.ae_real,
                                 &mut ws.state,
                                 ws_rec,
+                                false,
                             );
                             clear_patch_scu_region(ws_rec, pht, lcu_size);
 
@@ -13178,6 +15003,9 @@ impl EncCore {
             rec_pic,
             &ph,
         );
+        if self.sqh.alf_enable_flag != 0 {
+            self.alf_history.record(pic_type, temporal_id, &ph);
+        }
         self.last_coded_doi = doi;
         self.has_coded_pic = true;
 
@@ -13193,14 +15021,27 @@ impl EncCore {
 
         /* Update CBR/CRF/BBV complexity & exact Appendix C d*_n payload byte count */
         let pic_after_sc_bytes = out_buf.len().saturating_sub(sqh_prefix_bytes + 4);
-        Arc::get_mut(&mut self.rc)
-            .expect("unique rc")
-            .update_after_frame_with_sc(
+        let rc_m = Arc::get_mut(&mut self.rc).expect("unique rc");
+        rc_m.update_after_frame_with_sc(
+            pic_type,
+            ph.picture_qp as i32,
+            out_buf.len(),
+            pic_after_sc_bytes,
+        );
+        if self.cfg.pass == 1 {
+            let actual_qp = ph.picture_qp as i32;
+            let cplx = rc_m.compute_frame_cplx(actual_qp, out_buf.len());
+            rc_m.record_pass1_stat(Pass1FrameStat {
+                doi,
+                poi,
                 pic_type,
-                ph.picture_qp as i32,
-                out_buf.len(),
-                pic_after_sc_bytes,
-            );
+                temporal_id,
+                qp: actual_qp,
+                bytes: out_buf.len(),
+                sc_bytes: pic_after_sc_bytes,
+                cplx,
+            });
+        }
 
         Ok(EncStat {
             has_pkt: true,
@@ -13241,12 +15082,22 @@ impl EncCore {
             lambda_sse: f64,
             lambda_sad: f64,
             cutree_qp_off: Option<Arc<Vec<i8>>>,
+            vaq_qp_map: Option<Arc<Vec<i8>>>,
+            vaq_bw: usize,
+            orig_ac_prefix: Option<Arc<Vec<u64>>>,
+            orig_ac_pw: usize,
+            psy_rd_scale: f64,
+            psy_rdoq: f64,
+            chroma_wt_cb: f64,
+            chroma_wt_cr: f64,
+            row_mt_ae_sync: bool,
         }
 
         /* Step 1: Deterministic DOI-order QP selection, hierarchical RPL, and active DPB views */
         let mut peer_keep_refs: Vec<(i32, i32)> = Vec::with_capacity(w_len);
         let mut job_frames: Vec<FppJobFrame> = Vec::with_capacity(w_len);
         let mut rec_pics: Vec<Avs3Pic> = Vec::with_capacity(w_len);
+        let psy_rdoq = self.cfg.psy_rdoq.max(0.0) as f64;
 
         for f in frames {
             let eff_qp = Arc::get_mut(&mut self.rc)
@@ -13255,6 +15106,17 @@ impl EncCore {
 
             let mut ph = pic_hdr_init(&self.sqh, &self.cfg, PicType::B, f.doi, f.poi, eff_qp);
             ph.temporal_id = f.temporal_id;
+            if self.cfg.chroma_qp_adapt {
+                let (cb_d, cr_d) = compute_adaptive_chroma_qp_deltas(
+                    &f.orig_pic,
+                    self.sqh.bit_depth,
+                    self.cfg.cb_qp_delta,
+                    self.cfg.cr_qp_delta,
+                );
+                ph.chroma_quant_param_delta_cb = cb_d;
+                ph.chroma_quant_param_delta_cr = cr_d;
+                ph.chroma_quant_param_disable_flag = u8::from(cb_d == 0 && cr_d == 0);
+            }
 
             let (rpl0, rpl1, act0, act1) = build_rpl_rab_hierarchical(
                 &self.dpb,
@@ -13282,11 +15144,43 @@ impl EncCore {
             }
 
             let view_dpb = Arc::new(dpb_clone_active_view(&self.dpb, &ph));
-            let patch_hdrs = (0..num_patches)
+            let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
                 .map(|p| patch_hdr_init(&self.sqh, &ph, p))
                 .collect();
+            let row_mt_ae_sync = is_row_mt_ae_sync(
+                &self.cfg,
+                self.params,
+                &self.sqh,
+                &ph,
+                &patch_hdrs[0],
+                num_patches,
+                two_stage_lf,
+            );
             let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, PicType::B);
             let lambda_sad = lambda_sse.sqrt();
+            let (chroma_wt_cb, chroma_wt_cr) = calc_chroma_rdo_weights(&ph, self.sqh.bit_depth);
+            let (vaq_qp_map, vaq_bw) = if ph.cu_delta_qp_flag != 0 {
+                compute_vaq_qp_map(
+                    &f.orig_pic,
+                    self.cfg.aq_mode,
+                    self.cfg.aq_strength,
+                    self.sqh.bit_depth,
+                )
+                .map_or((None, 0), |(m, bw)| (Some(m), bw))
+            } else {
+                (None, 0)
+            };
+            let (orig_ac_prefix, orig_ac_pw) = if self.cfg.psy_rd > 0.0 {
+                let (p, pw) = compute_orig_ac_prefix(&f.orig_pic);
+                (Some(p), pw)
+            } else {
+                (None, 0)
+            };
+            let psy_rd_scale = if self.cfg.psy_rd > 0.0 {
+                (self.cfg.psy_rd as f64) * 0.25 * lambda_sad
+            } else {
+                0.0
+            };
 
             let mut rpic = self.fpp_rec_pool.pop().unwrap_or_else(|| {
                 Avs3Pic::new(
@@ -13297,8 +15191,7 @@ impl EncCore {
                     true,
                 )
             });
-            rpic.clear_maps();
-            rpic.patch_id.fill(u16::MAX);
+            rpic.clear_maps_uncoded();
             rpic.doi = f.doi;
             rpic.doi_mod = ph.decode_order_index as i32;
             rpic.poi = f.poi;
@@ -13317,6 +15210,15 @@ impl EncCore {
                 lambda_sse,
                 lambda_sad,
                 cutree_qp_off: f.cutree_qp_off.as_ref().map(Arc::clone),
+                vaq_qp_map,
+                vaq_bw,
+                orig_ac_prefix,
+                orig_ac_pw,
+                psy_rd_scale,
+                psy_rdoq,
+                chroma_wt_cb,
+                chroma_wt_cr,
+                row_mt_ae_sync,
             });
         }
 
@@ -13367,6 +15269,14 @@ impl EncCore {
                         &rc_c,
                         jf.cutree_qp_off.as_deref().map(|v| v.as_slice()),
                         cutree_bw,
+                        jf.vaq_qp_map.as_deref().map(|v| v.as_slice()),
+                        jf.vaq_bw,
+                        jf.orig_ac_prefix.as_deref().map(|v| v.as_slice()),
+                        jf.orig_ac_pw,
+                        jf.psy_rd_scale,
+                        jf.psy_rdoq,
+                        jf.chroma_wt_cb,
+                        jf.chroma_wt_cr,
                         &mut ws.bs,
                         &mut ws.ae_real,
                         &mut ws.ae_rdo,
@@ -13379,6 +15289,7 @@ impl EncCore {
                         } else {
                             None
                         },
+                        jf.row_mt_ae_sync,
                     );
                     drop(rpic);
 
@@ -13442,6 +15353,14 @@ impl EncCore {
                         &rc_c,
                         jf.cutree_qp_off.as_deref().map(|v| v.as_slice()),
                         cutree_bw,
+                        jf.vaq_qp_map.as_deref().map(|v| v.as_slice()),
+                        jf.vaq_bw,
+                        jf.orig_ac_prefix.as_deref().map(|v| v.as_slice()),
+                        jf.orig_ac_pw,
+                        jf.psy_rd_scale,
+                        jf.psy_rdoq,
+                        jf.chroma_wt_cb,
+                        jf.chroma_wt_cr,
                         &mut ws.bs,
                         &mut ws.ae_real,
                         &mut ws.ae_rdo,
@@ -13454,6 +15373,7 @@ impl EncCore {
                         } else {
                             None
                         },
+                        false,
                     );
 
                     let mut out = po_c[j].lock().unwrap();
@@ -13601,6 +15521,7 @@ impl EncCore {
                         ph: ph_owned,
                         pkt_bytes,
                         patch_ranges: pr_owned,
+                        sqh_prefix_bytes: 0,
                         stat,
                     });
                 }),
@@ -13619,10 +15540,20 @@ impl EncCore {
         let mut final_recs: Vec<Avs3Pic> = Vec::with_capacity(w_len);
         let mut final_phs: Vec<Arc<Avs3PicHdr>> = Vec::with_capacity(w_len);
         let mut final_patch_hdrs: Vec<Vec<Avs3PatchHdr>> = Vec::with_capacity(w_len);
+        let mut final_row_mt: Vec<bool> = Vec::with_capacity(w_len);
         let mut final_md5s: Vec<Option<Vec<u8>>> = Vec::with_capacity(w_len);
 
         let use_inner_par =
             self.eff_threads >= w_len * 2 && self.sqh.pic_height_in_luma >= 256;
+        let alf_hist_wave = if self.sqh.alf_enable_flag != 0 {
+            Some(Arc::new(self.alf_history.view_for(
+                PicType::B,
+                frames[0].temporal_id,
+                self.sqh.ealf_enable_flag != 0,
+            )))
+        } else {
+            None
+        };
 
         if use_inner_par {
             /* Use all eff_threads cores on each frame's parallel DBF + parallel ESAO/CCSAO/ALF */
@@ -13685,13 +15616,14 @@ impl EncCore {
                         );
                     }
                     if self.sqh.alf_enable_flag != 0 {
-                        alf_encode_picture_par(
+                        alf_encode_picture_par_with_hist(
                             &jf.orig_pic,
                             rec_m,
                             &self.sqh,
                             ph_m,
                             jf.lambda_sse,
                             &par_for,
+                            alf_hist_wave.as_deref(),
                         );
                     }
                 }
@@ -13717,6 +15649,7 @@ impl EncCore {
                 final_recs.push(r_owned);
                 final_phs.push(ph_arc);
                 final_patch_hdrs.push(jf.patch_hdrs);
+                final_row_mt.push(jf.row_mt_ae_sync);
                 final_md5s.push(md5_b);
             }
         } else {
@@ -13727,6 +15660,7 @@ impl EncCore {
                 ph: Avs3PicHdr,
                 view_dpb: Arc<Dpb>,
                 patch_hdrs: Vec<Avs3PatchHdr>,
+                row_mt_ae_sync: bool,
                 lambda_sse: f64,
                 build_hpel: bool,
                 md5_bytes: Option<Vec<u8>>,
@@ -13750,6 +15684,7 @@ impl EncCore {
                         ph,
                         view_dpb: jf.view_dpb,
                         patch_hdrs: jf.patch_hdrs,
+                        row_mt_ae_sync: jf.row_mt_ae_sync,
                         lambda_sse: jf.lambda_sse,
                         build_hpel,
                         md5_bytes: None,
@@ -13759,6 +15694,7 @@ impl EncCore {
             let items_arc = Arc::new(items);
             let sqh_c = Arc::clone(&self.sqh);
             let items_c = Arc::clone(&items_arc);
+            let alf_hist_c = alf_hist_wave.clone();
 
             self.pool.as_ref().unwrap().parallel_for(
                 w_len,
@@ -13799,7 +15735,14 @@ impl EncCore {
                         ccsao_encode_picture(orig_pic, dbf_ref, rec_pic, &sqh_c, ph, lambda_sse);
                     }
                     if sqh_c.alf_enable_flag != 0 {
-                        alf_encode_picture(orig_pic, rec_pic, &sqh_c, ph, lambda_sse);
+                        alf_encode_picture_with_hist(
+                            orig_pic,
+                            rec_pic,
+                            &sqh_c,
+                            ph,
+                            lambda_sse,
+                            alf_hist_c.as_deref(),
+                        );
                     }
 
                     if emit_md5 {
@@ -13820,6 +15763,7 @@ impl EncCore {
                 final_recs.push(it.rec_pic);
                 final_phs.push(Arc::new(it.ph));
                 final_patch_hdrs.push(it.patch_hdrs);
+                final_row_mt.push(it.row_mt_ae_sync);
                 final_md5s.push(it.md5_bytes);
             }
         }
@@ -13827,10 +15771,12 @@ impl EncCore {
         /* Stage 3: Flat W * num_patches parallel CABAC-only replay with solved LF params */
         let phs_arc = Arc::new(final_phs);
         let phts_arc = Arc::new(final_patch_hdrs);
+        let rmt_arc = Arc::new(final_row_mt);
         {
             let sqh_c = Arc::clone(&self.sqh);
             let phs_c = Arc::clone(&phs_arc);
             let phts_c = Arc::clone(&phts_arc);
+            let rmt_c = Arc::clone(&rmt_arc);
             let po_c = Arc::clone(&self.patch_out);
 
             self.pool.as_ref().unwrap().parallel_for_with_scratch(
@@ -13841,12 +15787,13 @@ impl EncCore {
                     let p = j % num_patches;
                     let ph = &phs_c[k];
                     let pht = &phts_c[k][p];
+                    let rmt = rmt_c[k];
                     {
                         let mut out = po_c[j].lock().unwrap();
                         std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
                     }
                     ws.init_rec_pic(&sqh_c);
-                            let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    let ws_rec = ws.rec_pic.as_mut().unwrap();
                     ws_rec.doi = ph.doi;
                     ws_rec.doi_mod = ph.decode_order_index as i32;
                     ws_rec.poi = ph.poi;
@@ -13866,6 +15813,7 @@ impl EncCore {
                         &mut ws.ae_real,
                         &mut ws.state,
                         ws_rec,
+                        rmt,
                     );
                     clear_patch_scu_region(ws_rec, pht, lcu_size);
 
@@ -13929,6 +15877,771 @@ impl EncCore {
                 ph,
                 pkt_bytes,
                 patch_ranges: pranges,
+                sqh_prefix_bytes: 0,
+                stat,
+            });
+        }
+
+        Ok(ready)
+    }
+
+    /// Encode a wave of `W >= 2` independent All-Intra (`PicType::I`) frames concurrently across
+    /// `Avs3ThreadPool` while remaining **100% 0B bit-identical** to sequential `--threads 1`
+    /// encoding (supporting 1x1 & multi-patch, `single_pass_commit`, `ESAO+CCSAO+ALF/EALF`,
+    /// `row_mt_ae_sync`, `repeat_headers`, and `emit_md5`).
+    fn encode_ai_fpp_wave(
+        &mut self,
+        frames: &[FppFrameInput],
+    ) -> Result<Vec<FppReadyFrame>, String> {
+        let w_len = frames.len();
+        let num_patches = self.sqh.num_patch_cols * self.sqh.num_patch_rows;
+        let lcu_size = self.sqh.lcu_size;
+        let two_stage_lf = self.sqh.esao_enable_flag != 0
+            || self.sqh.ccsao_enable_flag != 0
+            || self.sqh.alf_enable_flag != 0;
+        let rdoq_mode = if self.params.single_pass_commit && !two_stage_lf {
+            RdoqMode::Off
+        } else {
+            self.params.resolve_rdoq_mode(self.cfg.rdoq_enable)
+        };
+
+        struct AiJobFrame {
+            orig_pic: Arc<Avs3Pic>,
+            ph: Arc<Avs3PicHdr>,
+            patch_hdrs: Vec<Avs3PatchHdr>,
+            lambda_sse: f64,
+            lambda_sad: f64,
+            vaq_qp_map: Option<Arc<Vec<i8>>>,
+            vaq_bw: usize,
+            orig_ac_prefix: Option<Arc<Vec<u64>>>,
+            orig_ac_pw: usize,
+            psy_rd_scale: f64,
+            psy_rdoq: f64,
+            chroma_wt_cb: f64,
+            chroma_wt_cr: f64,
+            row_mt_ae_sync: bool,
+            emit_sqh: bool,
+        }
+
+        let mut job_frames: Vec<AiJobFrame> = Vec::with_capacity(w_len);
+        let mut rec_pics: Vec<Avs3Pic> = Vec::with_capacity(w_len);
+        let psy_rdoq = self.cfg.psy_rdoq.max(0.0) as f64;
+        let repeat_headers = self.cfg.repeat_headers;
+
+        for f in frames {
+            let eff_qp = Arc::get_mut(&mut self.rc)
+                .expect("unique rc")
+                .choose_frame_qp_with_cplx(PicType::I, 0, f.qp, None);
+
+            let mut ph = pic_hdr_init(&self.sqh, &self.cfg, PicType::I, f.doi, f.poi, eff_qp);
+            ph.temporal_id = 0;
+            ph.num_ref_active = [0, 0];
+            if self.cfg.chroma_qp_adapt {
+                let (cb_d, cr_d) = compute_adaptive_chroma_qp_deltas(
+                    &f.orig_pic,
+                    self.sqh.bit_depth,
+                    self.cfg.cb_qp_delta,
+                    self.cfg.cr_qp_delta,
+                );
+                ph.chroma_quant_param_delta_cb = cb_d;
+                ph.chroma_quant_param_delta_cr = cr_d;
+                ph.chroma_quant_param_disable_flag = u8::from(cb_d == 0 && cr_d == 0);
+            }
+
+            let patch_hdrs: Vec<Avs3PatchHdr> = (0..num_patches)
+                .map(|p| patch_hdr_init(&self.sqh, &ph, p))
+                .collect();
+            let row_mt_ae_sync = is_row_mt_ae_sync(
+                &self.cfg,
+                self.params,
+                &self.sqh,
+                &ph,
+                &patch_hdrs[0],
+                num_patches,
+                two_stage_lf,
+            );
+            let lambda_sse = calc_lambda_sse(ph.picture_qp as i32, PicType::I);
+            let lambda_sad = lambda_sse.sqrt();
+            let (chroma_wt_cb, chroma_wt_cr) = calc_chroma_rdo_weights(&ph, self.sqh.bit_depth);
+            let (vaq_qp_map, vaq_bw) = if ph.cu_delta_qp_flag != 0 {
+                compute_vaq_qp_map(
+                    &f.orig_pic,
+                    self.cfg.aq_mode,
+                    self.cfg.aq_strength,
+                    self.sqh.bit_depth,
+                )
+                .map_or((None, 0), |(m, bw)| (Some(m), bw))
+            } else {
+                (None, 0)
+            };
+            let (orig_ac_prefix, orig_ac_pw) = if self.cfg.psy_rd > 0.0 {
+                let (p, pw) = compute_orig_ac_prefix(&f.orig_pic);
+                (Some(p), pw)
+            } else {
+                (None, 0)
+            };
+            let psy_rd_scale = if self.cfg.psy_rd > 0.0 {
+                (self.cfg.psy_rd as f64) * 0.25 * lambda_sad
+            } else {
+                0.0
+            };
+
+            let mut rpic = self.fpp_rec_pool.pop().unwrap_or_else(|| {
+                Avs3Pic::new(
+                    self.sqh.horizontal_size as usize,
+                    self.sqh.vertical_size as usize,
+                    self.sqh.lcu_size,
+                    self.sqh.bit_depth,
+                    true,
+                )
+            });
+            rpic.clear_maps_uncoded();
+            rpic.doi = f.doi;
+            rpic.doi_mod = ph.decode_order_index as i32;
+            rpic.poi = f.poi;
+            rpic.temporal_id = 0;
+            rpic.pic_type = PicType::I;
+            rpic.qp = ph.picture_qp as i32;
+            rpic.cu_delta_qp_flag = ph.cu_delta_qp_flag;
+            rec_pics.push(rpic);
+
+            let emit_sqh = f.doi == 0 || repeat_headers;
+            job_frames.push(AiJobFrame {
+                orig_pic: Arc::clone(&f.orig_pic),
+                ph: Arc::new(ph),
+                patch_hdrs,
+                lambda_sse,
+                lambda_sad,
+                vaq_qp_map,
+                vaq_bw,
+                orig_ac_prefix,
+                orig_ac_pw,
+                psy_rd_scale,
+                psy_rdoq,
+                chroma_wt_cb,
+                chroma_wt_cr,
+                row_mt_ae_sync,
+                emit_sqh,
+            });
+        }
+
+        let total_jobs = w_len * num_patches;
+        {
+            let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+            while po.len() < total_jobs {
+                po.push(Mutex::new(CompactPatchResult::default()));
+            }
+        }
+
+        let jobs_arc = Arc::new(job_frames);
+
+        /* Step 2 (Stage 1): Parallel coding across all W * num_patches jobs */
+        if num_patches == 1 {
+            let rec_slots = Arc::new(rec_pics.into_iter().map(Mutex::new).collect::<Vec<_>>());
+            let sqh_c = Arc::clone(&self.sqh);
+            let dpb_c = Arc::clone(&self.dpb);
+            let jobs_c = Arc::clone(&jobs_arc);
+            let rc_c = Arc::clone(&self.rc);
+            let po_c = Arc::clone(&self.patch_out);
+            let rec_slots_c = Arc::clone(&rec_slots);
+            let params = self.params;
+            let is_placebo = self.is_placebo;
+
+            self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                &mut self.main_ws,
+                w_len,
+                move |ws, k| {
+                    let jf = &jobs_c[k];
+                    let pht = &jf.patch_hdrs[0];
+                    let mut rpic = rec_slots_c[k].lock().unwrap();
+                    ws.bs.reset();
+
+                    encode_single_patch(
+                        &sqh_c,
+                        &dpb_c,
+                        &jf.ph,
+                        pht,
+                        &jf.orig_pic,
+                        0,
+                        jf.lambda_sse,
+                        jf.lambda_sad,
+                        params,
+                        rdoq_mode,
+                        is_placebo,
+                        None,
+                        &rc_c,
+                        None,
+                        0,
+                        jf.vaq_qp_map.as_deref().map(|v| v.as_slice()),
+                        jf.vaq_bw,
+                        jf.orig_ac_prefix.as_deref().map(|v| v.as_slice()),
+                        jf.orig_ac_pw,
+                        jf.psy_rd_scale,
+                        jf.psy_rdoq,
+                        jf.chroma_wt_cb,
+                        jf.chroma_wt_cr,
+                        &mut ws.bs,
+                        &mut ws.ae_real,
+                        &mut ws.ae_rdo,
+                        &mut ws.state,
+                        &mut ws.arena,
+                        &mut ws.scratch,
+                        &mut rpic,
+                        if two_stage_lf {
+                            Some(&mut ws.plan_buf)
+                        } else {
+                            None
+                        },
+                        jf.row_mt_ae_sync,
+                    );
+                    drop(rpic);
+
+                    let mut out = po_c[k].lock().unwrap();
+                    if two_stage_lf {
+                        std::mem::swap(&mut out.plan_buf, &mut ws.plan_buf);
+                    } else {
+                        out.bs_bytes.clear();
+                        out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                    }
+                },
+            );
+
+            rec_pics = Arc::try_unwrap(rec_slots)
+                .ok()
+                .expect("unique rec_slots")
+                .into_iter()
+                .map(|m| m.into_inner().unwrap())
+                .collect();
+        } else {
+            let sqh_c = Arc::clone(&self.sqh);
+            let dpb_c = Arc::clone(&self.dpb);
+            let jobs_c = Arc::clone(&jobs_arc);
+            let rc_c = Arc::clone(&self.rc);
+            let po_c = Arc::clone(&self.patch_out);
+            let params = self.params;
+            let is_placebo = self.is_placebo;
+
+            self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                &mut self.main_ws,
+                total_jobs,
+                move |ws, j| {
+                    let k = j / num_patches;
+                    let p = j % num_patches;
+                    let jf = &jobs_c[k];
+                    let pht = &jf.patch_hdrs[p];
+                    ws.init_rec_pic(&sqh_c);
+                    let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    ws_rec.doi = jf.ph.doi;
+                    ws_rec.doi_mod = jf.ph.decode_order_index as i32;
+                    ws_rec.poi = jf.ph.poi;
+                    ws_rec.temporal_id = 0;
+                    ws_rec.pic_type = PicType::I;
+                    ws_rec.qp = jf.ph.picture_qp as i32;
+                    ws_rec.cu_delta_qp_flag = jf.ph.cu_delta_qp_flag;
+                    ws.bs.reset();
+
+                    encode_single_patch(
+                        &sqh_c,
+                        &dpb_c,
+                        &jf.ph,
+                        pht,
+                        &jf.orig_pic,
+                        p as u16,
+                        jf.lambda_sse,
+                        jf.lambda_sad,
+                        params,
+                        rdoq_mode,
+                        is_placebo,
+                        None,
+                        &rc_c,
+                        None,
+                        0,
+                        jf.vaq_qp_map.as_deref().map(|v| v.as_slice()),
+                        jf.vaq_bw,
+                        jf.orig_ac_prefix.as_deref().map(|v| v.as_slice()),
+                        jf.orig_ac_pw,
+                        jf.psy_rd_scale,
+                        jf.psy_rdoq,
+                        jf.chroma_wt_cb,
+                        jf.chroma_wt_cr,
+                        &mut ws.bs,
+                        &mut ws.ae_real,
+                        &mut ws.ae_rdo,
+                        &mut ws.state,
+                        &mut ws.arena,
+                        &mut ws.scratch,
+                        ws_rec,
+                        if two_stage_lf {
+                            Some(&mut ws.plan_buf)
+                        } else {
+                            None
+                        },
+                        false,
+                    );
+
+                    let mut out = po_c[j].lock().unwrap();
+                    extract_compact_patch(ws_rec, pht, lcu_size, &mut out);
+                    if two_stage_lf {
+                        std::mem::swap(&mut out.plan_buf, &mut ws.plan_buf);
+                    } else {
+                        out.bs_bytes.clear();
+                        out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                    }
+                    drop(out);
+                    clear_patch_scu_region(ws_rec, pht, lcu_size);
+                },
+            );
+
+            let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+            for k in 0..w_len {
+                for p in 0..num_patches {
+                    let res = po[k * num_patches + p].get_mut().unwrap();
+                    apply_compact_patch(&mut rec_pics[k], res, lcu_size);
+                }
+            }
+        }
+
+        let job_frames = Arc::try_unwrap(jobs_arc).ok().expect("unique job_frames");
+        let emit_md5 = self.cfg.emit_md5;
+
+        if !two_stage_lf {
+            struct AiPostDirectItem {
+                rec_pic: Avs3Pic,
+                ph: Avs3PicHdr,
+                raw_bs: Vec<u8>,
+                sqh_prefix_bytes: usize,
+                after_pic_hdr_len: usize,
+                patch_ranges: Vec<(usize, usize)>,
+                out_ready: Option<FppReadyFrame>,
+            }
+
+            let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+            let mut items = Vec::with_capacity(w_len);
+            for (k, (jf, rpic)) in job_frames.into_iter().zip(rec_pics.into_iter()).enumerate() {
+                let ph = Arc::try_unwrap(jf.ph).ok().expect("unique ph");
+                let mut fbs = Bitstream::with_capacity(65536);
+                if jf.emit_sqh {
+                    write_sqh(&mut fbs, &self.sqh);
+                }
+                let sqh_prefix_bytes = fbs.byte_count();
+                write_intra_pic_hdr(&mut fbs, &self.sqh, &ph);
+                let after_hdr = fbs.byte_count();
+                let mut pranges = Vec::with_capacity(num_patches);
+                for p in 0..num_patches {
+                    let res = po[k * num_patches + p].get_mut().unwrap();
+                    let s = fbs.byte_count();
+                    fbs.write_raw_bytes(&res.bs_bytes);
+                    let e = fbs.byte_count();
+                    pranges.push((s, e));
+                }
+                items.push(Mutex::new(AiPostDirectItem {
+                    rec_pic: rpic,
+                    ph,
+                    raw_bs: fbs.as_slice().to_vec(),
+                    sqh_prefix_bytes,
+                    after_pic_hdr_len: after_hdr,
+                    patch_ranges: pranges,
+                    out_ready: None,
+                }));
+            }
+
+            let items_arc = Arc::new(items);
+            let sqh_c = Arc::clone(&self.sqh);
+            let items_c = Arc::clone(&items_arc);
+            self.pool.as_ref().unwrap().parallel_for(
+                w_len,
+                Arc::new(move |k| {
+                    let mut it = items_c[k].lock().unwrap();
+                    let AiPostDirectItem {
+                        ref mut rec_pic,
+                        ref ph,
+                        ref raw_bs,
+                        sqh_prefix_bytes,
+                        after_pic_hdr_len,
+                        ref mut patch_ranges,
+                        ..
+                    } = *it;
+
+                    deblock_pic(rec_pic, &sqh_c, ph, None);
+
+                    let md5_bytes = if emit_md5 {
+                        let digest = md5_pic_coded_u16(rec_pic);
+                        let mut ubs = Bitstream::with_capacity(32);
+                        write_pic_md5_user_data(&mut ubs, &digest);
+                        Some(ubs.as_slice().to_vec())
+                    } else {
+                        None
+                    };
+
+                    pic_pad_border(rec_pic);
+
+                    let mut pkt_bytes =
+                        Vec::with_capacity(raw_bs.len() + md5_bytes.as_ref().map_or(0, Vec::len));
+                    let md5_shift = if let Some(ref mb) = md5_bytes {
+                        pkt_bytes.extend_from_slice(&raw_bs[..after_pic_hdr_len]);
+                        pkt_bytes.extend_from_slice(mb);
+                        pkt_bytes.extend_from_slice(&raw_bs[after_pic_hdr_len..]);
+                        mb.len()
+                    } else {
+                        pkt_bytes.extend_from_slice(raw_bs);
+                        0
+                    };
+                    if md5_shift > 0 {
+                        for (s, e) in patch_ranges.iter_mut() {
+                            *s += md5_shift;
+                            *e += md5_shift;
+                        }
+                    }
+
+                    let stat = EncStat {
+                        has_pkt: true,
+                        pkt_bytes: pkt_bytes.len(),
+                        pic_type: PicType::I,
+                        doi: ph.doi,
+                        poi: ph.poi,
+                        qp: ph.picture_qp as i32,
+                    };
+                    let rec_owned = std::mem::replace(
+                        &mut it.rec_pic,
+                        Avs3Pic::new(8, 8, 32, sqh_c.bit_depth, false),
+                    );
+                    let ph_owned = std::mem::take(&mut it.ph);
+                    let pr_owned = std::mem::take(&mut it.patch_ranges);
+                    it.out_ready = Some(FppReadyFrame {
+                        rec_pic: rec_owned,
+                        ph: ph_owned,
+                        pkt_bytes,
+                        patch_ranges: pr_owned,
+                        sqh_prefix_bytes,
+                        stat,
+                    });
+                }),
+            );
+
+            let ready = Arc::try_unwrap(items_arc)
+                .ok()
+                .expect("unique items_arc")
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().out_ready.unwrap())
+                .collect();
+            return Ok(ready);
+        }
+
+        /* Two-stage LF path (ESAO / CCSAO / ALF / EALF) for AI wave */
+        let mut final_recs: Vec<Avs3Pic> = Vec::with_capacity(w_len);
+        let mut final_phs: Vec<Arc<Avs3PicHdr>> = Vec::with_capacity(w_len);
+        let mut final_patch_hdrs: Vec<Vec<Avs3PatchHdr>> = Vec::with_capacity(w_len);
+        let mut final_row_mt: Vec<bool> = Vec::with_capacity(w_len);
+        let mut final_emit_sqh: Vec<bool> = Vec::with_capacity(w_len);
+        let mut final_md5s: Vec<Option<Vec<u8>>> = Vec::with_capacity(w_len);
+
+        let use_inner_par =
+            self.eff_threads >= w_len * 2 && self.sqh.pic_height_in_luma >= 256;
+
+        if use_inner_par {
+            for (jf, rpic) in job_frames.into_iter().zip(rec_pics.into_iter()) {
+                let mut r_arc = Arc::new(rpic);
+                let mut ph_arc = jf.ph;
+                deblock_pic_with_pool(
+                    self.pool.as_ref(),
+                    self.eff_threads,
+                    &mut r_arc,
+                    &self.sqh,
+                    &ph_arc,
+                    None,
+                    &mut self.dbf_bands,
+                );
+                {
+                    let rec_m = Arc::get_mut(&mut r_arc).expect("unique r_arc");
+                    let ph_m = Arc::get_mut(&mut ph_arc).expect("unique ph_arc");
+                    let pool = self.pool.as_ref().unwrap();
+                    let par_for = |count: usize, f: Arc<dyn Fn(usize) + Send + Sync + 'static>| {
+                        pool.parallel_for(count, f);
+                    };
+                    if self.sqh.ccsao_enable_flag != 0 {
+                        let dbf_pic = self.ccsao_dbf_pic.get_or_insert_with(|| {
+                            Avs3Pic::new(
+                                self.sqh.horizontal_size as usize,
+                                self.sqh.vertical_size as usize,
+                                self.sqh.lcu_size,
+                                self.sqh.bit_depth,
+                                false,
+                            )
+                        });
+                        dbf_pic.y_buf.copy_from_slice(&rec_m.y_buf);
+                        dbf_pic.u_buf.copy_from_slice(&rec_m.u_buf);
+                        dbf_pic.v_buf.copy_from_slice(&rec_m.v_buf);
+                    }
+                    if self.sqh.esao_enable_flag != 0 {
+                        esao_encode_picture_par(
+                            &jf.orig_pic,
+                            rec_m,
+                            &self.sqh,
+                            ph_m,
+                            jf.lambda_sse,
+                            &par_for,
+                        );
+                    }
+                    if self.sqh.ccsao_enable_flag != 0 {
+                        let dbf_ref = self
+                            .ccsao_dbf_pic
+                            .as_ref()
+                            .expect("ccsao_dbf_pic snapshot initialized");
+                        ccsao_encode_picture_par(
+                            &jf.orig_pic,
+                            dbf_ref,
+                            rec_m,
+                            &self.sqh,
+                            ph_m,
+                            jf.lambda_sse,
+                            &par_for,
+                        );
+                    }
+                    if self.sqh.alf_enable_flag != 0 {
+                        alf_encode_picture_par_with_hist(
+                            &jf.orig_pic,
+                            rec_m,
+                            &self.sqh,
+                            ph_m,
+                            jf.lambda_sse,
+                            &par_for,
+                            None,
+                        );
+                    }
+                }
+                let mut r_owned = Arc::try_unwrap(r_arc).ok().expect("unique r_arc");
+                let md5_b = if emit_md5 {
+                    let digest = md5_pic_coded_u16(&r_owned);
+                    let mut ubs = Bitstream::with_capacity(32);
+                    write_pic_md5_user_data(&mut ubs, &digest);
+                    Some(ubs.as_slice().to_vec())
+                } else {
+                    None
+                };
+                pic_pad_border(&mut r_owned);
+                final_recs.push(r_owned);
+                final_phs.push(ph_arc);
+                final_patch_hdrs.push(jf.patch_hdrs);
+                final_row_mt.push(jf.row_mt_ae_sync);
+                final_emit_sqh.push(jf.emit_sqh);
+                final_md5s.push(md5_b);
+            }
+        } else {
+            struct AiPostLfItem {
+                orig_pic: Arc<Avs3Pic>,
+                rec_pic: Avs3Pic,
+                ph: Avs3PicHdr,
+                patch_hdrs: Vec<Avs3PatchHdr>,
+                row_mt_ae_sync: bool,
+                emit_sqh: bool,
+                lambda_sse: f64,
+                md5_bytes: Option<Vec<u8>>,
+            }
+
+            let items = job_frames
+                .into_iter()
+                .zip(rec_pics.into_iter())
+                .map(|(jf, rpic)| {
+                    let ph = Arc::try_unwrap(jf.ph).ok().expect("unique ph");
+                    Mutex::new(AiPostLfItem {
+                        orig_pic: jf.orig_pic,
+                        rec_pic: rpic,
+                        ph,
+                        patch_hdrs: jf.patch_hdrs,
+                        row_mt_ae_sync: jf.row_mt_ae_sync,
+                        emit_sqh: jf.emit_sqh,
+                        lambda_sse: jf.lambda_sse,
+                        md5_bytes: None,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let items_arc = Arc::new(items);
+            let sqh_c = Arc::clone(&self.sqh);
+            let items_c = Arc::clone(&items_arc);
+
+            self.pool.as_ref().unwrap().parallel_for(
+                w_len,
+                Arc::new(move |k| {
+                    let mut it = items_c[k].lock().unwrap();
+                    let AiPostLfItem {
+                        ref orig_pic,
+                        ref mut rec_pic,
+                        ref mut ph,
+                        lambda_sse,
+                        ref mut md5_bytes,
+                        ..
+                    } = *it;
+
+                    deblock_pic(rec_pic, &sqh_c, ph, None);
+
+                    let ccsao_dbf = if sqh_c.ccsao_enable_flag != 0 {
+                        let mut dbf_pic = Avs3Pic::new(
+                            sqh_c.horizontal_size as usize,
+                            sqh_c.vertical_size as usize,
+                            sqh_c.lcu_size,
+                            sqh_c.bit_depth,
+                            false,
+                        );
+                        dbf_pic.y_buf.copy_from_slice(&rec_pic.y_buf);
+                        dbf_pic.u_buf.copy_from_slice(&rec_pic.u_buf);
+                        dbf_pic.v_buf.copy_from_slice(&rec_pic.v_buf);
+                        Some(dbf_pic)
+                    } else {
+                        None
+                    };
+                    if sqh_c.esao_enable_flag != 0 {
+                        esao_encode_picture(orig_pic, rec_pic, &sqh_c, ph, lambda_sse);
+                    }
+                    if let Some(ref dbf_ref) = ccsao_dbf {
+                        ccsao_encode_picture(orig_pic, dbf_ref, rec_pic, &sqh_c, ph, lambda_sse);
+                    }
+                    if sqh_c.alf_enable_flag != 0 {
+                        alf_encode_picture_with_hist(
+                            orig_pic,
+                            rec_pic,
+                            &sqh_c,
+                            ph,
+                            lambda_sse,
+                            None,
+                        );
+                    }
+
+                    if emit_md5 {
+                        let digest = md5_pic_coded_u16(rec_pic);
+                        let mut ubs = Bitstream::with_capacity(32);
+                        write_pic_md5_user_data(&mut ubs, &digest);
+                        *md5_bytes = Some(ubs.as_slice().to_vec());
+                    }
+                    pic_pad_border(rec_pic);
+                }),
+            );
+
+            for m in Arc::try_unwrap(items_arc).ok().expect("unique items_arc") {
+                let it = m.into_inner().unwrap();
+                final_recs.push(it.rec_pic);
+                final_phs.push(Arc::new(it.ph));
+                final_patch_hdrs.push(it.patch_hdrs);
+                final_row_mt.push(it.row_mt_ae_sync);
+                final_emit_sqh.push(it.emit_sqh);
+                final_md5s.push(it.md5_bytes);
+            }
+        }
+
+        /* Stage 3: Flat W * num_patches parallel CABAC-only replay with solved LF params */
+        let phs_arc = Arc::new(final_phs);
+        let phts_arc = Arc::new(final_patch_hdrs);
+        let rmt_arc = Arc::new(final_row_mt);
+        {
+            let sqh_c = Arc::clone(&self.sqh);
+            let phs_c = Arc::clone(&phs_arc);
+            let phts_c = Arc::clone(&phts_arc);
+            let rmt_c = Arc::clone(&rmt_arc);
+            let po_c = Arc::clone(&self.patch_out);
+
+            self.pool.as_ref().unwrap().parallel_for_with_scratch(
+                &mut self.main_ws,
+                total_jobs,
+                move |ws, j| {
+                    let k = j / num_patches;
+                    let p = j % num_patches;
+                    let ph = &phs_c[k];
+                    let pht = &phts_c[k][p];
+                    let rmt = rmt_c[k];
+                    {
+                        let mut out = po_c[j].lock().unwrap();
+                        std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
+                    }
+                    ws.init_rec_pic(&sqh_c);
+                    let ws_rec = ws.rec_pic.as_mut().unwrap();
+                    ws_rec.doi = ph.doi;
+                    ws_rec.doi_mod = ph.decode_order_index as i32;
+                    ws_rec.poi = ph.poi;
+                    ws_rec.temporal_id = 0;
+                    ws_rec.pic_type = PicType::I;
+                    ws_rec.qp = ph.picture_qp as i32;
+                    ws_rec.cu_delta_qp_flag = ph.cu_delta_qp_flag;
+                    ws.bs.reset();
+
+                    replay_single_patch_with_lf(
+                        &sqh_c,
+                        ph,
+                        pht,
+                        p as u16,
+                        &ws.plan_buf,
+                        &mut ws.bs,
+                        &mut ws.ae_real,
+                        &mut ws.state,
+                        ws_rec,
+                        rmt,
+                    );
+                    clear_patch_scu_region(ws_rec, pht, lcu_size);
+
+                    let mut out = po_c[j].lock().unwrap();
+                    out.bs_bytes.clear();
+                    out.bs_bytes.extend_from_slice(ws.bs.as_slice());
+                    std::mem::swap(&mut ws.plan_buf, &mut out.plan_buf);
+                },
+            );
+        }
+
+        let final_phs = Arc::try_unwrap(phs_arc).ok().expect("unique phs_arc");
+        let po = Arc::get_mut(&mut self.patch_out).expect("unique patch_out");
+        let mut ready = Vec::with_capacity(w_len);
+
+        for (k, (((rpic, ph_arc), md5_b), emit_sqh)) in final_recs
+            .into_iter()
+            .zip(final_phs.into_iter())
+            .zip(final_md5s.into_iter())
+            .zip(final_emit_sqh.into_iter())
+            .enumerate()
+        {
+            let ph = Arc::try_unwrap(ph_arc).ok().expect("unique ph");
+            let mut fbs = Bitstream::with_capacity(65536);
+            if emit_sqh {
+                write_sqh(&mut fbs, &self.sqh);
+            }
+            let sqh_prefix_bytes = fbs.byte_count();
+            write_intra_pic_hdr(&mut fbs, &self.sqh, &ph);
+            let after_hdr = fbs.byte_count();
+            let mut pranges = Vec::with_capacity(num_patches);
+            for p in 0..num_patches {
+                let res = po[k * num_patches + p].get_mut().unwrap();
+                let s = fbs.byte_count();
+                fbs.write_raw_bytes(&res.bs_bytes);
+                let e = fbs.byte_count();
+                pranges.push((s, e));
+            }
+            let raw = fbs.as_slice();
+            let mut pkt_bytes = Vec::with_capacity(raw.len() + md5_b.as_ref().map_or(0, Vec::len));
+            let md5_shift = if let Some(ref mb) = md5_b {
+                pkt_bytes.extend_from_slice(&raw[..after_hdr]);
+                pkt_bytes.extend_from_slice(mb);
+                pkt_bytes.extend_from_slice(&raw[after_hdr..]);
+                mb.len()
+            } else {
+                pkt_bytes.extend_from_slice(raw);
+                0
+            };
+            if md5_shift > 0 {
+                for (s, e) in pranges.iter_mut() {
+                    *s += md5_shift;
+                    *e += md5_shift;
+                }
+            }
+            let stat = EncStat {
+                has_pkt: true,
+                pkt_bytes: pkt_bytes.len(),
+                pic_type: PicType::I,
+                doi: ph.doi,
+                poi: ph.poi,
+                qp: ph.picture_qp as i32,
+            };
+            ready.push(FppReadyFrame {
+                rec_pic: rpic,
+                ph,
+                pkt_bytes,
+                patch_ranges: pranges,
+                sqh_prefix_bytes,
                 stat,
             });
         }
@@ -13949,6 +16662,13 @@ impl EncCore {
         let slot_idx = dpb_alloc_slot_idx(dpb_m, &mut self.fpp_rec_pool)
             .ok_or_else(|| "DPB has no free picture slot".to_string())?;
         dpb_insert_pic(dpb_m, slot_idx, ready.rec_pic, &ready.ph);
+        if self.sqh.alf_enable_flag != 0 {
+            self.alf_history
+                .record(ready.stat.pic_type, ready.ph.temporal_id, &ready.ph);
+        }
+        if ready.sqh_prefix_bytes > 0 {
+            self.seq_hdr_emitted = true;
+        }
 
         self.last_coded_doi = ready.stat.doi;
         self.has_coded_pic = true;
@@ -13960,15 +16680,27 @@ impl EncCore {
         out_buf.clear();
         out_buf.extend_from_slice(&ready.pkt_bytes);
 
-        let pic_after_sc_bytes = out_buf.len().saturating_sub(4);
-        Arc::get_mut(&mut self.rc)
-            .expect("unique rc")
-            .update_after_frame_with_sc(
-                ready.stat.pic_type,
-                ready.stat.qp,
-                out_buf.len(),
-                pic_after_sc_bytes,
-            );
+        let pic_after_sc_bytes = out_buf.len().saturating_sub(ready.sqh_prefix_bytes + 4);
+        let rc_m = Arc::get_mut(&mut self.rc).expect("unique rc");
+        rc_m.update_after_frame_with_sc(
+            ready.stat.pic_type,
+            ready.stat.qp,
+            out_buf.len(),
+            pic_after_sc_bytes,
+        );
+        if self.cfg.pass == 1 {
+            let cplx = rc_m.compute_frame_cplx(ready.stat.qp, out_buf.len());
+            rc_m.record_pass1_stat(Pass1FrameStat {
+                doi: ready.stat.doi,
+                poi: ready.stat.poi,
+                pic_type: ready.stat.pic_type,
+                temporal_id: ready.ph.temporal_id,
+                qp: ready.stat.qp,
+                bytes: out_buf.len(),
+                sc_bytes: pic_after_sc_bytes,
+                cplx,
+            });
+        }
 
         Ok(ready.stat)
     }
@@ -13985,7 +16717,7 @@ impl Avs3Encoder {
         let params = PresetParams::from_preset(cfg.preset, cfg.tune);
         let is_placebo = cfg.preset.base_level() == Preset::Placebo;
         let eff_threads = resolve_threads(cfg.threads);
-        let rc = RateControl::new_with_crf(
+        let mut rc = RateControl::new_with_crf(
             &sqh,
             cfg.bitrate_kbps,
             cfg.crf,
@@ -13997,6 +16729,33 @@ impl Avs3Encoder {
             cfg.bbv_delay_enable,
             cfg.qp,
         );
+        rc.set_qcomp(cfg.qcomp);
+        if cfg.pass == 2 {
+            if cfg.bitrate_kbps == 0 {
+                return Err("--pass 2 requires --bitrate <kbps> > 0".to_string());
+            }
+            if cfg.crf.is_some() {
+                return Err("--pass 2 cannot be combined with --crf".to_string());
+            }
+            let stats_path = cfg.stats_path.as_deref().unwrap_or("avs3_2pass.log");
+            let p1_stats = read_pass1_stats_file(stats_path)?;
+            let vbv_enforced = rc.vbv_constrained || rc.vbv_capped || rc.bbv_delay_enable;
+            let plan = TwoPassPlan::solve(
+                &p1_stats,
+                rc.bitrate_bps,
+                rc.fps,
+                rc.qp_bd_offset,
+                rc.min_qp,
+                rc.max_qp,
+                rc.intra_period,
+                rc.qcomp,
+                vbv_enforced,
+                rc.maxrate_bps,
+                rc.buf_size_bits,
+                rc.bbv_level,
+            )?;
+            rc.attach_pass2_plan(plan);
+        }
         let eff_la_depth = if cfg.lookahead == 0 || params.is_zerolatency || cfg.intra_period == 1 {
             0
         } else {
@@ -14067,6 +16826,9 @@ impl Avs3Encoder {
                 main_ws: WorkerScratch::new(None),
                 pool,
                 patch_out: Arc::new(Vec::new()),
+                lcu_exports: Arc::new(Vec::new()),
+                row_plans: Arc::new(Vec::new()),
+                row_ae_snaps: Arc::new(Vec::new()),
                 dbf_bands: Arc::new(Vec::new()),
                 fpp_rec_pool: Vec::new(),
                 last_coded_doi: 0,
@@ -14074,6 +16836,7 @@ impl Avs3Encoder {
                 seq_hdr_emitted: false,
                 replay_pic: None,
                 ccsao_dbf_pic: None,
+                alf_history: AlfHistory::new(),
                 st_patch_plans: Vec::new(),
             },
             next_doi: 0,
@@ -14086,6 +16849,8 @@ impl Avs3Encoder {
             ready_head: 0,
             ready_cnt: 0,
             fpp_cache: VecDeque::new(),
+            ai_pending: VecDeque::new(),
+            ai_in_pool: Vec::new(),
             la_queue,
             sc_analyzer,
         })
@@ -14093,6 +16858,23 @@ impl Avs3Encoder {
 
     pub fn sqh(&self) -> &Avs3Sqh {
         &self.core.sqh
+    }
+
+    /// Write deterministic Pass-1 per-frame statistics file (strict ascending DOI order).
+    pub fn write_pass1_stats(&self) -> Result<(), String> {
+        let path = self
+            .core
+            .cfg
+            .stats_path
+            .as_deref()
+            .unwrap_or("avs3_2pass.log");
+        write_pass1_stats_file(
+            path,
+            &self.core.sqh,
+            self.core.cfg.gop_size,
+            self.core.cfg.intra_period,
+            self.core.rc.pass1_stats(),
+        )
     }
 
     fn alloc_wave_id(&mut self) -> u32 {
@@ -14426,7 +17208,9 @@ impl Avs3Encoder {
                 dst.poi = lf.poi;
                 dst.lookahead_cplx = Some(lf.frame_cplx);
                 dst.cutree_qp_off = lf.cutree_qp_off;
-                lf.poi
+                let p = lf.poi;
+                self.la_queue.recycle_pic(lf.pic);
+                p
             } else if let Some(pic) = direct_pic {
                 let dst = &mut self.ready_q[pos];
                 copy_pic_pixels(Arc::get_mut(&mut dst.pic).expect("unique ready_q pic"), pic);
@@ -14436,7 +17220,7 @@ impl Avs3Encoder {
                     .expect("unique cutree_qp_off")
                     .clear();
                 if let Some(ref mut an) = self.sc_analyzer {
-                    let _ = an.analyze_scenecut_only(&dst.pic);
+                    let _ = an.analyze_scenecut_only(&dst.pic, self.core.pool.as_ref());
                 }
                 pic.poi
             } else {
@@ -14463,7 +17247,9 @@ impl Avs3Encoder {
             slot.lookahead_cplx = Some(lf.frame_cplx);
             slot.cutree_qp_off = lf.cutree_qp_off;
             slot.force_keyframe = false;
-            (lf.poi, lf.sc_stats)
+            let res = (lf.poi, lf.sc_stats);
+            self.la_queue.recycle_pic(lf.pic);
+            res
         } else if let Some(pic) = direct_pic {
             let slot = &mut self.gop_buf[cur_idx];
             copy_pic_pixels(Arc::get_mut(&mut slot.pic).expect("unique gop_buf pic"), pic);
@@ -14474,7 +17260,7 @@ impl Avs3Encoder {
                 .clear();
             slot.force_keyframe = false;
             let st = if let Some(ref mut an) = self.sc_analyzer {
-                an.analyze_scenecut_only(&slot.pic)
+                an.analyze_scenecut_only(&slot.pic, self.core.pool.as_ref())
             } else {
                 ScenecutStats::default()
             };
@@ -14525,9 +17311,108 @@ impl Avs3Encoder {
 
         /* Low-delay path (AI & LD-P) */
         if self.core.sqh.low_delay != 0 {
-            let (mut la_frame_opt, direct_pic_opt) = if self.la_queue.is_active() {
+            let ai_fpp_active = self.core.cfg.intra_period == 1
+                && self.core.cfg.frame_threads
+                && !self.core.cfg.flush_per_frame
+                && !self.core.rc.enabled
+                && !self.core.rc.vbv_capped
+                && !self.core.rc.is_pass2()
+                && !self.core.cfg.bbv_delay_enable
+                && self.core.pool.is_some();
+            if ai_fpp_active {
+                /* Step 1: Ingest incoming AI frame first so no input picture is ever dropped */
                 if let Some(pic) = in_pic {
-                    self.la_queue.push_frame(pic, self.core.sqh.lcu_size);
+                    let mut dst = self.ai_in_pool.pop().unwrap_or_else(|| {
+                        Arc::new(Avs3Pic::new(
+                            self.core.sqh.horizontal_size as usize,
+                            self.core.sqh.vertical_size as usize,
+                            self.core.sqh.lcu_size,
+                            self.core.sqh.bit_depth,
+                            false,
+                        ))
+                    });
+                    {
+                        let dst_m = Arc::get_mut(&mut dst).expect("unique ai_in_pool pic");
+                        copy_pic_pixels(dst_m, pic);
+                        dst_m.poi = pic.poi;
+                    }
+                    self.ai_pending.push_back(dst);
+                }
+
+                /* Step 2: Emit next already-encoded AI FPP frame in strict DOI == POI order */
+                if let Some(ready) = self.fpp_cache.pop_front() {
+                    let stat = self.core.commit_fpp_frame(ready, out_buf, on_patch)?;
+                    return Ok(Some(stat));
+                }
+
+                /* Step 3: Trigger AI wave when full (eff_threads.min(8)) or flushing */
+                let ai_wave_len = self.core.eff_threads.min(8).max(2);
+                if self.ai_pending.len() >= ai_wave_len
+                    || (in_pic.is_none() && !self.ai_pending.is_empty())
+                {
+                    let n = self.ai_pending.len().min(ai_wave_len);
+                    if n == 1 {
+                        let pic_arc = self.ai_pending.pop_front().unwrap();
+                        let doi = self.next_doi;
+                        self.next_doi += 1;
+                        let poi = pic_arc.poi;
+                        self.last_keyframe_poi = poi;
+                        let stat = self.core.encode_frame(
+                            &pic_arc,
+                            PicType::I,
+                            doi,
+                            poi,
+                            0,
+                            255,
+                            self.core.cfg.qp,
+                            None,
+                            None,
+                            0,
+                            out_buf,
+                            on_patch,
+                        )?;
+                        self.ai_in_pool.push(pic_arc);
+                        return Ok(Some(stat));
+                    }
+
+                    let mut wave_inputs = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let pic_arc = self.ai_pending.pop_front().unwrap();
+                        let doi = self.next_doi;
+                        self.next_doi += 1;
+                        let poi = pic_arc.poi;
+                        self.last_keyframe_poi = poi;
+                        wave_inputs.push(FppFrameInput {
+                            orig_pic: pic_arc,
+                            doi,
+                            poi,
+                            temporal_id: 0,
+                            leaf_tid: 255,
+                            qp: self.core.cfg.qp,
+                            lookahead_cplx: None,
+                            cutree_qp_off: None,
+                        });
+                    }
+                    let mut ready_frames = self.core.encode_ai_fpp_wave(&wave_inputs)?;
+                    for wi in wave_inputs {
+                        self.ai_in_pool.push(wi.orig_pic);
+                    }
+                    let mut it = ready_frames.drain(..);
+                    let first = it.next().expect("non-empty AI FPP wave");
+                    for rf in it {
+                        self.fpp_cache.push_back(rf);
+                    }
+                    let stat = self.core.commit_fpp_frame(first, out_buf, on_patch)?;
+                    return Ok(Some(stat));
+                }
+
+                return Ok(None);
+            }
+
+            let (la_frame_opt, direct_pic_opt) = if self.la_queue.is_active() {
+                if let Some(pic) = in_pic {
+                    self.la_queue
+                        .push_frame(pic, self.core.sqh.lcu_size, self.core.pool.as_ref());
                     if self.la_queue.len() <= self.la_queue.depth {
                         return Ok(None);
                     }
@@ -14539,33 +17424,31 @@ impl Avs3Encoder {
                 (None, in_pic)
             };
 
-            let (poi, la_cplx, cutree_opt, sc_stats): (
-                i32,
-                Option<f64>,
-                Option<&Arc<Vec<i8>>>,
-                ScenecutStats,
-            ) = if let Some(ref mut lf) = la_frame_opt {
-                std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
-                let ct = if lf.cutree_qp_off.is_empty() {
-                    None
+            let mut cutree_holder: Option<Arc<Vec<i8>>> = None;
+            let (poi, la_cplx, sc_stats): (i32, Option<f64>, ScenecutStats) =
+                if let Some(mut lf) = la_frame_opt {
+                    std::mem::swap(&mut self.gop_buf[0].pic, &mut lf.pic);
+                    let res = (lf.poi, Some(lf.frame_cplx), lf.sc_stats);
+                    if !lf.cutree_qp_off.is_empty() {
+                        cutree_holder = Some(lf.cutree_qp_off);
+                    }
+                    self.la_queue.recycle_pic(lf.pic);
+                    res
+                } else if let Some(pic) = direct_pic_opt {
+                    copy_pic_pixels(
+                        Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
+                        pic,
+                    );
+                    let st = if let Some(ref mut an) = self.sc_analyzer {
+                        an.analyze_scenecut_only(&self.gop_buf[0].pic, self.core.pool.as_ref())
+                    } else {
+                        ScenecutStats::default()
+                    };
+                    (pic.poi, None, st)
                 } else {
-                    Some(&lf.cutree_qp_off)
+                    return Ok(None);
                 };
-                (lf.poi, Some(lf.frame_cplx), ct, lf.sc_stats)
-            } else if let Some(pic) = direct_pic_opt {
-                copy_pic_pixels(
-                    Arc::get_mut(&mut self.gop_buf[0].pic).expect("unique gop_buf pic"),
-                    pic,
-                );
-                let st = if let Some(ref mut an) = self.sc_analyzer {
-                    an.analyze_scenecut_only(&self.gop_buf[0].pic)
-                } else {
-                    ScenecutStats::default()
-                };
-                (pic.poi, None, None, st)
-            } else {
-                return Ok(None);
-            };
+            let cutree_opt = cutree_holder.as_ref();
 
             let doi = self.next_doi;
             self.next_doi += 1;
@@ -14625,7 +17508,8 @@ impl Avs3Encoder {
         /* Step 1: Ingest incoming frame first so no input picture is ever dropped while draining fpp_cache */
         if self.la_queue.is_active() {
             if let Some(pic) = in_pic {
-                self.la_queue.push_frame(pic, self.core.sqh.lcu_size);
+                self.la_queue
+                    .push_frame(pic, self.core.sqh.lcu_size, self.core.pool.as_ref());
                 if self.la_queue.len() > self.la_queue.depth {
                     if let Some(lf) = self.la_queue.pop_analyzed() {
                         self.ingest_rab_frame(Some(lf), None, gop_size);
@@ -14661,10 +17545,12 @@ impl Avs3Encoder {
         }
 
         /* Step 3: Lossless RA-B Frame-Parallel Wave dispatch when eligible */
-        let fpp_allowed = self.core.pool.is_some()
+        let fpp_allowed = self.core.cfg.frame_threads
+            && self.core.pool.is_some()
             && self.core.seq_hdr_emitted
             && !self.core.rc.enabled
             && !self.core.rc.vbv_capped
+            && !self.core.rc.is_pass2()
             && !self.core.cfg.bbv_delay_enable;
         if fpp_allowed {
             let w_id = self.ready_q[self.ready_head].wave_id;
@@ -16129,13 +19015,21 @@ mod tests {
                 rc_lcu_qp_off: 0,
                 cutree_qp_map: None,
                 cutree_bw: 0,
+                vaq_qp_map: None,
+                vaq_bw: 0,
+                orig_ac_prefix: None,
+                orig_ac_pw: 0,
+                psy_rd_scale: 0.0,
+                psy_rdoq: 0.0,
+                chroma_wt_cb: 1.0,
+                chroma_wt_cr: 1.0,
                 lcu_x0: 0,
                 lcu_y0: 0,
             };
 
             for ist_flag in 0u8..2u8 {
                 let mut rec_a = Avs3Pic::new(128, 128, 128, 8, true);
-                rec_a.patch_id.fill(u16::MAX);
+                rec_a.reset_patch_ids(u16::MAX);
                 let mut rec_b = rec_a.clone();
                 let mut ae_a = MaecEncoder::new_rdo(PicType::I);
                 let mut ae_b = MaecEncoder::new_rdo(PicType::I);
@@ -16175,7 +19069,7 @@ mod tests {
                     &sc_b.res_in[..256], 16, &mut sc_b.coeff_y[..256], &mut sc_b.res_rec[..256], 16,
                     &mut sc_b.fwd_coeff, &mut sc_b.dq_coeff, 16, 16, cand_b.qp_y, 8, true, tr_type, tr_type,
                     parity, Some((&ae_b, calc_lambda_sse(cand_b.qp_y, PicType::I), true)),
-                    &fw.ph.wq,
+                    &fw.ph.wq, fw.psy_rdoq,
                 );
                 if nnz_y > 0 {
                     recon_block(&sc_b.pred_y[..256], 16, &sc_b.res_rec[..256], 16, &mut sc_b.rec_y[..256], 16, 16, 16, 8);
@@ -16249,13 +19143,21 @@ mod tests {
                 rc_lcu_qp_off: 0,
                 cutree_qp_map: None,
                 cutree_bw: 0,
+                vaq_qp_map: None,
+                vaq_bw: 0,
+                orig_ac_prefix: None,
+                orig_ac_pw: 0,
+                psy_rd_scale: 0.0,
+                psy_rdoq: 0.0,
+                chroma_wt_cb: 1.0,
+                chroma_wt_cr: 1.0,
                 lcu_x0: 0,
                 lcu_y0: 0,
             };
 
             let mut rec_base = Avs3Pic::new(128, 128, 128, 8, true);
             rec_base.poi = 2;
-            rec_base.patch_id.fill(u16::MAX);
+            rec_base.reset_patch_ids(u16::MAX);
             let mut ae = MaecEncoder::new_rdo(PicType::B);
             let ae_mark = ae.rdo_checkpoint();
             let mut st = TreeState::default();
@@ -16322,8 +19224,7 @@ mod tests {
                 assert_eq!(rec_fast.y_buf, rec_full.y_buf, "P0-3 SBT/IST Y recon mismatch ist={ist} sbt={sinfo}");
                 assert_eq!(rec_fast.u_buf, rec_full.u_buf, "P0-3 SBT/IST U recon mismatch ist={ist} sbt={sinfo}");
                 assert_eq!(rec_fast.v_buf, rec_full.v_buf, "P0-3 SBT/IST V recon mismatch ist={ist} sbt={sinfo}");
-                assert_eq!(rec_fast.coded_flag, rec_full.coded_flag);
-                assert_eq!(rec_fast.pred_mode, rec_full.pred_mode);
+                assert_eq!(rec_fast.scu_hot, rec_full.scu_hot);
             }
         }
 
@@ -16361,7 +19262,7 @@ mod tests {
                 .map(|p| patch_hdr_init(&sqh, &ph, p))
                 .collect();
             let mut rec_pic = Avs3Pic::new(256, 128, 128, 8, true);
-            rec_pic.patch_id.fill(u16::MAX);
+            rec_pic.reset_patch_ids(u16::MAX);
             let mut plans: Vec<PatchPlanBuf> = (0..num_patches).map(|_| PatchPlanBuf::default()).collect();
             let mut bs_tmp = Bitstream::with_capacity(16384);
             let mut ae_real = MaecEncoder::new(PicType::I, 16384);
@@ -16373,9 +19274,9 @@ mod tests {
             for p in 0..num_patches {
                 encode_single_patch(
                     &sqh, &dpb, &ph, &patch_hdrs[p], &orig, p as u16, lambda_sse, lambda_sad,
-                    params, RdoqMode::Full, false, None, &rc, None, 0, &mut bs_tmp, &mut ae_real,
-                    &mut ae_rdo, &mut state, &mut arena, &mut scratch, &mut rec_pic,
-                    Some(&mut plans[p]),
+                    params, RdoqMode::Full, false, None, &rc, None, 0, None, 0, None, 0, 0.0, 0.0,
+                    1.0, 1.0, &mut bs_tmp, &mut ae_real, &mut ae_rdo, &mut state, &mut arena,
+                    &mut scratch, &mut rec_pic, Some(&mut plans[p]), false,
                 );
             }
             deblock_pic(&mut rec_pic, &sqh, &ph, Some(&dpb));
@@ -16385,9 +19286,9 @@ mod tests {
             alf_encode_picture(&orig, &mut rec_pic, &sqh, &mut ph, lambda_sse);
 
             let mut rp_fast = Avs3Pic::new(256, 128, 128, 8, true);
-            rp_fast.patch_id.fill(u16::MAX);
+            rp_fast.reset_patch_ids(u16::MAX);
             let mut rp_full = Avs3Pic::new(256, 128, 128, 8, true);
-            rp_full.patch_id.fill(u16::MAX);
+            rp_full.reset_patch_ids(u16::MAX);
             let mut bs_fast = Bitstream::with_capacity(16384);
             let mut bs_full = Bitstream::with_capacity(16384);
 
@@ -16395,7 +19296,7 @@ mod tests {
                 bs_fast.reset();
                 replay_single_patch_with_lf(
                     &sqh, &ph, &patch_hdrs[p], p as u16, &plans[p],
-                    &mut bs_fast, &mut ae_real, &mut state, &mut rp_fast,
+                    &mut bs_fast, &mut ae_real, &mut state, &mut rp_fast, false,
                 );
 
                 // Reference full Stage-3 replay via replay_tree_node (recomputing MC/Intra/TQ/RDOQ)
@@ -16410,7 +19311,10 @@ mod tests {
                     sqh: &sqh, dpb: &dpb, ph: &ph, pht, orig_pic: &orig, patch_id: p as u16,
                     lambda_sse, lambda_sad, params, rdoq_enable: true, rdoq_mode: RdoqMode::Full,
                     is_placebo: false, pir_force_intra: false, pir_max_ref_x: None,
-                    rc_lcu_qp_off: 0, cutree_qp_map: None, cutree_bw: 0, lcu_x0: 0, lcu_y0: 0,
+                    rc_lcu_qp_off: 0, cutree_qp_map: None, cutree_bw: 0, vaq_qp_map: None, vaq_bw: 0,
+                    orig_ac_prefix: None, orig_ac_pw: 0, psy_rd_scale: 0.0, psy_rdoq: 0.0,
+                    chroma_wt_cb: 1.0, chroma_wt_cr: 1.0,
+                    lcu_x0: 0, lcu_y0: 0,
                 };
                 // Relocate ISC offsets inside a local PlanRec copy for reference replay_tree_node
                 let mut ref_recs = plans[p].recs.clone();
@@ -17120,7 +20024,7 @@ mod tests {
                 .collect();
             let mut rec_pic = Avs3Pic::new(256, 128, 128, 8, true);
             rec_pic.poi = 1;
-            rec_pic.patch_id.fill(u16::MAX);
+            rec_pic.reset_patch_ids(u16::MAX);
             let mut plans: Vec<PatchPlanBuf> = (0..num_patches).map(|_| PatchPlanBuf::default()).collect();
             let mut bs_tmp = Bitstream::with_capacity(16384);
             let mut ae_real = MaecEncoder::new(PicType::P, 16384);
@@ -17132,9 +20036,9 @@ mod tests {
             for p in 0..num_patches {
                 encode_single_patch(
                     &sqh, &dpb, &ph1, &patch_hdrs[p], &orig1, p as u16, lambda_sse, lambda_sad,
-                    params, RdoqMode::Top2, false, None, &rc, None, 0, &mut bs_tmp, &mut ae_real,
-                    &mut ae_rdo, &mut state, &mut arena, &mut scratch, &mut rec_pic,
-                    Some(&mut plans[p]),
+                    params, RdoqMode::Top2, false, None, &rc, None, 0, None, 0, None, 0, 0.0, 0.0,
+                    1.0, 1.0, &mut bs_tmp, &mut ae_real, &mut ae_rdo, &mut state, &mut arena,
+                    &mut scratch, &mut rec_pic, Some(&mut plans[p]), false,
                 );
             }
 
@@ -17156,10 +20060,10 @@ mod tests {
 
             let mut rp_fast = Avs3Pic::new(256, 128, 128, 8, true);
             rp_fast.poi = 1;
-            rp_fast.patch_id.fill(u16::MAX);
+            rp_fast.reset_patch_ids(u16::MAX);
             let mut rp_full = Avs3Pic::new(256, 128, 128, 8, true);
             rp_full.poi = 1;
-            rp_full.patch_id.fill(u16::MAX);
+            rp_full.reset_patch_ids(u16::MAX);
             let mut bs_fast = Bitstream::with_capacity(16384);
             let mut bs_full = Bitstream::with_capacity(16384);
 
@@ -17167,7 +20071,7 @@ mod tests {
                 bs_fast.reset();
                 replay_single_patch_with_lf(
                     &sqh, &ph1, &patch_hdrs[p], p as u16, &plans[p],
-                    &mut bs_fast, &mut ae_real, &mut state, &mut rp_fast,
+                    &mut bs_fast, &mut ae_real, &mut state, &mut rp_fast, false,
                 );
 
                 bs_full.reset();
@@ -17181,7 +20085,10 @@ mod tests {
                     sqh: &sqh, dpb: &dpb, ph: &ph1, pht, orig_pic: &orig1, patch_id: p as u16,
                     lambda_sse, lambda_sad, params, rdoq_enable: true, rdoq_mode: RdoqMode::Top2,
                     is_placebo: false, pir_force_intra: false, pir_max_ref_x: None,
-                    rc_lcu_qp_off: 0, cutree_qp_map: None, cutree_bw: 0, lcu_x0: 0, lcu_y0: 0,
+                    rc_lcu_qp_off: 0, cutree_qp_map: None, cutree_bw: 0, vaq_qp_map: None, vaq_bw: 0,
+                    orig_ac_prefix: None, orig_ac_pw: 0, psy_rd_scale: 0.0, psy_rdoq: 0.0,
+                    chroma_wt_cb: 1.0, chroma_wt_cr: 1.0,
+                    lcu_x0: 0, lcu_y0: 0,
                 };
                 let total_lcus = pht.lcu_w * pht.lcu_h;
                 let mut lcu_done = 0usize;
@@ -17320,7 +20227,11 @@ mod tests {
             let mut enc = Avs3Encoder::new(&cfg).expect("create M9W2 EVS encoder");
             let orig = make_scc_frame(256, 128, bd);
             let mut out = Vec::new();
-            let st = enc.encode(Some(&orig), &mut out).unwrap().unwrap();
+            let st = enc
+                .encode(Some(&orig), &mut out)
+                .unwrap()
+                .or_else(|| enc.encode(None, &mut out).unwrap())
+                .unwrap();
             assert!(st.has_pkt && !out.is_empty());
             let mut rec_all = Vec::new();
             let rec = enc.pop_recon(false).unwrap();
@@ -17367,7 +20278,7 @@ mod tests {
                 .map(|p| patch_hdr_init(&sqh, &ph, p))
                 .collect();
             let mut rec_pic = Avs3Pic::new(256, 128, 128, 8, true);
-            rec_pic.patch_id.fill(u16::MAX);
+            rec_pic.reset_patch_ids(u16::MAX);
             let mut plans: Vec<PatchPlanBuf> = (0..num_patches).map(|_| PatchPlanBuf::default()).collect();
             let mut bs_tmp = Bitstream::with_capacity(16384);
             let mut ae_real = MaecEncoder::new(PicType::I, 16384);
@@ -17379,9 +20290,9 @@ mod tests {
             for p in 0..num_patches {
                 encode_single_patch(
                     &sqh, &dpb, &ph, &patch_hdrs[p], &orig, p as u16, lambda_sse, lambda_sad,
-                    params, RdoqMode::Off, false, None, &rc, None, 0, &mut bs_tmp, &mut ae_real,
-                    &mut ae_rdo, &mut state, &mut arena, &mut scratch, &mut rec_pic,
-                    Some(&mut plans[p]),
+                    params, RdoqMode::Off, false, None, &rc, None, 0, None, 0, None, 0, 0.0, 0.0,
+                    1.0, 1.0, &mut bs_tmp, &mut ae_real, &mut ae_rdo, &mut state, &mut arena,
+                    &mut scratch, &mut rec_pic, Some(&mut plans[p]), false,
                 );
             }
             let evs_cu_cnt: usize = plans
@@ -17402,19 +20313,19 @@ mod tests {
             alf_encode_picture(&orig, &mut rec_pic, &sqh, &mut ph, lambda_sse);
 
             let mut rp1 = Avs3Pic::new(256, 128, 128, 8, true);
-            rp1.patch_id.fill(u16::MAX);
+            rp1.reset_patch_ids(u16::MAX);
             let mut rp2 = Avs3Pic::new(256, 128, 128, 8, true);
-            rp2.patch_id.fill(u16::MAX);
+            rp2.reset_patch_ids(u16::MAX);
             let mut bs1 = Bitstream::with_capacity(16384);
             let mut bs2 = Bitstream::with_capacity(16384);
             for p in 0..num_patches {
                 bs1.reset();
                 replay_single_patch_with_lf(
-                    &sqh, &ph, &patch_hdrs[p], p as u16, &plans[p], &mut bs1, &mut ae_real, &mut state, &mut rp1,
+                    &sqh, &ph, &patch_hdrs[p], p as u16, &plans[p], &mut bs1, &mut ae_real, &mut state, &mut rp1, false,
                 );
                 bs2.reset();
                 replay_single_patch_with_lf(
-                    &sqh, &ph, &patch_hdrs[p], p as u16, &plans[p], &mut bs2, &mut ae_real, &mut state, &mut rp2,
+                    &sqh, &ph, &patch_hdrs[p], p as u16, &plans[p], &mut bs2, &mut ae_real, &mut state, &mut rp2, false,
                 );
                 assert_eq!(bs1.as_slice(), bs2.as_slice(), "EVS Stage-3 replay not deterministic on patch {p}");
             }
@@ -17500,7 +20411,11 @@ mod tests {
             let mut pic = make_pattern_pic(128, 64, 8, 7);
             pic.poi = 0;
             let mut out = Vec::new();
-            let st = enc.encode(Some(&pic), &mut out).unwrap().unwrap();
+            let st = enc
+                .encode(Some(&pic), &mut out)
+                .unwrap()
+                .or_else(|| enc.encode(None, &mut out).unwrap())
+                .unwrap();
             assert!(st.has_pkt && !out.is_empty());
             set_simd_enabled(true);
             out
@@ -17726,5 +20641,1106 @@ mod tests {
         assert_eq!(sc_r1, sc_r8, "Scenecut+DynGOP 8T vs 1T recon mismatch");
         assert_eq!(sc_t1, sc_s0, "Scenecut+DynGOP SIMD vs scalar bitstream mismatch");
         assert_eq!(sc_r1, sc_rs, "Scenecut+DynGOP SIMD vs scalar recon mismatch");
+    }
+
+    #[test]
+    fn test_vaq_map_modes_and_bounds() {
+        /* 1. Uniform bright picture -> all 0 offsets across Modes 1/2/3 */
+        let mut flat = Avs3Pic::new(128, 128, 64, 8, false);
+        for y in 0..128 {
+            flat.y_row_mut(y as isize)[..128].fill(140);
+        }
+        for y in 0..64 {
+            flat.u_row_mut(y as isize)[..64].fill(128);
+            flat.v_row_mut(y as isize)[..64].fill(128);
+        }
+        pic_pad_coded_area(&mut flat);
+        assert!(compute_vaq_qp_map(&flat, 0, 1.0, 8).is_none());
+        assert!(compute_vaq_qp_map(&flat, 1, 0.0, 8).is_none());
+        for mode in 1u8..=3u8 {
+            let (m, bw) = compute_vaq_qp_map(&flat, mode, 1.0, 8).unwrap();
+            assert_eq!(bw, 8);
+            assert!(m.iter().all(|&v| v == 0), "uniform bright frame mode {mode} should be all 0");
+        }
+
+        /* 2. Synthetic frame with 3 distinct spatial regions (non-mod-16 height 104, like 1080p):
+         * - Left-top (x < 64, y < 64): flat bright (Y = 180)
+         * - Left-bottom (x < 64, y >= 64): flat dark (Y = 24)
+         * - Right half (x >= 64): high-frequency checkerboard texture (Y = 30 / 230) */
+        let make_synth = |bd: i32| -> Avs3Pic {
+            let sh = (bd - 8).max(0);
+            let mut pic = Avs3Pic::new(128, 104, 64, bd, false);
+            for y in 0..104 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..128 {
+                    let v8 = if x >= 64 {
+                        if ((x ^ y) & 1) != 0 { 230u16 } else { 30u16 }
+                    } else if y < 64 {
+                        180u16
+                    } else {
+                        24u16
+                    };
+                    row[x] = v8 << sh;
+                }
+            }
+            for y in 0..52 {
+                pic.u_row_mut(y as isize)[..64].fill(128u16 << sh);
+                pic.v_row_mut(y as isize)[..64].fill(128u16 << sh);
+            }
+            pic_pad_coded_area(&mut pic);
+            pic
+        };
+
+        let pic8 = make_synth(8);
+        let pic10 = make_synth(10);
+
+        let (m1, bw1) = compute_vaq_qp_map(&pic8, 1, 1.0, 8).unwrap();
+        let (m2, bw2) = compute_vaq_qp_map(&pic8, 2, 1.0, 8).unwrap();
+        let (m3, bw3) = compute_vaq_qp_map(&pic8, 3, 1.0, 8).unwrap();
+        let (m3_10, bw3_10) = compute_vaq_qp_map(&pic10, 3, 1.0, 10).unwrap();
+        assert_eq!((bw1, bw2, bw3, bw3_10), (8, 8, 8, 8));
+        assert_eq!(m3.len(), 8 * 7);
+        assert_eq!(m3.as_slice(), m3_10.as_slice(), "8-bit vs 10-bit VAQ scaling must match");
+
+        for &v in m1.iter().chain(m2.iter()) {
+            assert!((-6..=6).contains(&v), "Mode 1/2 VAQ offset {v} out of [-6, 6]");
+        }
+        for &v in m3.iter() {
+            assert!((-8..=6).contains(&v), "Mode 3 VAQ offset {v} out of [-8, 6]");
+        }
+
+        /* Direction checks: flat bright < 0, textured > 0, dark block strictly lower in Mode 3 vs Mode 2 */
+        let idx_flat_bright = 1 * bw1 + 1; // (16, 16)
+        let idx_flat_dark = 5 * bw1 + 1;   // (16, 80)
+        let idx_textured = 1 * bw1 + 5;    // (80, 16)
+        assert!(m1[idx_flat_bright] < 0 && m1[idx_textured] > 0);
+        assert!(m2[idx_flat_bright] < 0 && m2[idx_textured] > 0);
+        assert!(
+            m3[idx_flat_dark] < m2[idx_flat_dark],
+            "Mode 3 dark bias ({}) must be strictly below Mode 2 ({})",
+            m3[idx_flat_dark],
+            m2[idx_flat_dark]
+        );
+    }
+
+    #[test]
+    fn test_psy_rd_orig_prefix_matches_direct() {
+        for bd in [8i32, 10i32] {
+            let mut pic = make_pattern_pic(192, 128, bd, 13);
+            pic_pad_coded_area(&mut pic);
+            let (prefix, pw) = compute_orig_ac_prefix(&pic);
+
+            for &(x, y, w, h) in &[
+                (0usize, 0usize, 4usize, 4usize),
+                (4, 8, 8, 16),
+                (16, 12, 16, 16),
+                (32, 0, 32, 64),
+                (64, 64, 64, 64),
+                (12, 20, 48, 24),
+                (0, 0, 192, 128),
+            ] {
+                let got = orig_ac_energy_rect(&prefix, pw, x, y, w, h);
+                let expected = ac_energy_u16(
+                    &pic.y_buf[pic.y_offset(x as isize, y as isize)..],
+                    pic.stride_y,
+                    w,
+                    h,
+                ) as u64;
+                assert_eq!(
+                    got, expected,
+                    "2D AC prefix mismatch bd={bd} rect=({x},{y},{w},{h})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_opt522_vaq_psy_determinism_st_mt() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 128, 64, 8, false);
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let v = if x < 128 {
+                        /* Smooth dark gradient region */
+                        (20 + ((x + y + t * 2) >> 3)).min(90) as Pel
+                    } else {
+                        /* High-frequency textured region */
+                        let sx = (x + t * 3) as i32;
+                        let sy = (y + t * 2) as i32;
+                        (60 + (((sx * 7 + sy * 5) ^ (sx * 3)) & 159)) as Pel
+                    };
+                    row[x] = v;
+                }
+            }
+            for y in 0..64 {
+                pic.u_row_mut(y as isize)[..128].fill(116);
+                pic.v_row_mut(y as isize)[..128].fill(140);
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_vaq_psy = |aq_mode: u8, psy_rd: f32, psy_rdoq: f32, threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Medium, Tune::Default);
+            cfg.qp = 30;
+            cfg.intra_period = 16;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.lookahead = 0;
+            cfg.scenecut_thresh = 0;
+            cfg.aq_mode = aq_mode;
+            cfg.aq_strength = 1.0;
+            cfg.psy_rd = psy_rd;
+            cfg.psy_rdoq = psy_rdoq;
+            cfg.cudqp_enable = aq_mode > 0;
+            cfg.esao_enable = true;
+            cfg.alf_enable = true;
+            cfg.ccsao_enable = false;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.2.2 VAQ+Psy encoder");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..5 {
+                let p = make_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        let (bs_off, _) = run_vaq_psy(0, 0.0, 0.0, 1, true);
+        let (bs_t1, rec_t1) = run_vaq_psy(3, 1.0, 0.8, 1, true);
+        let (bs_t4, rec_t4) = run_vaq_psy(3, 1.0, 0.8, 4, true);
+        let (bs_s0, rec_s0) = run_vaq_psy(3, 1.0, 0.8, 1, false);
+        assert_ne!(bs_off, bs_t1, "VAQ-3 + Psy-RD + Psy-RDOQ must alter bitstream vs off");
+        assert_eq!(bs_t1, bs_t4, "5.2.2 VAQ+Psy RA-B Multi-Patch+FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(rec_t1, rec_t4, "5.2.2 VAQ+Psy RA-B Multi-Patch+FPP 4T vs 1T recon mismatch");
+        assert_eq!(bs_t1, bs_s0, "5.2.2 VAQ+Psy SIMD vs scalar bitstream mismatch");
+        assert_eq!(rec_t1, rec_s0, "5.2.2 VAQ+Psy SIMD vs scalar recon mismatch");
+    }
+
+    #[test]
+    fn test_adaptive_chroma_qp_saturation_response() {
+        let make_chroma_pic = |bd: i32, u_val8: u16, v_val8: u16, u_alt8: u16, v_alt8: u16| -> Avs3Pic {
+            let sh = (bd - 8).max(0);
+            let mut pic = Avs3Pic::new(128, 128, 64, bd, false);
+            for y in 0..128 {
+                pic.y_row_mut(y as isize)[..128].fill(128u16 << sh);
+            }
+            for y in 0..64 {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..64 {
+                        u[x] = (if ((x + y) & 1) == 0 { u_val8 } else { u_alt8 }) << sh;
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..64 {
+                        v[x] = (if ((x + y) & 1) == 0 { v_val8 } else { v_alt8 }) << sh;
+                    }
+                }
+            }
+            pic
+        };
+
+        for bd in [8i32, 10i32] {
+            /* 1. Monochrome / neutral gray -> +2 on both planes */
+            let gray = make_chroma_pic(bd, 128, 128, 128, 128);
+            assert_eq!(compute_adaptive_chroma_qp_deltas(&gray, bd, 0, 0), (2, 2));
+
+            /* 2. Moderate natural chroma (|c - 128| = 20, std = 0 -> score = 13.0 in [10, 22)) -> 0 */
+            let nat = make_chroma_pic(bd, 148, 108, 148, 108);
+            assert_eq!(compute_adaptive_chroma_qp_deltas(&nat, bd, 0, 0), (0, 0));
+
+            /* 3. High-saturation red (Cb neutral, Cr heavily saturated) -> independent per-plane */
+            let red = make_chroma_pic(bd, 128, 224, 128, 224);
+            let (cb_r, cr_r) = compute_adaptive_chroma_qp_deltas(&red, bd, 0, 0);
+            assert_eq!(cb_r, 2);
+            assert!(cr_r <= -2 && cr_r >= -4, "expected negative Cr delta for saturated red, got {cr_r}");
+
+            /* 4. High-saturation blue (Cb heavily saturated with high std, Cr neutral) */
+            let blue = make_chroma_pic(bd, 236, 128, 212, 128);
+            let (cb_b, cr_b) = compute_adaptive_chroma_qp_deltas(&blue, bd, 0, 0);
+            assert!(cb_b <= -3 && cb_b >= -4, "expected strong negative Cb delta for saturated blue, got {cb_b}");
+            assert_eq!(cr_b, 2);
+
+            /* 5. Clamping strictly within [-16, 16] */
+            assert_eq!(compute_adaptive_chroma_qp_deltas(&blue, bd, -15, 15), (-16, 16));
+        }
+
+        /* 6. Exact 8-bit == 10-bit parity */
+        let p8 = make_chroma_pic(8, 210, 80, 190, 96);
+        let p10 = make_chroma_pic(10, 210, 80, 190, 96);
+        assert_eq!(
+            compute_adaptive_chroma_qp_deltas(&p8, 8, -1, 1),
+            compute_adaptive_chroma_qp_deltas(&p10, 10, -1, 1)
+        );
+    }
+
+    #[test]
+    fn test_opt523_2pass_and_chroma_determinism() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(192, 128, 64, 8, false);
+            let hi = t >= 9;
+            for y in 0..128 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..192 {
+                    row[x] = if hi {
+                        let sx = (x + t * 5) as i32;
+                        let sy = (y + t * 3) as i32;
+                        (40 + (((sx * 7 + sy * 11) ^ (sx * 3)) & 175)) as Pel
+                    } else {
+                        (100 + (((x + y + t * 2) >> 2) & 31)) as Pel
+                    };
+                }
+            }
+            for y in 0..64 {
+                let u_val = if hi { 205 } else { 128 };
+                let v_val = if hi { 80 } else { 128 };
+                pic.u_row_mut(y as isize)[..96].fill(u_val);
+                pic.v_row_mut(y as isize)[..96].fill(v_val);
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_pass = |pass: u8, stats_path: &str, threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 192;
+            cfg.height = 128;
+            cfg.lcu_size = 64;
+            cfg.fps = 30;
+            apply_preset_to_cfg(&mut cfg, Preset::Veryfast, Tune::Default);
+            cfg.qp = 30;
+            cfg.intra_period = 32;
+            cfg.gop_size = 4;
+            cfg.low_delay = false;
+            cfg.lookahead = 0;
+            cfg.scenecut_thresh = 0;
+            cfg.bitrate_kbps = 300;
+            cfg.vbv_maxrate_kbps = 300;
+            cfg.vbv_bufsize_kbits = 300;
+            cfg.bbv_delay_enable = true;
+            cfg.pass = pass;
+            cfg.stats_path = Some(stats_path.to_string());
+            cfg.qcomp = 0.60;
+            cfg.chroma_qp_adapt = true;
+            cfg.esao_enable = false;
+            cfg.alf_enable = false;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = 2;
+            cfg.patch_rows = 1;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.2.3 encoder");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..17 {
+                let p = make_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+            }
+            if pass == 1 {
+                enc.write_pass1_stats().expect("write pass1 stats");
+            }
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        let tmp_dir = std::env::temp_dir();
+        let st1_path = tmp_dir
+            .join(format!("avs3_523_p1_t1_{}.log", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let st4_path = tmp_dir
+            .join(format!("avs3_523_p1_t4_{}.log", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+
+        let (p1_b1, p1_r1) = run_pass(1, &st1_path, 1, true);
+        let (p1_b4, p1_r4) = run_pass(1, &st4_path, 4, true);
+        assert_eq!(p1_b1, p1_b4, "Pass-1 4T vs 1T bitstream mismatch");
+        assert_eq!(p1_r1, p1_r4, "Pass-1 4T vs 1T recon mismatch");
+        let log1 = std::fs::read_to_string(&st1_path).expect("read p1 t1 log");
+        let log4 = std::fs::read_to_string(&st4_path).expect("read p1 t4 log");
+        assert_eq!(log1, log4, "Pass-1 stats file must be 0B identical between 1T and 4T");
+
+        let (p2_b1, p2_r1) = run_pass(2, &st1_path, 1, true);
+        let (p2_b4, p2_r4) = run_pass(2, &st1_path, 4, true);
+        let (p2_sc, p2_rs) = run_pass(2, &st1_path, 1, false);
+        assert!(!p2_b1.is_empty());
+        assert_eq!(p2_b1, p2_b4, "Pass-2 4T vs 1T bitstream mismatch");
+        assert_eq!(p2_r1, p2_r4, "Pass-2 4T vs 1T recon mismatch");
+        assert_eq!(p2_b1, p2_sc, "Pass-2 SIMD vs scalar bitstream mismatch");
+        assert_eq!(p2_r1, p2_rs, "Pass-2 SIMD vs scalar recon mismatch");
+
+        let _ = std::fs::remove_file(&st1_path);
+        let _ = std::fs::remove_file(&st4_path);
+    }
+
+    #[test]
+    fn test_opt524_alf_history_st_mt_fpp_0b_exact() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 256, 64, 8, false);
+            for y in 0..256 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let sx = (x + t * 3) as i32;
+                    let sy = (y + t * 2) as i32;
+                    let edge = if ((sx / 16) ^ (sy / 16)) & 1 != 0 { 170 } else { 85 };
+                    let tex = (((sx * 5 + sy * 3) & 31) as i32) - 16;
+                    row[x] = (edge + tex).clamp(16, 240) as Pel;
+                }
+            }
+            for y in 0..128 {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..128 {
+                        u[x] = (110 + (((x + y + t) & 31) as u16)) as Pel;
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..128 {
+                        v[x] = (146 - (((x + y + t) & 31) as u16)) as Pel;
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_case = |patch_cols: usize, patch_rows: usize, threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 256;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.qp = 32;
+            cfg.intra_period = 32;
+            cfg.gop_size = 8;
+            cfg.low_delay = false;
+            cfg.lookahead = 0;
+            cfg.scenecut_thresh = 0;
+            cfg.dbf_enable = true;
+            cfg.esao_enable = true;
+            cfg.ccsao_enable = true;
+            cfg.alf_enable = true;
+            cfg.ealf_enable = true;
+            cfg.chroma_qp_adapt = true;
+            cfg.emit_md5 = true;
+            cfg.patch_cols = patch_cols;
+            cfg.patch_rows = patch_rows;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.2.4 EALF+history encoder");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            for t in 0..10 {
+                let p = make_frame(t);
+                if let Some(st) = enc.encode(Some(&p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                while let Some(rec) = enc.pop_recon(false) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            }
+            while let Some(rec) = enc.pop_recon(true) {
+                for y in 0..rec.height {
+                    rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                }
+                for y in 0..(rec.height >> 1) {
+                    rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                    rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                }
+            }
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        /* 1. Pure 1x1 FPP (RA-B GOP-8, EALF+ESAO+CCSAO+AlfHistory): 1T == 4T and SIMD == scalar */
+        let (b1_1x1, r1_1x1) = run_case(1, 1, 1, true);
+        let (b4_1x1, r4_1x1) = run_case(1, 1, 4, true);
+        let (bs_1x1, rs_1x1) = run_case(1, 1, 1, false);
+        assert!(!b1_1x1.is_empty());
+        assert_eq!(b1_1x1, b4_1x1, "5.2.4 1x1 FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(r1_1x1, r4_1x1, "5.2.4 1x1 FPP 4T vs 1T recon mismatch");
+        assert_eq!(b1_1x1, bs_1x1, "5.2.4 1x1 SIMD vs scalar bitstream mismatch");
+        assert_eq!(r1_1x1, rs_1x1, "5.2.4 1x1 SIMD vs scalar recon mismatch");
+
+        /* 2. 2x2 Multi-Patch + FPP (RA-B GOP-8, EALF+ESAO+CCSAO+AlfHistory): 1T == 4T */
+        let (b1_2x2, r1_2x2) = run_case(2, 2, 1, true);
+        let (b4_2x2, r4_2x2) = run_case(2, 2, 4, true);
+        assert_eq!(b1_2x2, b4_2x2, "5.2.4 2x2 Multi-Patch+FPP 4T vs 1T bitstream mismatch");
+        assert_eq!(r1_2x2, r4_2x2, "5.2.4 2x2 Multi-Patch+FPP 4T vs 1T recon mismatch");
+    }
+
+    #[test]
+    fn test_opt531_row_mt_0b_exact_ldp_ai_rab() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_natural_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 256, 64, 8, false);
+            for y in 0..256 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    let sx = (x + t * 5) as i32;
+                    let sy = (y + t * 3) as i32;
+                    let base = if x < 128 {
+                        40 + ((sx + sy) & 63)
+                    } else {
+                        110 + (((sx * 7 + sy * 5) ^ (sx >> 2)) & 95)
+                    };
+                    row[x] = base.clamp(16, 240) as Pel;
+                }
+            }
+            for y in 0..128 {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..128 {
+                        u[x] = (108 + (((x * 3 + y + t * 2) & 31) as u16)) as Pel;
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..128 {
+                        v[x] = (148 - (((x + y * 2 + t) & 31) as u16)) as Pel;
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let make_scc_frame = |t: usize| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(256, 256, 64, 8, false);
+            for y in 0..256 {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..256 {
+                    /* Repeating 16x16 UI-like glyph tiles + flat palette runs for IBC/ISC-OS/ISC-EVS */
+                    let tx = (x + t * 4) & 15;
+                    let ty = (y + t * 2) & 15;
+                    let val = if tx == 0 || ty == 0 {
+                        220
+                    } else if (tx == ty || tx + ty == 15) && (tx > 2 && tx < 13) {
+                        36
+                    } else if y & 32 != 0 {
+                        184
+                    } else {
+                        64 + (((tx >> 2) + (ty >> 2)) * 28)
+                    };
+                    row[x] = val as Pel;
+                }
+            }
+            for y in 0..128 {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..128 {
+                        u[x] = if ((x >> 3) ^ (y >> 3)) & 1 == 0 { 112 } else { 144 };
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..128 {
+                        v[x] = if (x >> 4) & 1 == 0 { 120 } else { 136 };
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        let run_seq = |cfg_base: &Avs3Cfg, frames: &[Avs3Pic], threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>) {
+            set_simd_enabled(simd);
+            let mut cfg = cfg_base.clone();
+            cfg.threads = threads;
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.3.1 Row-MT encoder");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+
+            let drain_recon = |enc: &mut Avs3Encoder, rec_all: &mut Vec<Pel>, force_all: bool| {
+                while let Some(rec) = enc.pop_recon(force_all) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            };
+
+            for p in frames {
+                if let Some(st) = enc.encode(Some(p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                drain_recon(&mut enc, &mut rec_all, false);
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                drain_recon(&mut enc, &mut rec_all, false);
+            }
+            drain_recon(&mut enc, &mut rec_all, true);
+            set_simd_enabled(true);
+            (bs, rec_all)
+        };
+
+        let nat4: Vec<Avs3Pic> = (0..4).map(make_natural_frame).collect();
+        let nat10: Vec<Avs3Pic> = (0..10).map(make_natural_frame).collect();
+        let scc2: Vec<Avs3Pic> = (0..2).map(make_scc_frame).collect();
+
+        /* Case 1: LD-P 256x256 lcu=64 with ESAO+CCSAO+EALF+CUDQP+VAQ3+Psy-RD (Row-MT two-stage) */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 256;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.qp = 30;
+            cfg.intra_period = 16;
+            cfg.gop_size = 1;
+            cfg.low_delay = true;
+            cfg.lookahead = 0;
+            cfg.scenecut_thresh = 0;
+            cfg.patch_cols = 1;
+            cfg.patch_rows = 1;
+            cfg.row_mt = true;
+            cfg.esao_enable = true;
+            cfg.ccsao_enable = true;
+            cfg.alf_enable = true;
+            cfg.ealf_enable = true;
+            cfg.cudqp_enable = true;
+            cfg.cu_qp_group_size_log2 = 6;
+            cfg.aq_mode = 3;
+            cfg.aq_strength = 1.0;
+            cfg.psy_rd = 0.8;
+            cfg.emit_md5 = true;
+
+            let (b1, r1) = run_seq(&cfg, &nat4, 1, true);
+            let (b4, r4) = run_seq(&cfg, &nat4, 4, true);
+            let (bs, rs) = run_seq(&cfg, &nat4, 1, false);
+            assert!(!b1.is_empty());
+            assert_eq!(b1, b4, "5.3.1 Case 1 LD-P Row-MT 4T vs 1T bitstream mismatch");
+            assert_eq!(r1, r4, "5.3.1 Case 1 LD-P Row-MT 4T vs 1T recon mismatch");
+            assert_eq!(b1, bs, "5.3.1 Case 1 LD-P Row-MT SIMD vs scalar bitstream mismatch");
+            assert_eq!(r1, rs, "5.3.1 Case 1 LD-P Row-MT SIMD vs scalar recon mismatch");
+        }
+
+        /* Case 2: LD-P 256x256 lcu=64 with CBR+CUDQP+BBV (Row-MT direct !two_stage_lf path) */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 256;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.intra_period = 16;
+            cfg.gop_size = 1;
+            cfg.low_delay = true;
+            cfg.lookahead = 0;
+            cfg.scenecut_thresh = 0;
+            cfg.patch_cols = 1;
+            cfg.patch_rows = 1;
+            cfg.row_mt = true;
+            cfg.esao_enable = false;
+            cfg.ccsao_enable = false;
+            cfg.alf_enable = false;
+            cfg.ealf_enable = false;
+            cfg.cudqp_enable = true;
+            cfg.cu_qp_group_size_log2 = 6;
+            cfg.bitrate_kbps = 350;
+            cfg.vbv_maxrate_kbps = 350;
+            cfg.vbv_bufsize_kbits = 350;
+            cfg.bbv_delay_enable = true;
+            cfg.emit_md5 = true;
+
+            let (b1, r1) = run_seq(&cfg, &nat4, 1, true);
+            let (b4, r4) = run_seq(&cfg, &nat4, 4, true);
+            let (bs, rs) = run_seq(&cfg, &nat4, 1, false);
+            assert!(!b1.is_empty());
+            assert_eq!(b1, b4, "5.3.1 Case 2 LD-P CBR+BBV Row-MT 4T vs 1T bitstream mismatch");
+            assert_eq!(r1, r4, "5.3.1 Case 2 LD-P CBR+BBV Row-MT 4T vs 1T recon mismatch");
+            assert_eq!(b1, bs, "5.3.1 Case 2 LD-P CBR+BBV Row-MT SIMD vs scalar bitstream mismatch");
+            assert_eq!(r1, rs, "5.3.1 Case 2 LD-P CBR+BBV Row-MT SIMD vs scalar recon mismatch");
+        }
+
+        /* Case 3: AI 256x256 lcu=64 with IBC+ISC OS+ISC EVS+ESAO+ALF (Row-MT direct on AI!) */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 256;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Scc);
+            cfg.qp = 28;
+            cfg.intra_period = 1;
+            cfg.gop_size = 1;
+            cfg.low_delay = true;
+            cfg.lookahead = 0;
+            cfg.patch_cols = 1;
+            cfg.patch_rows = 1;
+            cfg.row_mt = true;
+            cfg.frame_threads = false; // Force encode_single_patch_row_mt on AI!
+            cfg.ibc_enable = true;
+            cfg.isc_enable = true;
+            cfg.isc_evs_enable = true;
+            cfg.num_intra_hmvp_cand = 12;
+            cfg.esao_enable = true;
+            cfg.ccsao_enable = false;
+            cfg.alf_enable = true;
+            cfg.ealf_enable = false;
+            cfg.emit_md5 = true;
+
+            let (b1, r1) = run_seq(&cfg, &scc2, 1, true);
+            let (b4, r4) = run_seq(&cfg, &scc2, 4, true);
+            let (bs, rs) = run_seq(&cfg, &scc2, 1, false);
+            assert!(!b1.is_empty());
+            assert_eq!(b1, b4, "5.3.1 Case 3 AI IBC+ISC+EVS Row-MT 4T vs 1T bitstream mismatch");
+            assert_eq!(r1, r4, "5.3.1 Case 3 AI IBC+ISC+EVS Row-MT 4T vs 1T recon mismatch");
+            assert_eq!(b1, bs, "5.3.1 Case 3 AI IBC+ISC+EVS Row-MT SIMD vs scalar bitstream mismatch");
+            assert_eq!(r1, rs, "5.3.1 Case 3 AI IBC+ISC+EVS Row-MT SIMD vs scalar recon mismatch");
+        }
+
+        /* Case 4: RA-B GOP-8 256x256 lcu=64 with Row-MT + FPP (1x1) */
+        {
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 256;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Fast, Tune::Default);
+            cfg.qp = 32;
+            cfg.intra_period = 32;
+            cfg.gop_size = 8;
+            cfg.low_delay = false;
+            cfg.lookahead = 0;
+            cfg.scenecut_thresh = 0;
+            cfg.patch_cols = 1;
+            cfg.patch_rows = 1;
+            cfg.row_mt = true;
+            cfg.frame_threads = true;
+            cfg.esao_enable = true;
+            cfg.alf_enable = true;
+            cfg.ealf_enable = false;
+            cfg.emit_md5 = true;
+
+            let (b1, r1) = run_seq(&cfg, &nat10, 1, true);
+            let (b4, r4) = run_seq(&cfg, &nat10, 4, true);
+            let (bs, rs) = run_seq(&cfg, &nat10, 1, false);
+            assert!(!b1.is_empty());
+            assert_eq!(b1, b4, "5.3.1 Case 4 RA-B Row-MT+FPP 4T vs 1T bitstream mismatch");
+            assert_eq!(r1, r4, "5.3.1 Case 4 RA-B Row-MT+FPP 4T vs 1T recon mismatch");
+            assert_eq!(b1, bs, "5.3.1 Case 4 RA-B Row-MT+FPP SIMD vs scalar bitstream mismatch");
+            assert_eq!(r1, rs, "5.3.1 Case 4 RA-B Row-MT+FPP SIMD vs scalar recon mismatch");
+        }
+    }
+
+    #[test]
+    fn test_opt531_ai_frame_threads_0b_exact() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let frames: Vec<Avs3Pic> = (0..10)
+            .map(|t| {
+                let mut pic = Avs3Pic::new(256, 128, 64, 8, false);
+                for y in 0..128 {
+                    let row = pic.y_row_mut(y as isize);
+                    for x in 0..256 {
+                        let sx = (x + t * 7) as i32;
+                        let sy = (y + t * 5) as i32;
+                        let v = (32 + (((sx * 3 + sy * 5) ^ (t as i32 * 13)) & 191)) as Pel;
+                        row[x] = v;
+                    }
+                }
+                for y in 0..64 {
+                    {
+                        let u = pic.u_row_mut(y as isize);
+                        for x in 0..128 {
+                            u[x] = (104 + (((x + y + t * 3) & 47) as u16)) as Pel;
+                        }
+                    }
+                    {
+                        let v = pic.v_row_mut(y as isize);
+                        for x in 0..128 {
+                            v[x] = (152 - (((x * 2 + y + t) & 47) as u16)) as Pel;
+                        }
+                    }
+                }
+                pic.poi = t as i32;
+                pic
+            })
+            .collect();
+
+        let run_ai = |preset: Preset,
+                      patch_cols: usize,
+                      patch_rows: usize,
+                      with_lf: bool,
+                      repeat_hdr: bool,
+                      threads: usize,
+                      simd: bool|
+         -> (Vec<u8>, Vec<Pel>, usize) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 128;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, preset, Tune::Default);
+            cfg.qp = 30;
+            cfg.intra_period = 1;
+            cfg.gop_size = 1;
+            cfg.low_delay = true;
+            cfg.lookahead = 0;
+            cfg.patch_cols = patch_cols;
+            cfg.patch_rows = patch_rows;
+            cfg.frame_threads = true;
+            cfg.esao_enable = with_lf;
+            cfg.ccsao_enable = false;
+            cfg.alf_enable = with_lf;
+            cfg.ealf_enable = false;
+            cfg.repeat_headers = repeat_hdr;
+            cfg.emit_md5 = true;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.3.1 AI Frame-MT encoder");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+            let mut n_pkts = 0usize;
+            let mut n_recs = 0usize;
+
+            let drain_recon = |enc: &mut Avs3Encoder,
+                               rec_all: &mut Vec<Pel>,
+                               n_recs: &mut usize,
+                               force_all: bool| {
+                while let Some(rec) = enc.pop_recon(force_all) {
+                    assert_eq!(rec.poi, *n_recs as i32, "AI recon POI order mismatch");
+                    *n_recs += 1;
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            };
+
+            for p in &frames {
+                if let Some(st) = enc.encode(Some(p), &mut out).unwrap() {
+                    assert!(st.has_pkt);
+                    assert_eq!(st.doi, n_pkts as i32);
+                    assert_eq!(st.poi, n_pkts as i32);
+                    bs.extend_from_slice(&out);
+                    n_pkts += 1;
+                }
+                drain_recon(&mut enc, &mut rec_all, &mut n_recs, false);
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => {
+                        assert_eq!(st.doi, n_pkts as i32);
+                        assert_eq!(st.poi, n_pkts as i32);
+                        bs.extend_from_slice(&out);
+                        n_pkts += 1;
+                    }
+                    _ => break,
+                }
+                drain_recon(&mut enc, &mut rec_all, &mut n_recs, false);
+            }
+            drain_recon(&mut enc, &mut rec_all, &mut n_recs, true);
+            assert_eq!(n_pkts, 10, "expected 10 AI packets");
+            assert_eq!(n_recs, 10, "expected 10 AI recons");
+            set_simd_enabled(true);
+            (bs, rec_all, n_pkts)
+        };
+
+        /* 1. 1x1 AI 10f with --frame-threads 1 --row-mt 1 --esao 1 --alf 1: 1T == 4T == scalar */
+        let (b1, r1, _) = run_ai(Preset::Fast, 1, 1, true, false, 1, true);
+        let (b4, r4, _) = run_ai(Preset::Fast, 1, 1, true, false, 4, true);
+        let (bs, rs, _) = run_ai(Preset::Fast, 1, 1, true, false, 1, false);
+        assert_eq!(b1, b4, "5.3.1 AI 1x1 LF Frame-MT 4T vs 1T bitstream mismatch");
+        assert_eq!(r1, r4, "5.3.1 AI 1x1 LF Frame-MT 4T vs 1T recon mismatch");
+        assert_eq!(b1, bs, "5.3.1 AI 1x1 LF Frame-MT SIMD vs scalar bitstream mismatch");
+        assert_eq!(r1, rs, "5.3.1 AI 1x1 LF Frame-MT SIMD vs scalar recon mismatch");
+
+        /* 2. 2x2 Multi-Patch AI 10f with repeat_headers + ESAO + ALF: 1T == 4T */
+        let (b1_2x2, r1_2x2, _) = run_ai(Preset::Fast, 2, 2, true, true, 1, true);
+        let (b4_2x2, r4_2x2, _) = run_ai(Preset::Fast, 2, 2, true, true, 4, true);
+        assert_eq!(b1_2x2, b4_2x2, "5.3.1 AI 2x2 LF+RH Frame-MT 4T vs 1T bitstream mismatch");
+        assert_eq!(r1_2x2, r4_2x2, "5.3.1 AI 2x2 LF+RH Frame-MT 4T vs 1T recon mismatch");
+
+        /* 3. Ultrafast single-pass AI 10f (!two_stage_lf): 1T == 4T */
+        let (b1_uf, r1_uf, _) = run_ai(Preset::Ultrafast, 1, 1, false, false, 1, true);
+        let (b4_uf, r4_uf, _) = run_ai(Preset::Ultrafast, 1, 1, false, false, 4, true);
+        assert_eq!(b1_uf, b4_uf, "5.3.1 AI Ultrafast single-pass Frame-MT 4T vs 1T bitstream mismatch");
+        assert_eq!(r1_uf, r4_uf, "5.3.1 AI Ultrafast single-pass Frame-MT 4T vs 1T recon mismatch");
+    }
+
+    #[test]
+    fn test_opt532_parallel_lookahead_0b_exact() {
+        use crate::preset::{apply_preset_to_cfg, Tune};
+        use crate::simd::set_simd_enabled;
+
+        let make_scene_frame = |w: usize, h: usize, bd: i32, t: usize, scene2: bool| -> Avs3Pic {
+            let mut pic = Avs3Pic::new(w, h, 64, bd, false);
+            let max_v = ((1u32 << bd) - 1) as Pel;
+            let shift = (bd - 8) as u32;
+            for y in 0..h {
+                let row = pic.y_row_mut(y as isize);
+                for x in 0..w {
+                    let v8 = if !scene2 {
+                        let sx = (x + t * 8) as i32;
+                        let sy = (y + t * 4) as i32;
+                        let checker = if ((sx / 24) ^ (sy / 24)) & 1 != 0 { 176 } else { 64 };
+                        (checker + (((sx * 3 + sy * 5) & 31) - 16)).clamp(16, 240) as u32
+                    } else {
+                        let sx = (x + t * 6) as i32;
+                        let sy = (y + t * 10) as i32;
+                        let stripes = if ((sx + sy) / 12) & 1 != 0 { 220 } else { 28 };
+                        (stripes + (((sx * 7 ^ sy * 11) & 15) - 8)).clamp(16, 240) as u32
+                    };
+                    row[x] = ((v8 << shift) as Pel).min(max_v);
+                }
+            }
+            for y in 0..(h >> 1) {
+                {
+                    let u = pic.u_row_mut(y as isize);
+                    for x in 0..(w >> 1) {
+                        let u8v = if !scene2 { 112 + ((x + y + t) & 15) } else { 148 - ((x + y) & 15) };
+                        u[x] = (((u8v as u32) << shift) as Pel).min(max_v);
+                    }
+                }
+                {
+                    let v = pic.v_row_mut(y as isize);
+                    for x in 0..(w >> 1) {
+                        let v8v = if !scene2 { 140 - ((x + t) & 15) } else { 104 + ((y + t) & 15) };
+                        v[x] = (((v8v as u32) << shift) as Pel).min(max_v);
+                    }
+                }
+            }
+            pic.poi = t as i32;
+            pic
+        };
+
+        /* 1. Direct HalfResAnalyzer 0-LSB check (640x384, 8-bit & 10-bit, 1T vs 4T & SIMD vs Scalar) */
+        let pool4 = Avs3ThreadPool::new(4).expect("pool4");
+        for bd in [8, 10] {
+            let seq: Vec<Arc<Avs3Pic>> = (0..6)
+                .map(|t| Arc::new(make_scene_frame(640, 384, bd, t, t >= 3)))
+                .collect();
+
+            let run_an = |use_pool: bool, simd: bool| -> Vec<(ScenecutStats, u64, Vec<u32>, Vec<u32>, Vec<i16>, Vec<i16>)> {
+                set_simd_enabled(simd);
+                let mut an = HalfResAnalyzer::new(640, 384, true);
+                let nb = an.bw * an.bh;
+                let mut out = Vec::with_capacity(seq.len());
+                for p in &seq {
+                    let mut ic = vec![0u32; nb];
+                    let mut inter = vec![0u32; nb];
+                    let mut mvx = vec![0i16; nb];
+                    let mut mvy = vec![0i16; nb];
+                    let (st, cplx) = an.analyze_frame(
+                        p,
+                        Some(&mut ic),
+                        Some(&mut inter),
+                        Some(&mut mvx),
+                        Some(&mut mvy),
+                        if use_pool { Some(&pool4) } else { None },
+                    );
+                    out.push((st, cplx.to_bits(), ic, inter, mvx, mvy));
+                }
+                set_simd_enabled(true);
+                out
+            };
+
+            let r_1t = run_an(false, true);
+            let r_4t = run_an(true, true);
+            let r_sc = run_an(false, false);
+            assert_eq!(r_1t, r_4t, "5.3.2 HalfResAnalyzer {bd}b 4T vs 1T 0-LSB mismatch");
+            assert_eq!(r_1t, r_sc, "5.3.2 HalfResAnalyzer {bd}b SIMD vs scalar 0-LSB mismatch");
+            assert!(
+                r_1t[1].4.iter().any(|&v| v != 0) || r_1t[1].5.iter().any(|&v| v != 0),
+                "5.3.2 HalfResAnalyzer {bd}b expected non-zero half-res MVs on moving frame"
+            );
+            assert!(
+                eval_scenecut(r_1t[3].0, 3, 32, 40),
+                "5.3.2 HalfResAnalyzer {bd}b expected scenecut detection at frame 3"
+            );
+        }
+
+        /* 2. End-to-end --crf 26 --cutree 1 --lookahead 8 --scenecut 40 --gop 8: 1T == 4T == scalar + pic_pool reuse */
+        let e2e_frames: Vec<Avs3Pic> = (0..14)
+            .map(|t| make_scene_frame(256, 192, 8, t, t >= 7))
+            .collect();
+
+        let run_e2e = |threads: usize, simd: bool| -> (Vec<u8>, Vec<Pel>, usize) {
+            set_simd_enabled(simd);
+            let mut cfg = Avs3Cfg::default();
+            cfg.width = 256;
+            cfg.height = 192;
+            cfg.lcu_size = 64;
+            apply_preset_to_cfg(&mut cfg, Preset::Veryfast, Tune::Default);
+            cfg.crf = Some(26.0);
+            cfg.cutree = true;
+            cfg.cudqp_enable = true;
+            cfg.lookahead = 8;
+            cfg.scenecut_thresh = 40;
+            cfg.dynamic_gop = true;
+            cfg.gop_size = 8;
+            cfg.intra_period = 32;
+            cfg.low_delay = false;
+            cfg.patch_cols = 1;
+            cfg.patch_rows = 1;
+            cfg.emit_md5 = true;
+            cfg.threads = threads;
+
+            let mut enc = Avs3Encoder::new(&cfg).expect("create 5.3.2 parallel lookahead encoder");
+            let mut bs = Vec::new();
+            let mut rec_all = Vec::new();
+            let mut out = Vec::new();
+
+            let drain_recon = |enc: &mut Avs3Encoder, rec_all: &mut Vec<Pel>, force_all: bool| {
+                while let Some(rec) = enc.pop_recon(force_all) {
+                    for y in 0..rec.height {
+                        rec_all.extend_from_slice(&rec.y_row(y as isize)[..rec.width]);
+                    }
+                    for y in 0..(rec.height >> 1) {
+                        rec_all.extend_from_slice(&rec.u_row(y as isize)[..(rec.width >> 1)]);
+                        rec_all.extend_from_slice(&rec.v_row(y as isize)[..(rec.width >> 1)]);
+                    }
+                }
+            };
+
+            for p in &e2e_frames {
+                if let Some(st) = enc.encode(Some(p), &mut out).unwrap() {
+                    if st.has_pkt {
+                        bs.extend_from_slice(&out);
+                    }
+                }
+                drain_recon(&mut enc, &mut rec_all, false);
+            }
+            loop {
+                match enc.encode(None, &mut out).unwrap() {
+                    Some(st) if st.has_pkt => bs.extend_from_slice(&out),
+                    _ => break,
+                }
+                drain_recon(&mut enc, &mut rec_all, false);
+            }
+            drain_recon(&mut enc, &mut rec_all, true);
+            let pool_len = enc.la_queue.pic_pool.len();
+            set_simd_enabled(true);
+            (bs, rec_all, pool_len)
+        };
+
+        let (b1, r1, p1) = run_e2e(1, true);
+        let (b4, r4, p4) = run_e2e(4, true);
+        let (bs, rs, _) = run_e2e(1, false);
+        assert!(!b1.is_empty());
+        assert!(p1 > 0 && p4 > 0, "5.3.2 expected LookaheadQueue::pic_pool reuse (p1={p1}, p4={p4})");
+        assert_eq!(b1, b4, "5.3.2 E2E parallel lookahead 4T vs 1T bitstream mismatch");
+        assert_eq!(r1, r4, "5.3.2 E2E parallel lookahead 4T vs 1T recon mismatch");
+        assert_eq!(b1, bs, "5.3.2 E2E parallel lookahead SIMD vs scalar bitstream mismatch");
+        assert_eq!(r1, rs, "5.3.2 E2E parallel lookahead SIMD vs scalar recon mismatch");
     }
 }

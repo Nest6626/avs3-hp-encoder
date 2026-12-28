@@ -9,8 +9,8 @@ use crate::simd::{
     ccsao_filter_unit, esao_chroma_eval_lcu_sse, esao_chroma_filter_unit, esao_luma_eval_lcu_sse,
     esao_luma_filter_unit,
 };
-use crate::tables::AVS3_ESAO_TABLE_UV;
-use crate::types::{Avs3Pic, Avs3PicHdr, Avs3Sqh, Pel};
+use crate::tables::{AVS3_ESAO_TABLE_UV, derive_chroma_qp};
+use crate::types::{Avs3Pic, Avs3PicHdr, Avs3Sqh, Pel, PicType};
 
 /* =========================================================================
  * Normative Tables (T/AI 109.2—2021)
@@ -82,7 +82,7 @@ fn snapshot_plane(buf: &[Pel], stride: usize, margin: usize, w: usize, h: usize)
 }
 
 /// Luma domain bounds `(x0, x1, y0, y1)` for the patch containing LCU `(lcu_col, lcu_row)`.
-/// When `CplfEnableFlag == 1` or `patch_id` is empty, returns full coded picture `(0, coded_w, 0, coded_h)`.
+/// When `CplfEnableFlag == 1` or SCU maps are empty, returns full coded picture `(0, coded_w, 0, coded_h)`.
 fn lcu_patch_bounds_luma(
     pic: &Avs3Pic,
     sqh: &Avs3Sqh,
@@ -90,7 +90,7 @@ fn lcu_patch_bounds_luma(
     lcu_row: usize,
 ) -> (usize, usize, usize, usize) {
     let cplf = sqh.cross_patch_loop_filter_enable_flag != 0;
-    if cplf || pic.patch_id.is_empty() || pic.scu_w == 0 || pic.scu_h == 0 {
+    if cplf || !pic.has_maps() || pic.scu_w == 0 || pic.scu_h == 0 {
         return (0, pic.coded_w, 0, pic.coded_h);
     }
 
@@ -103,24 +103,24 @@ fn lcu_patch_bounds_luma(
         return (0, pic.coded_w, 0, pic.coded_h);
     }
 
-    let pid = pic.patch_id[sy0 * pic.scu_w + sx0];
+    let pid = pic.scu_hot[sy0 * pic.scu_w + sx0].patch_id;
     let max_sx = (pic.coded_w >> 2).min(pic.scu_w);
     let max_sy = (pic.coded_h >> 2).min(pic.scu_h);
 
     let mut left = sx0;
-    while left > 0 && pic.patch_id[sy0 * pic.scu_w + (left - 1)] == pid {
+    while left > 0 && pic.scu_hot[sy0 * pic.scu_w + (left - 1)].patch_id == pid {
         left -= 1;
     }
     let mut right = sx0 + 1;
-    while right < max_sx && pic.patch_id[sy0 * pic.scu_w + right] == pid {
+    while right < max_sx && pic.scu_hot[sy0 * pic.scu_w + right].patch_id == pid {
         right += 1;
     }
     let mut top = sy0;
-    while top > 0 && pic.patch_id[(top - 1) * pic.scu_w + sx0] == pid {
+    while top > 0 && pic.scu_hot[(top - 1) * pic.scu_w + sx0].patch_id == pid {
         top -= 1;
     }
     let mut bottom = sy0 + 1;
-    while bottom < max_sy && pic.patch_id[bottom * pic.scu_w + sx0] == pid {
+    while bottom < max_sy && pic.scu_hot[bottom * pic.scu_w + sx0].patch_id == pid {
         bottom += 1;
     }
 
@@ -1204,8 +1204,10 @@ pub fn esao_encode_picture(
     }
 
     encode_esao_luma(orig, rec, sqh, ph, lambda_sse);
-    encode_esao_chroma_comp(orig, rec, sqh, ph, 1, lambda_sse);
-    encode_esao_chroma_comp(orig, rec, sqh, ph, 2, lambda_sse);
+    let lam_cb = alf_chroma_lambda(sqh, ph, 1, lambda_sse);
+    let lam_cr = alf_chroma_lambda(sqh, ph, 2, lambda_sse);
+    encode_esao_chroma_comp(orig, rec, sqh, ph, 1, lam_cb);
+    encode_esao_chroma_comp(orig, rec, sqh, ph, 2, lam_cr);
 
     esao_filter_picture(rec, sqh, ph);
 }
@@ -1512,6 +1514,287 @@ impl AlfStats {
             }
         }
     }
+
+    fn sub(&self, other: &Self) -> Self {
+        let mut out = AlfStats::new(self.taps);
+        out.count = self.count.saturating_sub(other.count);
+        for i in 0..self.taps {
+            out.b[i] = self.b[i] - other.b[i];
+            for j in 0..self.taps {
+                out.a[i][j] = self.a[i][j] - other.a[i][j];
+            }
+        }
+        out
+    }
+}
+
+/* =========================================================================
+ * Temporal ALF/EALF History Pool (0B FPP-Safe, Send + Sync + 'static)
+ * ========================================================================= */
+
+const ALF_HIST_LAYERS: usize = 8;
+const ALF_HIST_LAYER_CAP: usize = 4;
+const ALF_HIST_VIEW_MAX: usize = 4;
+
+#[derive(Debug, Clone)]
+struct AlfHistoryEntry {
+    seq: u64,
+    temporal_id: u8,
+    is_ealf: bool,
+    luma: Vec<([i16; 15], i8)>,
+    chroma: [Option<([i16; 15], i8)>; 2],
+}
+
+/// Deterministic per-temporal-layer history of past ALF/EALF filter sets (`Send + Sync + 'static`).
+/// Partitioning FIFO eviction strictly by `temporal_id` guarantees that recording `tid = k` frames
+/// NEVER evicts any `tid < k` entry, preserving 0B `1T == FPP` determinism across arbitrary GOPs.
+#[derive(Debug, Clone, Default)]
+pub struct AlfHistory {
+    layers: [Vec<AlfHistoryEntry>; ALF_HIST_LAYERS],
+    seq: u64,
+}
+
+/// Immutable, FPP-safe temporal filter view for a given `(pic_type, temporal_id, is_ealf)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlfHistoryView {
+    luma: Vec<([i16; 15], i8)>,
+    chroma: [Vec<([i16; 15], i8)>; 2],
+}
+
+impl AlfHistoryView {
+    /// Returns true if no historical luma or chroma filters are available in this view.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.luma.is_empty() && self.chroma[0].is_empty() && self.chroma[1].is_empty()
+    }
+}
+
+impl AlfHistory {
+    /// Create an empty ALF/EALF temporal history pool.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all stored history buckets (e.g., on scene cut or I-picture).
+    #[inline]
+    pub fn clear(&mut self) {
+        for bucket in &mut self.layers {
+            bucket.clear();
+        }
+        self.seq = 0;
+    }
+
+    /// Produce an immutable, 0B FPP-deterministic view of eligible past filters:
+    /// - `PicType::I`: always empty (never pollutes a new scene/GOP).
+    /// - `temporal_id == 0`: up to 4 most-recent matching-`is_ealf` entries in `layers[0]` (`seq` desc).
+    /// - `temporal_id > 0`: strictly `layers[0..tid]` (`entry.temporal_id < temporal_id`), sorted by
+    ///   `seq` desc, up to 4 most-recent entries. Because `tid = k` writes only touch `layers[k]`,
+    ///   `view_for(B, k)` is mathematically invariant between `1T` sequential and `NT` FPP waves.
+    pub fn view_for(&self, pic_type: PicType, temporal_id: u8, is_ealf: bool) -> AlfHistoryView {
+        if pic_type == PicType::I {
+            return AlfHistoryView::default();
+        }
+        let mut eligible: Vec<&AlfHistoryEntry> = Vec::new();
+        if temporal_id == 0 {
+            for entry in &self.layers[0] {
+                if entry.is_ealf == is_ealf && entry.temporal_id == 0 {
+                    eligible.push(entry);
+                }
+            }
+        } else {
+            let max_layer = usize::from(temporal_id).min(ALF_HIST_LAYERS);
+            for bucket in &self.layers[0..max_layer] {
+                for entry in bucket {
+                    if entry.is_ealf == is_ealf && entry.temporal_id < temporal_id {
+                        eligible.push(entry);
+                    }
+                }
+            }
+        }
+        eligible.sort_by(|a, b| b.seq.cmp(&a.seq));
+
+        let mut view = AlfHistoryView::default();
+        for entry in eligible.into_iter().take(ALF_HIST_VIEW_MAX) {
+            for &lf in &entry.luma {
+                if !view.luma.contains(&lf) {
+                    view.luma.push(lf);
+                }
+            }
+            for cidx in 0..2 {
+                if let Some(cf) = entry.chroma[cidx] {
+                    if !view.chroma[cidx].contains(&cf) {
+                        view.chroma[cidx].push(cf);
+                    }
+                }
+            }
+        }
+        view
+    }
+
+    /// Record representative ALF/EALF filters from a finished picture header.
+    /// Clears all layers first when `pic_type == PicType::I`, and enforces an independent
+    /// per-layer FIFO cap of 4 entries (never evicting entries from any other temporal layer).
+    pub fn record(&mut self, pic_type: PicType, temporal_id: u8, ph: &Avs3PicHdr) {
+        if pic_type == PicType::I {
+            self.clear();
+        }
+        let is_ealf = ph.alf.is_ealf;
+        let taps = if is_ealf { 14usize } else { 8usize };
+        let max_filters = if is_ealf { 64usize } else { 16usize };
+
+        let mut luma: Vec<([i16; 15], i8)> = Vec::new();
+        if ph.alf.pic_enable[0] {
+            let f_num = ph.alf.luma_filter_num.clamp(1, max_filters);
+            if f_num == 1 {
+                let sm6 = if is_ealf {
+                    ph.alf.luma_shift_minus6[0].clamp(-1, 1)
+                } else {
+                    0
+                };
+                luma.push((ph.alf.luma_coeff[0], sm6));
+            } else {
+                let idx_tab = alf_coeff_index_tab(is_ealf, f_num, &ph.alf.region_distance);
+                let mut reg_cnt = vec![0usize; f_num];
+                for &fi in idx_tab.iter().take(max_filters) {
+                    reg_cnt[fi.min(f_num - 1)] += 1;
+                }
+                let mut order_fi: Vec<usize> = (0..f_num).collect();
+                order_fi.sort_by(|&a, &b| reg_cnt[b].cmp(&reg_cnt[a]).then_with(|| a.cmp(&b)));
+                for fi in order_fi {
+                    let c = ph.alf.luma_coeff[fi];
+                    let sm6 = if is_ealf {
+                        ph.alf.luma_shift_minus6[fi].clamp(-1, 1)
+                    } else {
+                        0
+                    };
+                    let non_zero = c.iter().take(taps + 1).any(|&v| v != 0);
+                    if non_zero && !luma.contains(&(c, sm6)) {
+                        luma.push((c, sm6));
+                        if luma.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if luma.is_empty() {
+                    let sm6 = if is_ealf {
+                        ph.alf.luma_shift_minus6[0].clamp(-1, 1)
+                    } else {
+                        0
+                    };
+                    luma.push((ph.alf.luma_coeff[0], sm6));
+                }
+            }
+        }
+
+        let mut chroma: [Option<([i16; 15], i8)>; 2] = [None, None];
+        for (cidx, slot) in chroma.iter_mut().enumerate() {
+            if ph.alf.pic_enable[cidx + 1] {
+                let sm6 = if is_ealf {
+                    ph.alf.chroma_shift_minus6[cidx].clamp(-1, 1)
+                } else {
+                    0
+                };
+                *slot = Some((ph.alf.chroma_coeff[cidx], sm6));
+            }
+        }
+
+        if luma.is_empty() && chroma[0].is_none() && chroma[1].is_none() {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let layer_idx = usize::from(temporal_id).min(ALF_HIST_LAYERS - 1);
+        let bucket = &mut self.layers[layer_idx];
+        if bucket.len() >= ALF_HIST_LAYER_CAP {
+            bucket.remove(0);
+        }
+        bucket.push(AlfHistoryEntry {
+            seq: self.seq,
+            temporal_id,
+            is_ealf,
+            luma,
+            chroma,
+        });
+    }
+}
+
+/// Step magnitude down to the next lower signed Exp-Golomb (`se(v)`) bit-length boundary `±(2^k - 1)`.
+#[inline]
+fn golomb_step_down(v: i16) -> i16 {
+    let a = v.abs();
+    let mag = if a <= 1 {
+        0
+    } else if a <= 3 {
+        1
+    } else if a <= 7 {
+        3
+    } else if a <= 15 {
+        7
+    } else if a <= 31 {
+        15
+    } else {
+        31
+    };
+    if v < 0 { -mag } else { mag }
+}
+
+/// Sparsify a filter by zeroing weak taps `|c[j]| <= 1` and recomputing a normatively valid `coded_center`.
+fn sparsify_alf_filter(coeffs: &[i16; 15], shift_m6: i8, is_ealf: bool) -> ([i16; 15], i8) {
+    let taps = if is_ealf { 14usize } else { 8usize };
+    let sm6 = if is_ealf { shift_m6.clamp(-1, 1) } else { 0 };
+    let shift = (6 + i32::from(sm6)) as u32;
+    let mut out = [0i16; 15];
+    let mut tap_sum = 0i32;
+    for j in 0..taps {
+        let v = coeffs[j].clamp(-64, 63);
+        out[j] = if v.abs() <= 1 { 0 } else { v };
+        tap_sum += i32::from(out[j]);
+    }
+    let dc0 = (1i32 << shift) - 2 * tap_sum;
+    let target_center = dc0.clamp(0, 127);
+    let (min_cc, max_cc) = alf_coded_center_bounds(is_ealf, shift);
+    out[taps] = (target_center - dc0).clamp(min_cc, max_cc) as i16;
+    debug_assert!((0..=127).contains(&alf_reconstruct_center(&out, taps, shift)));
+    (out, sm6)
+}
+
+/// Realistic CABAC binary-entropy estimate for picture-level LCU enable flags (floor `0.15 * num_lcus`).
+#[inline]
+fn lcu_flag_bits(n_en: usize, num_lcus: usize) -> f64 {
+    if num_lcus == 0 {
+        return 0.0;
+    }
+    let n = num_lcus as f64;
+    let p = (n_en as f64) / n;
+    let h = if p <= 0.0 || p >= 1.0 {
+        0.0
+    } else {
+        -(p * p.log2() + (1.0 - p) * (1.0 - p).log2())
+    };
+    (h * n).max(0.15 * n)
+}
+
+/// Derive chroma SSE lambda consistent with `derive_chroma_qp(picture_qp, delta_c, bit_depth)`.
+/// Returns `luma_lambda_sse` identically whenever `qp_c == qp_y`.
+#[inline]
+fn alf_chroma_lambda(
+    sqh: &Avs3Sqh,
+    ph: &Avs3PicHdr,
+    comp: usize,
+    luma_lambda_sse: f64,
+) -> f64 {
+    let qp_y = i32::from(ph.picture_qp);
+    let delta = if comp == 1 {
+        i32::from(ph.chroma_quant_param_delta_cb)
+    } else {
+        i32::from(ph.chroma_quant_param_delta_cr)
+    };
+    let qp_c = derive_chroma_qp(qp_y, delta, sqh.bit_depth);
+    if qp_c == qp_y {
+        luma_lambda_sse
+    } else {
+        luma_lambda_sse * 2.0_f64.powf(f64::from(qp_c - qp_y) / 4.0)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1649,12 +1932,111 @@ fn eval_alf_filter_rd(
     delta_sse + lambda_sse * bits
 }
 
-/// Solve quantized integer ALF/EALF coefficients strictly satisfying all normative bounds.
+/// Pull quantized taps into legal `actual_center in [0, 127]` and run up to 3 passes of
+/// true-argmin coordinate descent including Exp-Golomb step-down candidates (`±(2^k - 1)`).
+fn polish_alf_quant_coeffs(
+    stats: &AlfStats,
+    mut c: [i16; 15],
+    shift: u32,
+    is_ealf: bool,
+    lambda_sse: f64,
+) -> ([i16; 15], f64) {
+    let taps = stats.taps;
+    c[taps] = 0;
+
+    let keep_dc_valid = |arr: &[i16; 15]| -> bool {
+        let s: i32 = arr.iter().take(taps).map(|&v| i32::from(v)).sum();
+        let dc = (1i32 << shift) - 2 * s;
+        (0..=127).contains(&dc)
+    };
+
+    // Pull into `[0, 127]` actual_center range if needed while maintaining `coded_center = 0`
+    let mut tap_sum: i32 = c.iter().take(taps).map(|&v| i32::from(v)).sum();
+    let mut dc0 = (1i32 << shift) - 2 * tap_sum;
+    for _ in 0..128 {
+        if (0..=127).contains(&dc0) {
+            break;
+        }
+        let dir = if dc0 < 0 { -1i16 } else { 1i16 };
+        let mut best_j = None;
+        let mut best_j_rd = f64::INFINITY;
+        for j in 0..taps {
+            let next_v = i32::from(c[j]) + i32::from(dir);
+            if !(-64..=63).contains(&next_v) {
+                continue;
+            }
+            c[j] += dir;
+            let r = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
+            c[j] -= dir;
+            if r < best_j_rd {
+                best_j_rd = r;
+                best_j = Some(j);
+            }
+        }
+        if let Some(j) = best_j {
+            c[j] += dir;
+            tap_sum += i32::from(dir);
+            dc0 = (1i32 << shift) - 2 * tap_sum;
+        } else {
+            break;
+        }
+    }
+
+    // True-argmin coordinate-descent integer tap polish (up to 3 passes, early-exit on convergence)
+    for _pass in 0..3 {
+        let mut changed = false;
+        let mut cur_rd = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
+        for j in 0..taps {
+            let orig_cj = c[j];
+            let g_down = golomb_step_down(orig_cj);
+            let mut best_cand = orig_cj;
+            let mut best_cand_rd = cur_rd;
+            for cand in [orig_cj - 1, orig_cj + 1, g_down, 0] {
+                if !(-64..=63).contains(&i32::from(cand)) || cand == orig_cj {
+                    continue;
+                }
+                c[j] = cand;
+                if !keep_dc_valid(&c) {
+                    continue;
+                }
+                let r = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
+                if r < best_cand_rd {
+                    best_cand_rd = r;
+                    best_cand = cand;
+                }
+            }
+            c[j] = best_cand;
+            if best_cand != orig_cj {
+                cur_rd = best_cand_rd;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Final safeguard for `actual_center in [0, 127]` and spec `coded_center` bounds
+    let tap_sum_final: i32 = c.iter().take(taps).map(|&v| i32::from(v)).sum();
+    let dc_final = (1i32 << shift) - 2 * tap_sum_final;
+    let target_center = dc_final.clamp(0, 127);
+    let (min_cc, max_cc) = alf_coded_center_bounds(is_ealf, shift);
+    let coded_center = (target_center - dc_final).clamp(min_cc, max_cc);
+    c[taps] = coded_center as i16;
+    debug_assert!((0..=127).contains(&alf_reconstruct_center(&c, taps, shift)));
+
+    let rd = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
+    (c, rd)
+}
+
+/// Solve quantized integer ALF/EALF coefficients strictly satisfying all normative bounds,
+/// optionally competing a temporal Bayesian-shrinkage prior candidate `(A + mu*I) w = b*scale + mu*c_hist`.
 /// Returns `(coeffs, shift_minus6, estimated_rd_delta_incl_coeff_bits)`.
-fn solve_alf_quant_filter(
+fn solve_alf_quant_filter_ex(
     stats: &AlfStats,
     is_ealf: bool,
     lambda_sse: f64,
+    prior: Option<&([i16; 15], i8)>,
 ) -> ([i16; 15], i8, f64) {
     let taps = stats.taps;
     if stats.count == 0 {
@@ -1675,102 +2057,91 @@ fn solve_alf_quant_filter(
             *r = bv * scale;
         }
         let w = solve_linear_system(&stats.a, &rhs, taps, reg);
-        let mut c = [0i16; 15];
+        let mut c0 = [0i16; 15];
         for j in 0..taps {
-            c[j] = (w[j].round() as i32).clamp(-64, 63) as i16;
+            c0[j] = (w[j].round() as i32).clamp(-64, 63) as i16;
         }
-
-        // Enforce unitary DC (`coded_center = 0`) when reachable with `actual_center in [0, 127]`
-        let keep_dc_valid = |arr: &[i16; 15]| -> bool {
-            let s: i32 = arr.iter().take(taps).map(|&v| i32::from(v)).sum();
-            let dc = (1i32 << shift) - 2 * s;
-            (0..=127).contains(&dc)
-        };
-
-        // Pull into `[0, 127]` actual_center range if needed while maintaining `coded_center = 0`
-        let mut tap_sum: i32 = c.iter().take(taps).map(|&v| i32::from(v)).sum();
-        let mut dc0 = (1i32 << shift) - 2 * tap_sum;
-        for _ in 0..128 {
-            if (0..=127).contains(&dc0) {
-                break;
-            }
-            let dir = if dc0 < 0 { -1i16 } else { 1i16 };
-            let mut best_j = None;
-            let mut best_j_rd = f64::INFINITY;
-            for j in 0..taps {
-                let next_v = i32::from(c[j]) + i32::from(dir);
-                if !(-64..=63).contains(&next_v) {
-                    continue;
-                }
-                c[j] += dir;
-                let r = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
-                c[j] -= dir;
-                if r < best_j_rd {
-                    best_j_rd = r;
-                    best_j = Some(j);
-                }
-            }
-            if let Some(j) = best_j {
-                c[j] += dir;
-                tap_sum += i32::from(dir);
-                dc0 = (1i32 << shift) - 2 * tap_sum;
-            } else {
-                break;
-            }
-        }
-
-        // Coordinate-descent integer tap polish keeping `actual_center in [0, 127]`
-        for _pass in 0..2 {
-            let mut changed = false;
-            let mut cur_rd = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
-            for j in 0..taps {
-                let orig_cj = c[j];
-                for cand in [orig_cj - 1, orig_cj + 1, 0] {
-                    if !(-64..=63).contains(&i32::from(cand)) || cand == orig_cj {
-                        continue;
-                    }
-                    c[j] = cand;
-                    if !keep_dc_valid(&c) {
-                        continue;
-                    }
-                    let r = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
-                    if r < cur_rd {
-                        cur_rd = r;
-                        changed = true;
-                        break;
-                    }
-                }
-                if c[j] != orig_cj && !keep_dc_valid(&c) {
-                    c[j] = orig_cj;
-                } else if eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse) > cur_rd + 1e-9
-                {
-                    c[j] = orig_cj;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        // Final safeguard for `actual_center in [0, 127]` and spec `coded_center` bounds
-        let tap_sum_final: i32 = c.iter().take(taps).map(|&v| i32::from(v)).sum();
-        let dc_final = (1i32 << shift) - 2 * tap_sum_final;
-        let target_center = dc_final.clamp(0, 127);
-        let (min_cc, max_cc) = alf_coded_center_bounds(is_ealf, shift);
-        let coded_center = (target_center - dc_final).clamp(min_cc, max_cc);
-        c[taps] = coded_center as i16;
-        debug_assert!((0..=127).contains(&alf_reconstruct_center(&c, taps, shift)));
-
-        // Evaluate RD including coded_center residual bias term (small check via quadratic)
-        let rd = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
+        let (c, rd) = polish_alf_quant_coeffs(stats, c0, shift, is_ealf, lambda_sse);
         if rd < best_rd {
             best_rd = rd;
             best_coeffs = c;
             best_shift_m6 = (shift as i32 - 6) as i8;
         }
+
+        // Temporal Bayesian shrinkage candidate toward historical filter prior
+        if let Some((c_hist, sm6_hist)) = prior {
+            let hist_shift = if is_ealf {
+                (6 + i32::from((*sm6_hist).clamp(-1, 1))) as u32
+            } else {
+                6
+            };
+            if shift == hist_shift {
+                let mu = (stats.count as f64) * 2e-3 + 8.0;
+                let mut rhs_p = [0.0f64; 14];
+                for j in 0..taps {
+                    rhs_p[j] = stats.b[j] * scale + mu * f64::from(c_hist[j]);
+                }
+                let wp = solve_linear_system(&stats.a, &rhs_p, taps, mu);
+                let mut cp0 = [0i16; 15];
+                for j in 0..taps {
+                    cp0[j] = (wp[j].round() as i32).clamp(-64, 63) as i16;
+                }
+                let (cp, rdp) = polish_alf_quant_coeffs(stats, cp0, shift, is_ealf, lambda_sse);
+                if rdp < best_rd {
+                    best_rd = rdp;
+                    best_coeffs = cp;
+                    best_shift_m6 = (shift as i32 - 6) as i8;
+                }
+            }
+        }
     }
 
     (best_coeffs, best_shift_m6, best_rd)
+}
+
+/// Solve quantized integer ALF/EALF coefficients (zero-prior wrapper over `solve_alf_quant_filter_ex`).
+#[allow(dead_code)]
+fn solve_alf_quant_filter(
+    stats: &AlfStats,
+    is_ealf: bool,
+    lambda_sse: f64,
+) -> ([i16; 15], i8, f64) {
+    solve_alf_quant_filter_ex(stats, is_ealf, lambda_sse, None)
+}
+
+/// Fast single-solve + integer rounding RD estimate for DP interval table precomputation.
+fn fast_alf_interval_rd(stats: &AlfStats, is_ealf: bool, lambda_sse: f64) -> f64 {
+    let taps = stats.taps;
+    if stats.count == 0 {
+        return lambda_sse * if is_ealf { 16.0 } else { 9.0 };
+    }
+    let zero = [0i16; 15];
+    let mut best_rd = eval_alf_filter_rd(stats, &zero, 6, is_ealf, lambda_sse);
+
+    let reg = (stats.count as f64) * 5e-4 + 1.0;
+    // Solve unit-scale `(A + reg*I) w_unit = b` once; all shifts scale linearly by `1 << shift`.
+    let w_unit = solve_linear_system(&stats.a, &stats.b, taps, reg);
+    let shift_cands: &[u32] = if is_ealf { &[5, 6, 7] } else { &[6] };
+
+    for &shift in shift_cands {
+        let scale = f64::from(1i32 << shift);
+        let mut c = [0i16; 15];
+        let mut tap_sum = 0i32;
+        for j in 0..taps {
+            let v = ((w_unit[j] * scale).round() as i32).clamp(-64, 63);
+            c[j] = v as i16;
+            tap_sum += v;
+        }
+        let dc0 = (1i32 << shift) - 2 * tap_sum;
+        let target_center = dc0.clamp(0, 127);
+        let (min_cc, max_cc) = alf_coded_center_bounds(is_ealf, shift);
+        c[taps] = (target_center - dc0).clamp(min_cc, max_cc) as i16;
+        let rd = eval_alf_filter_rd(stats, &c, shift, is_ealf, lambda_sse);
+        if rd < best_rd {
+            best_rd = rd;
+        }
+    }
+    best_rd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1800,14 +2171,6 @@ fn eval_alf_lcu_sse(
 }
 
 #[derive(Clone)]
-struct AlfRun {
-    start_r: usize,
-    stats: AlfStats,
-    coeffs: [i16; 15],
-    shift_m6: i8,
-    rd: f64,
-}
-
 struct AlfLumaPlan {
     f_num: usize,
     order: u8,
@@ -1817,14 +2180,17 @@ struct AlfLumaPlan {
     est_rd: f64,
 }
 
-fn solve_alf_luma_order(
+/// Global-optimal `O(K · M^2)` contiguous-interval DP over non-empty ALF/EALF regions (`K <= 16`).
+/// Returns up to 3 distinct fully-polished integer candidate plans sorted by estimated RD ascending.
+fn solve_alf_luma_order_dp(
     lcu_stats: &[AlfStats],
     sqh: &Avs3Sqh,
     pic: &Avs3Pic,
     is_ealf: bool,
     order: u8,
     lambda_sse: f64,
-) -> AlfLumaPlan {
+    hist_prior: Option<&([i16; 15], i8)>,
+) -> Vec<AlfLumaPlan> {
     let lcu_cols = sqh.pic_width_in_lcu.max(1);
     let lcu_rows = sqh.pic_height_in_lcu.max(1);
     let max_filters = if is_ealf { 64usize } else { 16usize };
@@ -1839,118 +2205,550 @@ fn solve_alf_luma_order(
         }
     }
 
-    // Build initial non-empty contiguous runs (leading empty regions join run 0 at start_r = 0)
-    let mut runs: Vec<AlfRun> = Vec::with_capacity(max_filters);
+    let mut non_empty_r: Vec<usize> = Vec::with_capacity(max_filters);
     for (r, st) in reg_stats.iter().enumerate() {
-        if st.count == 0 {
-            continue;
+        if st.count > 0 {
+            non_empty_r.push(r);
         }
-        let start_r = if runs.is_empty() { 0 } else { r };
-        let (coeffs, shift_m6, rd) = solve_alf_quant_filter(st, is_ealf, lambda_sse);
-        runs.push(AlfRun {
-            start_r,
-            stats: st.clone(),
-            coeffs,
-            shift_m6,
-            rd,
-        });
+    }
+    let m = non_empty_r.len();
+    if m == 0 {
+        return Vec::new();
     }
 
-    if runs.is_empty() {
-        return AlfLumaPlan {
-            f_num: 1,
-            order,
-            region_distance: [0; 64],
-            luma_coeff: [[0; 15]; 64],
-            luma_shift_minus6: [0; 64],
-            est_rd: f64::INFINITY,
-        };
+    // Leading empty regions attach to filter 0 (`start_r[0] = 0`); subsequent runs start at their region ID.
+    let mut start_r = Vec::with_capacity(m);
+    for (idx, &r) in non_empty_r.iter().enumerate() {
+        start_r.push(if idx == 0 { 0 } else { r });
     }
 
-    let snapshot_plan = |cur_runs: &[AlfRun]| -> AlfLumaPlan {
-        let f_num = cur_runs.len();
+    // Prefix sums for `O(1)` interval statistics
+    let mut prefix: Vec<AlfStats> = Vec::with_capacity(m + 1);
+    prefix.push(AlfStats::new(taps));
+    for &r in &non_empty_r {
+        let mut next = prefix.last().unwrap().clone();
+        next.add_assign(&reg_stats[r]);
+        prefix.push(next);
+    }
+
+    // Fast continuous Wiener + rounding cost table for all `m*(m+1)/2` contiguous intervals
+    let mut cost = vec![vec![f64::INFINITY; m]; m];
+    for i in 0..m {
+        for j in i..m {
+            let interval = prefix[j + 1].sub(&prefix[i]);
+            cost[i][j] = fast_alf_interval_rd(&interval, is_ealf, lambda_sse);
+        }
+    }
+
+    // Exact `O(K * M^2)` DP (`K = m.min(16)`)
+    let k_max = m.min(16);
+    let mut dp = vec![vec![f64::INFINITY; m]; k_max + 1];
+    let mut parent = vec![vec![0usize; m]; k_max + 1];
+
+    for j in 0..m {
+        dp[1][j] = cost[0][j];
+    }
+
+    for k in 2..=k_max {
+        if k == max_filters {
+            // Only possible when `m == max_filters`: unique 1-region-per-filter partition, 0 distance bits
+            let mut sum = 0.0f64;
+            for i in 0..m {
+                sum += cost[i][i];
+                if i >= 1 {
+                    parent[k][i] = i - 1;
+                }
+            }
+            dp[k][m - 1] = sum;
+        } else {
+            for j in (k - 1)..m {
+                let mut best_v = f64::INFINITY;
+                let mut best_p = k - 2;
+                for p in (k - 2)..j {
+                    let prev_start_idx = if k == 2 { 0 } else { parent[k - 1][p] + 1 };
+                    let dist = (start_r[p + 1] - start_r[prev_start_idx]) as u32;
+                    let v = dp[k - 1][p] + cost[p + 1][j] + lambda_sse * ue_bits(dist);
+                    if v < best_v {
+                        best_v = v;
+                        best_p = p;
+                    }
+                }
+                dp[k][j] = best_v;
+                parent[k][j] = best_p;
+            }
+        }
+    }
+
+    let order_bits = if is_ealf { 2.0 } else { 0.0 };
+    let mut total_rd = vec![f64::INFINITY; k_max + 1];
+    let mut k_best = 1usize;
+    let mut best_tot = f64::INFINITY;
+    for k in 1..=k_max {
+        let tot = dp[k][m - 1] + lambda_sse * (ue_bits((k - 1) as u32) + order_bits);
+        total_rd[k] = tot;
+        if tot < best_tot {
+            best_tot = tot;
+            k_best = k;
+        }
+    }
+
+    // Select up to 3 distinct filter counts: `k_best`, `1`, and `k_alt` (when `k_best > 2`)
+    let mut selected_ks: Vec<usize> = Vec::with_capacity(3);
+    selected_ks.push(k_best);
+    if k_best != 1 {
+        selected_ks.push(1);
+    }
+    if k_best > 2 {
+        let mut k_alt = None;
+        let mut alt_rd = f64::INFINITY;
+        for (k, &trd) in total_rd.iter().enumerate().take(k_max + 1).skip(2) {
+            if k != k_best && trd < alt_rd {
+                alt_rd = trd;
+                k_alt = Some(k);
+            }
+        }
+        if let Some(ka) = k_alt {
+            selected_ks.push(ka);
+        }
+    }
+
+    // Backtrack each chosen `k` and run full integer polish (`solve_alf_quant_filter_ex`)
+    let mut plans: Vec<AlfLumaPlan> = Vec::with_capacity(selected_ks.len());
+    for k in selected_ks {
+        let mut segs: Vec<(usize, usize)> = Vec::with_capacity(k);
+        if k == max_filters {
+            for i in 0..m {
+                segs.push((i, i));
+            }
+        } else {
+            let mut cur_j = m - 1;
+            for step in (2..=k).rev() {
+                let p = parent[step][cur_j];
+                segs.push((p + 1, cur_j));
+                cur_j = p;
+            }
+            segs.push((0, cur_j));
+            segs.reverse();
+        }
+
         let mut region_distance = [0u8; 64];
         let mut luma_coeff = [[0i16; 15]; 64];
         let mut luma_shift_minus6 = [0i8; 64];
-        let mut rd_total = lambda_sse * (ue_bits((f_num - 1) as u32) + if is_ealf { 2.0 } else { 0.0 });
+        let mut rd_total = lambda_sse * (ue_bits((k - 1) as u32) + order_bits);
 
-        for (i, run) in cur_runs.iter().enumerate() {
-            if i > 0 && f_num < max_filters {
-                let d = (run.start_r - cur_runs[i - 1].start_r) as u32;
-                region_distance[i] = d as u8;
+        for (fi, &(m0, m1)) in segs.iter().enumerate() {
+            let mut seg_stats = AlfStats::new(taps);
+            for &r in &non_empty_r[m0..=m1] {
+                seg_stats.add_assign(&reg_stats[r]);
+            }
+            let seg_prior = if k == 1 { hist_prior } else { None };
+            let (c, sm6, seg_rd) =
+                solve_alf_quant_filter_ex(&seg_stats, is_ealf, lambda_sse, seg_prior);
+            if fi > 0 && k < max_filters {
+                let d = (start_r[m0] - start_r[segs[fi - 1].0]) as u32;
+                region_distance[fi] = d as u8;
                 rd_total += lambda_sse * ue_bits(d);
             }
-            luma_coeff[i] = run.coeffs;
-            luma_shift_minus6[i] = run.shift_m6;
-            rd_total += run.rd;
+            luma_coeff[fi] = c;
+            luma_shift_minus6[fi] = sm6;
+            rd_total += seg_rd;
         }
-        AlfLumaPlan {
-            f_num,
+
+        plans.push(AlfLumaPlan {
+            f_num: k,
             order,
             region_distance,
             luma_coeff,
             luma_shift_minus6,
             est_rd: rd_total,
-        }
-    };
-
-    let mut best_plan = snapshot_plan(&runs);
-
-    // Cache adjacent merge candidates so each greedy merge only re-solves <= 2 neighbors
-    struct MergeCand {
-        delta_rd: f64,
-        coeffs: [i16; 15],
-        shift_m6: i8,
-        rd: f64,
+        });
     }
-    let compute_merge = |left: &AlfRun, right: &AlfRun| -> MergeCand {
-        let mut merged = left.stats.clone();
-        merged.add_assign(&right.stats);
-        let (coeffs, shift_m6, rd) = solve_alf_quant_filter(&merged, is_ealf, lambda_sse);
-        let dist_bits = ue_bits((right.start_r - left.start_r) as u32);
-        let delta_rd = rd - (left.rd + right.rd + lambda_sse * dist_bits);
-        MergeCand {
-            delta_rd,
-            coeffs,
-            shift_m6,
-            rd,
-        }
-    };
 
-    let mut merges: Vec<MergeCand> = (0..(runs.len().saturating_sub(1)))
-        .map(|k| compute_merge(&runs[k], &runs[k + 1]))
-        .collect();
+    plans.sort_by(|a, b| a.est_rd.total_cmp(&b.est_rd).then_with(|| a.f_num.cmp(&b.f_num)));
+    plans
+}
 
-    while runs.len() > 1 {
-        let mut best_k = 0usize;
-        let mut best_d = f64::INFINITY;
-        for (k, m) in merges.iter().enumerate() {
-            if m.delta_rd < best_d {
-                best_d = m.delta_rd;
-                best_k = k;
+/// Shared ST/PAR luma ALF/EALF plan competition, dead-filter pruning, and 2-round LCU refinement.
+/// Guarantees 0B exactness between `encode_alf_luma` and `encode_alf_luma_par`.
+#[allow(clippy::too_many_arguments)]
+fn optimize_alf_luma_common(
+    lcu_stats: &[AlfStats],
+    sqh: &Avs3Sqh,
+    rec_pic: &Avs3Pic,
+    ph: &mut Avs3PicHdr,
+    is_ealf: bool,
+    lambda_sse: f64,
+    history: Option<&AlfHistoryView>,
+    mut eval_plan_exact: impl FnMut(&AlfLumaPlan) -> (Vec<u8>, Vec<i64>, f64),
+) {
+    let lcu_cols = sqh.pic_width_in_lcu.max(1);
+    let lcu_rows = sqh.pic_height_in_lcu.max(1);
+    let max_filters = if is_ealf { 64usize } else { 16usize };
+    let taps = if is_ealf { 14usize } else { 8usize };
+    let order_end = if is_ealf { 4u8 } else { 1u8 };
+    let hist_prior = history.and_then(|h| h.luma.first());
+
+    let mut order_results: Vec<(f64, u8, Vec<AlfLumaPlan>)> = Vec::with_capacity(order_end as usize);
+    for order in 0..order_end {
+        let plans = solve_alf_luma_order_dp(
+            lcu_stats, sqh, rec_pic, is_ealf, order, lambda_sse, hist_prior,
+        );
+        if let Some(first) = plans.first() {
+            if first.est_rd.is_finite() {
+                order_results.push((first.est_rd, order, plans));
             }
         }
-        let chosen = merges.remove(best_k);
-        let right = runs.remove(best_k + 1);
-        runs[best_k].stats.add_assign(&right.stats);
-        runs[best_k].coeffs = chosen.coeffs;
-        runs[best_k].shift_m6 = chosen.shift_m6;
-        runs[best_k].rd = chosen.rd;
+    }
+    order_results.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    order_results.truncate(2);
 
-        if best_k > 0 {
-            merges[best_k - 1] = compute_merge(&runs[best_k - 1], &runs[best_k]);
-        }
-        if best_k + 1 < runs.len() {
-            merges[best_k] = compute_merge(&runs[best_k], &runs[best_k + 1]);
-        }
+    let mut candidates: Vec<AlfLumaPlan> = Vec::new();
+    for (_, _, plans) in order_results {
+        candidates.extend(plans);
+    }
 
-        let plan = snapshot_plan(&runs);
-        if plan.est_rd < best_plan.est_rd {
-            best_plan = plan;
+    // Add temporal history single-filter candidates (as-is + weak-tap sparsified)
+    if let Some(hist) = history {
+        let mut push_single_cand = |c: [i16; 15], sm6_raw: i8| {
+            let sm6 = if is_ealf { sm6_raw.clamp(-1, 1) } else { 0 };
+            if !c.iter().take(taps + 1).any(|&v| v != 0) {
+                return;
+            }
+            let dup = candidates.iter().any(|p| {
+                p.f_num == 1 && p.luma_shift_minus6[0] == sm6 && p.luma_coeff[0] == c
+            });
+            if !dup {
+                let mut luma_coeff = [[0i16; 15]; 64];
+                let mut luma_shift_minus6 = [0i8; 64];
+                luma_coeff[0] = c;
+                luma_shift_minus6[0] = sm6;
+                candidates.push(AlfLumaPlan {
+                    f_num: 1,
+                    order: 0,
+                    region_distance: [0; 64],
+                    luma_coeff,
+                    luma_shift_minus6,
+                    est_rd: 0.0,
+                });
+            }
+        };
+        for &(c_hist, sm6_hist) in &hist.luma {
+            push_single_cand(c_hist, sm6_hist);
+            let (c_sp, sm6_sp) = sparsify_alf_filter(&c_hist, sm6_hist, is_ealf);
+            push_single_cand(c_sp, sm6_sp);
         }
     }
 
-    best_plan
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut best_plan_opt: Option<AlfLumaPlan> = None;
+    let mut best_en: Vec<u8> = Vec::new();
+    let mut best_ds: Vec<i64> = Vec::new();
+    let mut best_rd = f64::INFINITY;
+
+    for cand in candidates {
+        let (en, ds, rd) = eval_plan_exact(&cand);
+        if rd < best_rd {
+            best_rd = rd;
+            best_en = en;
+            best_ds = ds;
+            best_plan_opt = Some(cand);
+        }
+    }
+
+    let Some(mut plan) = best_plan_opt else {
+        return;
+    };
+
+    // Dead-filter pruning: merge filters with 0 enabled LCUs or negative net RD contribution into a neighbor
+    while plan.f_num > 1 {
+        let f_num = plan.f_num;
+        let idx_tab = alf_coeff_index_tab(is_ealf, f_num, &plan.region_distance);
+        let mut en_cnt = vec![0usize; f_num];
+        let mut en_ds = vec![0i64; f_num];
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if best_en[lcu_idx] != 0 {
+                    let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, plan.order, lc, lr);
+                    let fi = idx_tab[reg_id].min(f_num - 1);
+                    en_cnt[fi] += 1;
+                    en_ds[fi] += best_ds[lcu_idx];
+                }
+            }
+        }
+
+        let mut worst_dead: Option<(bool, f64, usize)> = None;
+        for fi in 0..f_num {
+            let mut filt_bits = if fi > 0 && f_num < max_filters {
+                ue_bits(u32::from(plan.region_distance[fi]))
+            } else {
+                0.0
+            };
+            for j in 0..=taps {
+                filt_bits += se_bits(i32::from(plan.luma_coeff[fi][j]));
+            }
+            if is_ealf {
+                filt_bits += se_bits(i32::from(plan.luma_shift_minus6[fi]));
+            }
+            let net_rd = (en_ds[fi] as f64) + lambda_sse * filt_bits;
+            let is_zero = en_cnt[fi] == 0;
+            if is_zero || net_rd >= 0.0 {
+                let better_pick = match worst_dead {
+                    None => true,
+                    Some((prev_zero, prev_net, _)) => {
+                        (is_zero && !prev_zero) || (is_zero == prev_zero && net_rd > prev_net)
+                    }
+                };
+                if better_pick {
+                    worst_dead = Some((is_zero, net_rd, fi));
+                }
+            }
+        }
+
+        let Some((_, _, dead_fi)) = worst_dead else {
+            break;
+        };
+
+        // Reconstruct current region start boundaries `r_start[0..f_num]`
+        let mut r_start = Vec::with_capacity(f_num);
+        if f_num == max_filters {
+            for fi in 0..f_num {
+                r_start.push(fi);
+            }
+        } else {
+            r_start.push(0usize);
+            for fi in 1..f_num {
+                let prev = *r_start.last().unwrap();
+                r_start.push(prev + usize::from(plan.region_distance[fi]).max(1));
+            }
+        }
+
+        let build_merged = |merge_idx: usize, drop_start_idx: usize| -> AlfLumaPlan {
+            let mut new_r_start = r_start.clone();
+            new_r_start.remove(drop_start_idx);
+            let new_f_num = f_num - 1;
+
+            let mut new_rd_arr = [0u8; 64];
+            for i in 1..new_f_num {
+                new_rd_arr[i] = (new_r_start[i] - new_r_start[i - 1]) as u8;
+            }
+            let mut new_coeff = [[0i16; 15]; 64];
+            let mut new_sm6 = [0i8; 64];
+            for i in 0..merge_idx {
+                new_coeff[i] = plan.luma_coeff[i];
+                new_sm6[i] = plan.luma_shift_minus6[i];
+            }
+            for i in (merge_idx + 1)..new_f_num {
+                new_coeff[i] = plan.luma_coeff[i + 1];
+                new_sm6[i] = plan.luma_shift_minus6[i + 1];
+            }
+
+            let seg_r0 = new_r_start[merge_idx];
+            let seg_r1 = if merge_idx + 1 < new_f_num {
+                new_r_start[merge_idx + 1]
+            } else {
+                max_filters
+            };
+            let mut merged_st = AlfStats::new(taps);
+            for lr in 0..lcu_rows {
+                for lc in 0..lcu_cols {
+                    let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, plan.order, lc, lr);
+                    if reg_id >= seg_r0 && reg_id < seg_r1 {
+                        merged_st.add_assign(&lcu_stats[lr * lcu_cols + lc]);
+                    }
+                }
+            }
+            let seg_prior = if new_f_num == 1 { hist_prior } else { None };
+            let (mc, msm6, _) =
+                solve_alf_quant_filter_ex(&merged_st, is_ealf, lambda_sse, seg_prior);
+            new_coeff[merge_idx] = mc;
+            new_sm6[merge_idx] = msm6;
+
+            AlfLumaPlan {
+                f_num: new_f_num,
+                order: plan.order,
+                region_distance: new_rd_arr,
+                luma_coeff: new_coeff,
+                luma_shift_minus6: new_sm6,
+                est_rd: plan.est_rd,
+            }
+        };
+
+        let mut best_merge: Option<(AlfLumaPlan, Vec<u8>, Vec<i64>, f64)> = None;
+        if dead_fi > 0 {
+            let mp = build_merged(dead_fi - 1, dead_fi);
+            let (en, ds, rd) = eval_plan_exact(&mp);
+            best_merge = Some((mp, en, ds, rd));
+        }
+        if dead_fi + 1 < f_num {
+            let mp = build_merged(dead_fi, dead_fi + 1);
+            let (en, ds, rd) = eval_plan_exact(&mp);
+            if best_merge.as_ref().is_none_or(|b| rd < b.3) {
+                best_merge = Some((mp, en, ds, rd));
+            }
+        }
+
+        if let Some((mp, en, ds, rd)) = best_merge {
+            if rd < best_rd {
+                plan = mp;
+                best_en = en;
+                best_ds = ds;
+                best_rd = rd;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Up to 2 rounds of enabled-LCU iterative refinement
+    for _round in 0..2 {
+        if !best_en.iter().any(|&e| e == 0) || !best_en.iter().any(|&e| e != 0) {
+            break;
+        }
+        let idx_tab = alf_coeff_index_tab(is_ealf, plan.f_num, &plan.region_distance);
+        let mut filt_stats: Vec<AlfStats> = (0..plan.f_num).map(|_| AlfStats::new(taps)).collect();
+        for lr in 0..lcu_rows {
+            for lc in 0..lcu_cols {
+                let lcu_idx = lr * lcu_cols + lc;
+                if best_en[lcu_idx] != 0 {
+                    let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, plan.order, lc, lr);
+                    let fi = idx_tab[reg_id].min(plan.f_num - 1);
+                    filt_stats[fi].add_assign(&lcu_stats[lcu_idx]);
+                }
+            }
+        }
+        let mut ref_plan = plan.clone();
+        let seg_prior = if plan.f_num == 1 { hist_prior } else { None };
+        for (fi, st) in filt_stats.iter().enumerate() {
+            if st.count > 0 {
+                let (c, sm6, _) = solve_alf_quant_filter_ex(st, is_ealf, lambda_sse, seg_prior);
+                ref_plan.luma_coeff[fi] = c;
+                ref_plan.luma_shift_minus6[fi] = sm6;
+            }
+        }
+        let (ref_en, _ref_ds, ref_rd) = eval_plan_exact(&ref_plan);
+        if ref_rd < best_rd {
+            let en_same = ref_en == best_en;
+            best_rd = ref_rd;
+            best_en = ref_en;
+            plan = ref_plan;
+            if en_same {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
+        ph.alf.pic_enable[0] = true;
+        ph.picture_alf_enable_flag[0] = 1;
+        ph.alf.luma_filter_num = plan.f_num;
+        ph.alf.region_order_index = plan.order;
+        ph.alf.region_distance = plan.region_distance;
+        ph.alf.luma_coeff = plan.luma_coeff;
+        ph.alf.luma_shift_minus6 = plan.luma_shift_minus6;
+        ph.alf.lcu_enable[0] = best_en;
+    }
+}
+
+/// Shared ST/PAR chroma ALF/EALF candidate competition (standard, prior shrinkage, raw & sparsified
+/// history) and 2-round enabled-LCU refinement. Guarantees 0B exactness between ST and PAR.
+#[allow(clippy::too_many_arguments)]
+fn optimize_alf_chroma_common(
+    lcu_stats: &[AlfStats],
+    tot_stats: &AlfStats,
+    ph: &mut Avs3PicHdr,
+    comp: usize,
+    is_ealf: bool,
+    lambda_sse: f64,
+    history: Option<&AlfHistoryView>,
+    mut eval_chroma: impl FnMut(&[i16; 15], i8) -> (Vec<u8>, f64),
+) {
+    let cidx = comp - 1;
+    let taps = if is_ealf { 14usize } else { 8usize };
+    let hist_chroma = history.map(|h| h.chroma[cidx].as_slice()).unwrap_or(&[]);
+
+    let mut cands: Vec<([i16; 15], i8)> = Vec::new();
+    let mut push_cand = |c: [i16; 15], sm6_raw: i8| {
+        let sm6 = if is_ealf { sm6_raw.clamp(-1, 1) } else { 0 };
+        if !cands.contains(&(c, sm6)) {
+            cands.push((c, sm6));
+        }
+    };
+
+    let (c_std, sm6_std, _) = solve_alf_quant_filter_ex(tot_stats, is_ealf, lambda_sse, None);
+    push_cand(c_std, sm6_std);
+
+    if let Some(prior) = hist_chroma.first() {
+        let (c_pr, sm6_pr, _) =
+            solve_alf_quant_filter_ex(tot_stats, is_ealf, lambda_sse, Some(prior));
+        push_cand(c_pr, sm6_pr);
+    }
+
+    for &(ch_c, ch_sm6) in hist_chroma {
+        if ch_c.iter().take(taps + 1).any(|&v| v != 0) {
+            push_cand(ch_c, ch_sm6);
+            let (sp_c, sp_sm6) = sparsify_alf_filter(&ch_c, ch_sm6, is_ealf);
+            if sp_c.iter().take(taps + 1).any(|&v| v != 0) {
+                push_cand(sp_c, sp_sm6);
+            }
+        }
+    }
+
+    let mut coeffs = c_std;
+    let mut shift_m6 = sm6_std;
+    let mut best_en = Vec::new();
+    let mut best_rd = f64::INFINITY;
+
+    for (c, sm6) in cands {
+        let (en, rd) = eval_chroma(&c, sm6);
+        if rd < best_rd {
+            best_rd = rd;
+            best_en = en;
+            coeffs = c;
+            shift_m6 = sm6;
+        }
+    }
+
+    // Up to 2 rounds of enabled-LCU iterative refinement
+    for _round in 0..2 {
+        if !best_en.iter().any(|&e| e == 0) || !best_en.iter().any(|&e| e != 0) {
+            break;
+        }
+        let mut ref_stats = AlfStats::new(taps);
+        for (idx, st) in lcu_stats.iter().enumerate() {
+            if best_en[idx] != 0 {
+                ref_stats.add_assign(st);
+            }
+        }
+        let (rc, rsm6, _) =
+            solve_alf_quant_filter_ex(&ref_stats, is_ealf, lambda_sse, hist_chroma.first());
+        let (ren, rrd) = eval_chroma(&rc, rsm6);
+        if rrd < best_rd {
+            let en_same = ren == best_en;
+            best_rd = rrd;
+            best_en = ren;
+            coeffs = rc;
+            shift_m6 = rsm6;
+            if en_same {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
+        ph.alf.pic_enable[comp] = true;
+        ph.picture_alf_enable_flag[comp] = 1;
+        ph.alf.chroma_coeff[cidx] = coeffs;
+        ph.alf.chroma_shift_minus6[cidx] = shift_m6;
+        ph.alf.lcu_enable[comp] = best_en;
+    }
 }
 
 fn encode_alf_luma(
@@ -1960,6 +2758,7 @@ fn encode_alf_luma(
     ph: &mut Avs3PicHdr,
     is_ealf: bool,
     lambda_sse: f64,
+    history: Option<&AlfHistoryView>,
 ) {
     let w_y = rec_pic.coded_w;
     let h_y = rec_pic.coded_h;
@@ -1994,27 +2793,14 @@ fn encode_alf_luma(
         }
     }
 
-    let order_end = if is_ealf { 4u8 } else { 1u8 };
-    let mut best_plan: Option<AlfLumaPlan> = None;
-    for order in 0..order_end {
-        let plan = solve_alf_luma_order(&lcu_stats, sqh, rec_pic, is_ealf, order, lambda_sse);
-        if best_plan.as_ref().is_none_or(|b| plan.est_rd < b.est_rd) {
-            best_plan = Some(plan);
-        }
-    }
-    let Some(mut plan) = best_plan else {
-        return;
-    };
-    if !plan.est_rd.is_finite() {
-        return;
-    }
-
     let max_filters = if is_ealf { 64usize } else { 16usize };
     let taps = if is_ealf { 14usize } else { 8usize };
 
-    let eval_plan_exact = |p: &AlfLumaPlan| -> (Vec<u8>, f64) {
+    let eval_plan_exact = |p: &AlfLumaPlan| -> (Vec<u8>, Vec<i64>, f64) {
         let idx_tab = alf_coeff_index_tab(is_ealf, p.f_num, &p.region_distance);
         let mut lcu_en = vec![0u8; num_lcus];
+        let mut lcu_ds = vec![0i64; num_lcus];
+        let mut n_en = 0usize;
         let mut tot_ds = 0i64;
         for lr in 0..lcu_rows {
             for lc in 0..lcu_cols {
@@ -2040,14 +2826,18 @@ fn encode_alf_luma(
                     max_pel,
                 );
                 let ds = sa - sb;
+                lcu_ds[lcu_idx] = ds;
                 if (ds as f64) + lambda_sse < 0.0 {
                     lcu_en[lcu_idx] = 1;
+                    n_en += 1;
                     tot_ds += ds;
                 }
             }
         }
-        let mut hdr_bits =
-            3.0 + ue_bits((p.f_num - 1) as u32) + if is_ealf { 2.0 } else { 0.0 } + (num_lcus as f64);
+        let mut hdr_bits = 3.0
+            + ue_bits((p.f_num - 1) as u32)
+            + if is_ealf { 2.0 } else { 0.0 }
+            + lcu_flag_bits(n_en, num_lcus);
         for fi in 0..p.f_num {
             if fi > 0 && p.f_num < max_filters {
                 hdr_bits += ue_bits(u32::from(p.region_distance[fi]));
@@ -2059,60 +2849,22 @@ fn encode_alf_luma(
                 hdr_bits += se_bits(i32::from(p.luma_shift_minus6[fi]));
             }
         }
-        (lcu_en, (tot_ds as f64) + lambda_sse * hdr_bits)
+        (lcu_en, lcu_ds, (tot_ds as f64) + lambda_sse * hdr_bits)
     };
 
-    let (mut best_en, mut best_rd) = eval_plan_exact(&plan);
-
-    // 1-round refinement over currently enabled LCUs (if any LCUs were disabled)
-    if best_en.iter().any(|&e| e == 0) && best_en.iter().any(|&e| e != 0) {
-        let idx_tab = alf_coeff_index_tab(is_ealf, plan.f_num, &plan.region_distance);
-        let mut filt_stats: Vec<AlfStats> = (0..plan.f_num).map(|_| AlfStats::new(taps)).collect();
-        for lr in 0..lcu_rows {
-            for lc in 0..lcu_cols {
-                let lcu_idx = lr * lcu_cols + lc;
-                if best_en[lcu_idx] != 0 {
-                    let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, plan.order, lc, lr);
-                    let fi = idx_tab[reg_id].min(plan.f_num - 1);
-                    filt_stats[fi].add_assign(&lcu_stats[lcu_idx]);
-                }
-            }
-        }
-        let mut ref_plan = AlfLumaPlan {
-            f_num: plan.f_num,
-            order: plan.order,
-            region_distance: plan.region_distance,
-            luma_coeff: plan.luma_coeff,
-            luma_shift_minus6: plan.luma_shift_minus6,
-            est_rd: plan.est_rd,
-        };
-        for (fi, st) in filt_stats.iter().enumerate() {
-            if st.count > 0 {
-                let (c, sm6, _) = solve_alf_quant_filter(st, is_ealf, lambda_sse);
-                ref_plan.luma_coeff[fi] = c;
-                ref_plan.luma_shift_minus6[fi] = sm6;
-            }
-        }
-        let (ref_en, ref_rd) = eval_plan_exact(&ref_plan);
-        if ref_rd < best_rd {
-            best_rd = ref_rd;
-            best_en = ref_en;
-            plan = ref_plan;
-        }
-    }
-
-    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
-        ph.alf.pic_enable[0] = true;
-        ph.picture_alf_enable_flag[0] = 1;
-        ph.alf.luma_filter_num = plan.f_num;
-        ph.alf.region_order_index = plan.order;
-        ph.alf.region_distance = plan.region_distance;
-        ph.alf.luma_coeff = plan.luma_coeff;
-        ph.alf.luma_shift_minus6 = plan.luma_shift_minus6;
-        ph.alf.lcu_enable[0] = best_en;
-    }
+    optimize_alf_luma_common(
+        &lcu_stats,
+        sqh,
+        rec_pic,
+        ph,
+        is_ealf,
+        lambda_sse,
+        history,
+        eval_plan_exact,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_alf_chroma_comp(
     orig_pic: &Avs3Pic,
     rec_pic: &Avs3Pic,
@@ -2121,8 +2873,8 @@ fn encode_alf_chroma_comp(
     comp: usize,
     is_ealf: bool,
     lambda_sse: f64,
+    history: Option<&AlfHistoryView>,
 ) {
-    let cidx = comp - 1;
     let w_y = rec_pic.coded_w;
     let h_y = rec_pic.coded_h;
     let w_c = w_y >> 1;
@@ -2168,8 +2920,6 @@ fn encode_alf_chroma_comp(
         }
     }
 
-    let (mut coeffs, mut shift_m6, _) = solve_alf_quant_filter(&tot_stats, is_ealf, lambda_sse);
-
     let eval_chroma = |c: &[i16; 15], sm6: i8| -> (Vec<u8>, f64) {
         let shift = if is_ealf {
             (6 + i32::from(sm6)) as u32
@@ -2177,6 +2927,7 @@ fn encode_alf_chroma_comp(
             6
         };
         let mut lcu_en = vec![0u8; num_lcus];
+        let mut n_en = 0usize;
         let mut tot_ds = 0i64;
         for lcu_idx in 0..num_lcus {
             let (sb, sa) = eval_alf_lcu_sse(
@@ -2195,53 +2946,39 @@ fn encode_alf_chroma_comp(
             let ds = sa - sb;
             if (ds as f64) + lambda_sse < 0.0 {
                 lcu_en[lcu_idx] = 1;
+                n_en += 1;
                 tot_ds += ds;
             }
         }
-        let mut hdr_bits = (num_lcus as f64) + if is_ealf { se_bits(i32::from(sm6)) } else { 0.0 };
+        let mut hdr_bits =
+            lcu_flag_bits(n_en, num_lcus) + if is_ealf { se_bits(i32::from(sm6)) } else { 0.0 };
         for j in 0..=taps {
             hdr_bits += se_bits(i32::from(c[j]));
         }
         (lcu_en, (tot_ds as f64) + lambda_sse * hdr_bits)
     };
 
-    let (mut best_en, mut best_rd) = eval_chroma(&coeffs, shift_m6);
-
-    // 1-round refinement over enabled LCUs
-    if best_en.iter().any(|&e| e == 0) && best_en.iter().any(|&e| e != 0) {
-        let mut ref_stats = AlfStats::new(taps);
-        for (idx, st) in lcu_stats.iter().enumerate() {
-            if best_en[idx] != 0 {
-                ref_stats.add_assign(st);
-            }
-        }
-        let (rc, rsm6, _) = solve_alf_quant_filter(&ref_stats, is_ealf, lambda_sse);
-        let (ren, rrd) = eval_chroma(&rc, rsm6);
-        if rrd < best_rd {
-            best_rd = rrd;
-            best_en = ren;
-            coeffs = rc;
-            shift_m6 = rsm6;
-        }
-    }
-
-    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
-        ph.alf.pic_enable[comp] = true;
-        ph.picture_alf_enable_flag[comp] = 1;
-        ph.alf.chroma_coeff[cidx] = coeffs;
-        ph.alf.chroma_shift_minus6[cidx] = shift_m6;
-        ph.alf.lcu_enable[comp] = best_en;
-    }
+    optimize_alf_chroma_common(
+        &lcu_stats,
+        &tot_stats,
+        ph,
+        comp,
+        is_ealf,
+        lambda_sse,
+        history,
+        eval_chroma,
+    );
 }
 
-/// Optimize ALF or EALF parameters for `rec` vs `orig` using `lambda_sse`, update `ph.alf`
-/// and `ph.picture_alf_enable_flag`, and apply the winning filter in-place to `rec`.
-pub fn alf_encode_picture(
+/// Optimize ALF or EALF parameters for `rec` vs `orig` using `lambda_sse` and optional temporal
+/// filter history `history`, update `ph.alf` and `ph.picture_alf_enable_flag`, and apply in-place.
+pub fn alf_encode_picture_with_hist(
     orig: &Avs3Pic,
     rec: &mut Avs3Pic,
     sqh: &Avs3Sqh,
     ph: &mut Avs3PicHdr,
     lambda_sse: f64,
+    history: Option<&AlfHistoryView>,
 ) {
     let num_lcus = sqh.pic_width_in_lcu.max(1) * sqh.pic_height_in_lcu.max(1);
     let is_ealf = sqh.ealf_enable_flag != 0;
@@ -2255,11 +2992,25 @@ pub fn alf_encode_picture(
         return;
     }
 
-    encode_alf_luma(orig, rec, sqh, ph, is_ealf, lambda_sse);
-    encode_alf_chroma_comp(orig, rec, sqh, ph, 1, is_ealf, lambda_sse);
-    encode_alf_chroma_comp(orig, rec, sqh, ph, 2, is_ealf, lambda_sse);
+    encode_alf_luma(orig, rec, sqh, ph, is_ealf, lambda_sse, history);
+    let lam_cb = alf_chroma_lambda(sqh, ph, 1, lambda_sse);
+    let lam_cr = alf_chroma_lambda(sqh, ph, 2, lambda_sse);
+    encode_alf_chroma_comp(orig, rec, sqh, ph, 1, is_ealf, lam_cb, history);
+    encode_alf_chroma_comp(orig, rec, sqh, ph, 2, is_ealf, lam_cr, history);
 
     alf_filter_picture(rec, sqh, ph);
+}
+
+/// Optimize ALF or EALF parameters for `rec` vs `orig` using `lambda_sse`, update `ph.alf`
+/// and `ph.picture_alf_enable_flag`, and apply the winning filter in-place to `rec`.
+pub fn alf_encode_picture(
+    orig: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+) {
+    alf_encode_picture_with_hist(orig, rec, sqh, ph, lambda_sse, None);
 }
 
 /* =========================================================================
@@ -3097,8 +3848,10 @@ pub fn ccsao_encode_picture(
         rec.coded_w,
         rec.coded_h,
     );
-    encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 0, lambda_sse);
-    encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lambda_sse);
+    let lam_cb = alf_chroma_lambda(sqh, ph, 1, lambda_sse);
+    let lam_cr = alf_chroma_lambda(sqh, ph, 2, lambda_sse);
+    encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 0, lam_cb);
+    encode_ccsao_comp(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lam_cr);
 
     ccsao_filter_picture(dbf_ref, rec, sqh, ph);
 }
@@ -4017,8 +4770,10 @@ pub fn esao_encode_picture_par(
     }
 
     encode_esao_luma_par(orig, rec, sqh, ph, lambda_sse, par_for);
-    encode_esao_chroma_comp_par(orig, rec, sqh, ph, 1, lambda_sse, par_for);
-    encode_esao_chroma_comp_par(orig, rec, sqh, ph, 2, lambda_sse, par_for);
+    let lam_cb = alf_chroma_lambda(sqh, ph, 1, lambda_sse);
+    let lam_cr = alf_chroma_lambda(sqh, ph, 2, lambda_sse);
+    encode_esao_chroma_comp_par(orig, rec, sqh, ph, 1, lam_cb, par_for);
+    encode_esao_chroma_comp_par(orig, rec, sqh, ph, 2, lam_cr, par_for);
 
     esao_filter_picture_par(rec, sqh, ph, par_for);
 }
@@ -4234,6 +4989,7 @@ pub fn alf_filter_picture_par(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_alf_luma_par(
     orig_pic: &Avs3Pic,
     rec_pic: &Avs3Pic,
@@ -4242,6 +4998,7 @@ fn encode_alf_luma_par(
     is_ealf: bool,
     lambda_sse: f64,
     par_for: LfParFor<'_>,
+    history: Option<&AlfHistoryView>,
 ) {
     use std::sync::Arc;
 
@@ -4301,25 +5058,10 @@ fn encode_alf_luma_par(
     };
     let lcu_stats: Vec<AlfStats> = row_stats.into_iter().flatten().collect();
 
-    let order_end = if is_ealf { 4u8 } else { 1u8 };
-    let mut best_plan: Option<AlfLumaPlan> = None;
-    for order in 0..order_end {
-        let plan = solve_alf_luma_order(&lcu_stats, sqh, rec_pic, is_ealf, order, lambda_sse);
-        if best_plan.as_ref().is_none_or(|b| plan.est_rd < b.est_rd) {
-            best_plan = Some(plan);
-        }
-    }
-    let Some(mut plan) = best_plan else {
-        return;
-    };
-    if !plan.est_rd.is_finite() {
-        return;
-    }
-
     let max_filters = if is_ealf { 64usize } else { 16usize };
     let taps = if is_ealf { 14usize } else { 8usize };
 
-    let eval_plan_exact = |p: &AlfLumaPlan| -> (Vec<u8>, f64) {
+    let eval_plan_exact = |p: &AlfLumaPlan| -> (Vec<u8>, Vec<i64>, f64) {
         let idx_tab = alf_coeff_index_tab(is_ealf, p.f_num, &p.region_distance);
         let mut lcu_fi_shift = Vec::with_capacity(num_lcus);
         for lr in 0..lcu_rows {
@@ -4362,16 +5104,22 @@ fn encode_alf_luma_par(
             v
         });
         let mut lcu_en = vec![0u8; num_lcus];
+        let mut lcu_ds = vec![0i64; num_lcus];
+        let mut n_en = 0usize;
         let mut tot_ds = 0i64;
         for (lcu_idx, (sb, sa)) in rows.into_iter().flatten().enumerate() {
             let ds = sa - sb;
+            lcu_ds[lcu_idx] = ds;
             if (ds as f64) + lambda_sse < 0.0 {
                 lcu_en[lcu_idx] = 1;
+                n_en += 1;
                 tot_ds += ds;
             }
         }
-        let mut hdr_bits =
-            3.0 + ue_bits((p.f_num - 1) as u32) + if is_ealf { 2.0 } else { 0.0 } + (num_lcus as f64);
+        let mut hdr_bits = 3.0
+            + ue_bits((p.f_num - 1) as u32)
+            + if is_ealf { 2.0 } else { 0.0 }
+            + lcu_flag_bits(n_en, num_lcus);
         for fi in 0..p.f_num {
             if fi > 0 && p.f_num < max_filters {
                 hdr_bits += ue_bits(u32::from(p.region_distance[fi]));
@@ -4383,59 +5131,22 @@ fn encode_alf_luma_par(
                 hdr_bits += se_bits(i32::from(p.luma_shift_minus6[fi]));
             }
         }
-        (lcu_en, (tot_ds as f64) + lambda_sse * hdr_bits)
+        (lcu_en, lcu_ds, (tot_ds as f64) + lambda_sse * hdr_bits)
     };
 
-    let (mut best_en, mut best_rd) = eval_plan_exact(&plan);
-
-    if best_en.iter().any(|&e| e == 0) && best_en.iter().any(|&e| e != 0) {
-        let idx_tab = alf_coeff_index_tab(is_ealf, plan.f_num, &plan.region_distance);
-        let mut filt_stats: Vec<AlfStats> = (0..plan.f_num).map(|_| AlfStats::new(taps)).collect();
-        for lr in 0..lcu_rows {
-            for lc in 0..lcu_cols {
-                let lcu_idx = lr * lcu_cols + lc;
-                if best_en[lcu_idx] != 0 {
-                    let reg_id = alf_luma_region_id(sqh, rec_pic, is_ealf, plan.order, lc, lr);
-                    let fi = idx_tab[reg_id].min(plan.f_num - 1);
-                    filt_stats[fi].add_assign(&lcu_stats[lcu_idx]);
-                }
-            }
-        }
-        let mut ref_plan = AlfLumaPlan {
-            f_num: plan.f_num,
-            order: plan.order,
-            region_distance: plan.region_distance,
-            luma_coeff: plan.luma_coeff,
-            luma_shift_minus6: plan.luma_shift_minus6,
-            est_rd: plan.est_rd,
-        };
-        for (fi, st) in filt_stats.iter().enumerate() {
-            if st.count > 0 {
-                let (c, sm6, _) = solve_alf_quant_filter(st, is_ealf, lambda_sse);
-                ref_plan.luma_coeff[fi] = c;
-                ref_plan.luma_shift_minus6[fi] = sm6;
-            }
-        }
-        let (ref_en, ref_rd) = eval_plan_exact(&ref_plan);
-        if ref_rd < best_rd {
-            best_rd = ref_rd;
-            best_en = ref_en;
-            plan = ref_plan;
-        }
-    }
-
-    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
-        ph.alf.pic_enable[0] = true;
-        ph.picture_alf_enable_flag[0] = 1;
-        ph.alf.luma_filter_num = plan.f_num;
-        ph.alf.region_order_index = plan.order;
-        ph.alf.region_distance = plan.region_distance;
-        ph.alf.luma_coeff = plan.luma_coeff;
-        ph.alf.luma_shift_minus6 = plan.luma_shift_minus6;
-        ph.alf.lcu_enable[0] = best_en;
-    }
+    optimize_alf_luma_common(
+        &lcu_stats,
+        sqh,
+        rec_pic,
+        ph,
+        is_ealf,
+        lambda_sse,
+        history,
+        eval_plan_exact,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_alf_chroma_comp_par(
     orig_pic: &Avs3Pic,
     rec_pic: &Avs3Pic,
@@ -4445,10 +5156,10 @@ fn encode_alf_chroma_comp_par(
     is_ealf: bool,
     lambda_sse: f64,
     par_for: LfParFor<'_>,
+    history: Option<&AlfHistoryView>,
 ) {
     use std::sync::Arc;
 
-    let cidx = comp - 1;
     let w_y = rec_pic.coded_w;
     let h_y = rec_pic.coded_h;
     let w_c = w_y >> 1;
@@ -4517,9 +5228,8 @@ fn encode_alf_chroma_comp_par(
         tot_stats.add_assign(st);
     }
 
-    let (mut coeffs, mut shift_m6, _) = solve_alf_quant_filter(&tot_stats, is_ealf, lambda_sse);
-
-    let eval_chroma = |c: [i16; 15], sm6: i8| -> (Vec<u8>, f64) {
+    let eval_chroma = |c: &[i16; 15], sm6: i8| -> (Vec<u8>, f64) {
+        let c_val = *c;
         let shift = if is_ealf {
             (6 + i32::from(sm6)) as u32
         } else {
@@ -4541,7 +5251,7 @@ fn encode_alf_chroma_comp_par(
                     vis_ch,
                     units_c[lcu_idx],
                     doms_c[lcu_idx],
-                    &c,
+                    &c_val,
                     is_ealf,
                     shift,
                     max_pel,
@@ -4550,57 +5260,46 @@ fn encode_alf_chroma_comp_par(
             v
         });
         let mut lcu_en = vec![0u8; num_lcus];
+        let mut n_en = 0usize;
         let mut tot_ds = 0i64;
         for (lcu_idx, (sb, sa)) in rows.into_iter().flatten().enumerate() {
             let ds = sa - sb;
             if (ds as f64) + lambda_sse < 0.0 {
                 lcu_en[lcu_idx] = 1;
+                n_en += 1;
                 tot_ds += ds;
             }
         }
-        let mut hdr_bits = (num_lcus as f64) + if is_ealf { se_bits(i32::from(sm6)) } else { 0.0 };
+        let mut hdr_bits =
+            lcu_flag_bits(n_en, num_lcus) + if is_ealf { se_bits(i32::from(sm6)) } else { 0.0 };
         for j in 0..=taps {
-            hdr_bits += se_bits(i32::from(c[j]));
+            hdr_bits += se_bits(i32::from(c_val[j]));
         }
         (lcu_en, (tot_ds as f64) + lambda_sse * hdr_bits)
     };
 
-    let (mut best_en, mut best_rd) = eval_chroma(coeffs, shift_m6);
-
-    if best_en.iter().any(|&e| e == 0) && best_en.iter().any(|&e| e != 0) {
-        let mut ref_stats = AlfStats::new(taps);
-        for (idx, st) in lcu_stats.iter().enumerate() {
-            if best_en[idx] != 0 {
-                ref_stats.add_assign(st);
-            }
-        }
-        let (rc, rsm6, _) = solve_alf_quant_filter(&ref_stats, is_ealf, lambda_sse);
-        let (ren, rrd) = eval_chroma(rc, rsm6);
-        if rrd < best_rd {
-            best_rd = rrd;
-            best_en = ren;
-            coeffs = rc;
-            shift_m6 = rsm6;
-        }
-    }
-
-    if best_rd < 0.0 && best_en.iter().any(|&e| e != 0) {
-        ph.alf.pic_enable[comp] = true;
-        ph.picture_alf_enable_flag[comp] = 1;
-        ph.alf.chroma_coeff[cidx] = coeffs;
-        ph.alf.chroma_shift_minus6[cidx] = shift_m6;
-        ph.alf.lcu_enable[comp] = best_en;
-    }
+    optimize_alf_chroma_common(
+        &lcu_stats,
+        &tot_stats,
+        ph,
+        comp,
+        is_ealf,
+        lambda_sse,
+        history,
+        eval_chroma,
+    );
 }
 
-/// Deterministic row-band parallel ALF/EALF Wiener optimization + filtering (`0B` identical to `alf_encode_picture`).
-pub fn alf_encode_picture_par(
+/// Deterministic row-band parallel ALF/EALF Wiener optimization + filtering with optional temporal
+/// history (`0B` identical to `alf_encode_picture_with_hist`).
+pub fn alf_encode_picture_par_with_hist(
     orig: &Avs3Pic,
     rec: &mut Avs3Pic,
     sqh: &Avs3Sqh,
     ph: &mut Avs3PicHdr,
     lambda_sse: f64,
     par_for: LfParFor<'_>,
+    history: Option<&AlfHistoryView>,
 ) {
     let num_lcus = sqh.pic_width_in_lcu.max(1) * sqh.pic_height_in_lcu.max(1);
     let is_ealf = sqh.ealf_enable_flag != 0;
@@ -4614,11 +5313,25 @@ pub fn alf_encode_picture_par(
         return;
     }
 
-    encode_alf_luma_par(orig, rec, sqh, ph, is_ealf, lambda_sse, par_for);
-    encode_alf_chroma_comp_par(orig, rec, sqh, ph, 1, is_ealf, lambda_sse, par_for);
-    encode_alf_chroma_comp_par(orig, rec, sqh, ph, 2, is_ealf, lambda_sse, par_for);
+    encode_alf_luma_par(orig, rec, sqh, ph, is_ealf, lambda_sse, par_for, history);
+    let lam_cb = alf_chroma_lambda(sqh, ph, 1, lambda_sse);
+    let lam_cr = alf_chroma_lambda(sqh, ph, 2, lambda_sse);
+    encode_alf_chroma_comp_par(orig, rec, sqh, ph, 1, is_ealf, lam_cb, par_for, history);
+    encode_alf_chroma_comp_par(orig, rec, sqh, ph, 2, is_ealf, lam_cr, par_for, history);
 
     alf_filter_picture_par(rec, sqh, ph, par_for);
+}
+
+/// Deterministic row-band parallel ALF/EALF Wiener optimization + filtering (`0B` identical to `alf_encode_picture`).
+pub fn alf_encode_picture_par(
+    orig: &Avs3Pic,
+    rec: &mut Avs3Pic,
+    sqh: &Avs3Sqh,
+    ph: &mut Avs3PicHdr,
+    lambda_sse: f64,
+    par_for: LfParFor<'_>,
+) {
+    alf_encode_picture_par_with_hist(orig, rec, sqh, ph, lambda_sse, par_for, None);
 }
 
 #[derive(Clone)]
@@ -5210,8 +5923,10 @@ pub fn ccsao_encode_picture_par(
         rec.coded_w,
         rec.coded_h,
     ));
-    encode_ccsao_comp_par(orig, &dbf_y, dbf_ref, rec, sqh, ph, 0, lambda_sse, par_for);
-    encode_ccsao_comp_par(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lambda_sse, par_for);
+    let lam_cb = alf_chroma_lambda(sqh, ph, 1, lambda_sse);
+    let lam_cr = alf_chroma_lambda(sqh, ph, 2, lambda_sse);
+    encode_ccsao_comp_par(orig, &dbf_y, dbf_ref, rec, sqh, ph, 0, lam_cb, par_for);
+    encode_ccsao_comp_par(orig, &dbf_y, dbf_ref, rec, sqh, ph, 1, lam_cr, par_for);
 
     ccsao_filter_picture_par(dbf_ref, rec, sqh, ph, par_for);
 }
@@ -5265,7 +5980,7 @@ mod tests {
                     let lr = (sy << 2) / sqh.lcu_size;
                     let pc = (lc * patch_cols) / sqh.pic_width_in_lcu.max(1);
                     let pr = (lr * patch_rows) / sqh.pic_height_in_lcu.max(1);
-                    rec.patch_id[sy * rec.scu_w + sx] = (pr * patch_cols + pc) as u16;
+                    rec.scu_hot[sy * rec.scu_w + sx].patch_id = (pr * patch_cols + pc) as u16;
                 }
             }
         }
@@ -5792,6 +6507,353 @@ mod tests {
             assert_eq!(rec_st.y_buf, rec_mt.y_buf, "y_buf bd={bd} ealf={is_ealf} cplf={cplf}");
             assert_eq!(rec_st.u_buf, rec_mt.u_buf, "u_buf bd={bd} ealf={is_ealf} cplf={cplf}");
             assert_eq!(rec_st.v_buf, rec_mt.v_buf, "v_buf bd={bd} ealf={is_ealf} cplf={cplf}");
+        }
+    }
+
+    #[test]
+    fn test_alf_dp_valid_bounds_and_quality() {
+        // Verify helper invariants: Golomb boundaries, LCU flag entropy, chroma lambda scaling
+        assert_eq!(golomb_step_down(0), 0);
+        assert_eq!(golomb_step_down(1), 0);
+        assert_eq!(golomb_step_down(-1), 0);
+        assert_eq!(golomb_step_down(5), 3);
+        assert_eq!(golomb_step_down(-10), -7);
+        assert_eq!(golomb_step_down(20), 15);
+        assert_eq!(golomb_step_down(-40), -31);
+        assert!((lcu_flag_bits(16, 16) - 2.4).abs() < 1e-9);
+        assert!((lcu_flag_bits(8, 16) - 16.0).abs() < 1e-9);
+
+        for &(bd, is_ealf) in &[(8i32, false), (8, true), (10, false), (10, true)] {
+            let (sqh, mut ph, mut orig, mut rec) =
+                make_sqh_and_pics(512, 512, bd, false, true, is_ealf, true, 1, 1);
+            let max_pel = (1i32 << bd) - 1;
+            let shift = bd - 8;
+
+            // Construct 4 quadrants with distinct spatial blur directions so DP multi-filter excels
+            for y in 0..512 {
+                let oy = orig.y_offset(0, y as isize);
+                for x in 0..512 {
+                    let v = ((128 + (((x * 7 + y * 5) & 31) as i32 - 16) * 2) << shift)
+                        .clamp(0, max_pel);
+                    orig.y_buf[oy + x] = v as Pel;
+                }
+            }
+            for y in 0usize..512 {
+                let ry = rec.y_offset(0, y as isize);
+                for x in 0usize..512 {
+                    let o = i32::from(orig.y_pixel(x as isize, y as isize));
+                    let blurred = match (x >= 256, y >= 256) {
+                        (false, false) => {
+                            let xl = i32::from(orig.y_pixel(x.saturating_sub(1) as isize, y as isize));
+                            let xr = i32::from(orig.y_pixel((x + 1).min(511) as isize, y as isize));
+                            (2 * o + xl + xr + 2) >> 2
+                        }
+                        (true, false) => {
+                            let yt = i32::from(orig.y_pixel(x as isize, y.saturating_sub(1) as isize));
+                            let yb = i32::from(orig.y_pixel(x as isize, (y + 1).min(511) as isize));
+                            (2 * o + yt + yb + 2) >> 2
+                        }
+                        (false, true) => {
+                            let tl = i32::from(orig.y_pixel(
+                                x.saturating_sub(1) as isize,
+                                y.saturating_sub(1) as isize,
+                            ));
+                            let br = i32::from(orig.y_pixel(
+                                (x + 1).min(511) as isize,
+                                (y + 1).min(511) as isize,
+                            ));
+                            (2 * o + tl + br + 2) >> 2
+                        }
+                        (true, true) => {
+                            let tr = i32::from(orig.y_pixel(
+                                (x + 1).min(511) as isize,
+                                y.saturating_sub(1) as isize,
+                            ));
+                            let bl = i32::from(orig.y_pixel(
+                                x.saturating_sub(1) as isize,
+                                (y + 1).min(511) as isize,
+                            ));
+                            (2 * o + tr + bl + 2) >> 2
+                        }
+                    };
+                    rec.y_buf[ry + x] = blurred.clamp(0, max_pel) as Pel;
+                }
+            }
+
+            // Exercise chroma lambda with non-zero delta at high QP
+            ph.picture_qp = (36 + 8 * (bd - 8)) as u8;
+            ph.chroma_quant_param_delta_cb = -2;
+            ph.chroma_quant_param_delta_cr = 2;
+            let lam_y = 0.5 * f64::from(1i32 << (2 * shift));
+            let lam_cb = alf_chroma_lambda(&sqh, &ph, 1, lam_y);
+            let lam_cr = alf_chroma_lambda(&sqh, &ph, 2, lam_y);
+            assert!(lam_cb < lam_y, "negative cb delta + high QP should lower chroma lambda");
+            assert!(lam_cb < lam_cr, "cb delta < cr delta should give lam_cb < lam_cr");
+
+            let sse0 = plane_sse(&orig, &rec, 0);
+            let mut rec_replay = rec.clone();
+            alf_encode_picture(&orig, &mut rec, &sqh, &mut ph, lam_y);
+
+            assert!(ph.alf.pic_enable[0], "ALF/EALF should enable (bd={bd}, ealf={is_ealf})");
+            let max_f = if is_ealf { 64usize } else { 16usize };
+            let taps = if is_ealf { 14usize } else { 8usize };
+            assert!(ph.alf.luma_filter_num > 1 && ph.alf.luma_filter_num <= max_f);
+            if ph.alf.luma_filter_num < max_f {
+                let mut sum_dist = 0usize;
+                for fi in 1..ph.alf.luma_filter_num {
+                    let d = usize::from(ph.alf.region_distance[fi]);
+                    assert!(d >= 1, "region_distance must be >= 1");
+                    sum_dist += d;
+                }
+                assert!(sum_dist < max_f, "sum of region_distance must be < {max_f}");
+            }
+            for fi in 0..ph.alf.luma_filter_num {
+                let s = if is_ealf {
+                    assert!((-1..=1).contains(&ph.alf.luma_shift_minus6[fi]));
+                    (6 + i32::from(ph.alf.luma_shift_minus6[fi])) as u32
+                } else {
+                    assert_eq!(ph.alf.luma_shift_minus6[fi], 0);
+                    6
+                };
+                for j in 0..taps {
+                    assert!((-64..=63).contains(&ph.alf.luma_coeff[fi][j]));
+                }
+                let (lo, hi) = alf_coded_center_bounds(is_ealf, s);
+                assert!((lo..=hi).contains(&i32::from(ph.alf.luma_coeff[fi][taps])));
+                let c_act = alf_reconstruct_center(&ph.alf.luma_coeff[fi], taps, s);
+                assert!((0..=127).contains(&c_act));
+                // Also verify sparsify_alf_filter maintains normative bounds
+                let (sp_c, sp_sm6) = sparsify_alf_filter(&ph.alf.luma_coeff[fi], ph.alf.luma_shift_minus6[fi], is_ealf);
+                let sp_s = (6 + i32::from(sp_sm6)) as u32;
+                let (slo, shi) = alf_coded_center_bounds(is_ealf, sp_s);
+                assert!((slo..=shi).contains(&i32::from(sp_c[taps])));
+                assert!((0..=127).contains(&alf_reconstruct_center(&sp_c, taps, sp_s)));
+            }
+
+            let sse1 = plane_sse(&orig, &rec, 0);
+            assert!(sse1 * 10 < sse0 * 9, "DP ALF should cut SSE > 10% (before={sse0}, after={sse1})");
+
+            alf_filter_picture(&mut rec_replay, &sqh, &ph);
+            assert_eq!(rec.y_buf, rec_replay.y_buf);
+        }
+    }
+
+    #[test]
+    fn test_alf_history_tid_isolation_and_reuse() {
+        fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        assert_send_sync_static::<AlfHistory>();
+        assert_send_sync_static::<AlfHistoryView>();
+
+        let mut hist = AlfHistory::new();
+        assert!(hist.view_for(PicType::P, 0, true).is_empty());
+
+        let make_ph_with_filter = |is_ealf: bool, tag: i16| -> Avs3PicHdr {
+            let mut ph = Avs3PicHdr::default();
+            ph.alf.is_ealf = is_ealf;
+            ph.alf.pic_enable = [true, true, false];
+            ph.alf.luma_filter_num = 1;
+            ph.alf.luma_coeff[0][0] = tag;
+            ph.alf.chroma_coeff[0][0] = tag;
+            ph
+        };
+
+        // Record tid=0, tid=1, tid=2, and non-matching is_ealf=false
+        hist.record(PicType::I, 0, &make_ph_with_filter(true, 10));
+        hist.record(PicType::B, 1, &make_ph_with_filter(true, 11));
+        hist.record(PicType::B, 2, &make_ph_with_filter(true, 12));
+        hist.record(PicType::B, 0, &make_ph_with_filter(false, 99));
+        hist.record(PicType::B, 0, &make_ph_with_filter(true, 20));
+
+        // I-frame must ALWAYS get an empty view
+        assert!(hist.view_for(PicType::I, 0, true).is_empty());
+
+        // tid=0 sees ONLY tid==0 matching is_ealf=true (20, 10 — most recent first)
+        let v0 = hist.view_for(PicType::P, 0, true);
+        assert_eq!(v0.luma.len(), 2);
+        assert_eq!(v0.luma[0].0[0], 20);
+        assert_eq!(v0.luma[1].0[0], 10);
+
+        // tid=1 sees STRICTLY tid < 1 (i.e. tid==0 only: 20, 10 — NEVER 11 or 12!)
+        let v1 = hist.view_for(PicType::B, 1, true);
+        assert_eq!(v1.luma.len(), 2);
+        assert_eq!(v1.luma[0].0[0], 20);
+        assert_eq!(v1.luma[1].0[0], 10);
+
+        // tid=2 sees STRICTLY tid < 2 (i.e. tid==0 and tid==1: 20, 11, 10 — NEVER 12!)
+        let v2 = hist.view_for(PicType::B, 2, true);
+        assert_eq!(v2.luma.len(), 3);
+        assert_eq!(v2.luma[0].0[0], 20);
+        assert_eq!(v2.luma[1].0[0], 11);
+        assert_eq!(v2.luma[2].0[0], 10);
+
+        // Verify per-layer FIFO cap of 4 and view cap of 4
+        for tag in 30..42 {
+            hist.record(PicType::P, 0, &make_ph_with_filter(true, tag));
+        }
+        assert!(hist.layers[0].len() <= ALF_HIST_LAYER_CAP);
+        let v0_cap = hist.view_for(PicType::P, 0, true);
+        assert_eq!(v0_cap.luma.len(), ALF_HIST_VIEW_MAX);
+        assert_eq!(v0_cap.luma[0].0[0], 41);
+
+        // Recording a new I-frame clears all prior history buckets first
+        hist.record(PicType::I, 0, &make_ph_with_filter(true, 5));
+        let total_entries: usize = hist.layers.iter().map(|b| b.len()).sum();
+        assert_eq!(total_entries, 1);
+        let v_after_i = hist.view_for(PicType::B, 1, true);
+        assert_eq!(v_after_i.luma.len(), 1);
+        assert_eq!(v_after_i.luma[0].0[0], 5);
+
+        // End-to-end history reuse on a high-lambda frame: verify normative bounds & 0-LSB replay
+        let (sqh, mut ph_ref, mut orig, mut rec_ref) =
+            make_sqh_and_pics(192, 128, 8, false, true, true, true, 1, 1);
+        fill_textured_pics(&mut orig, &mut rec_ref, 8);
+        let mut rec_b = rec_ref.clone();
+        alf_encode_picture(&orig, &mut rec_ref, &sqh, &mut ph_ref, 2.0);
+        assert!(ph_ref.alf.pic_enable[0]);
+
+        let mut hist2 = AlfHistory::new();
+        hist2.record(PicType::I, 0, &ph_ref);
+        let view = hist2.view_for(PicType::B, 1, true);
+        assert!(!view.is_empty());
+
+        let mut ph_b = ph_ref.clone();
+        let mut rec_b_replay = rec_b.clone();
+        let sse_before = plane_sse(&orig, &rec_b, 0);
+        alf_encode_picture_with_hist(&orig, &mut rec_b, &sqh, &mut ph_b, 25.0, Some(&view));
+        alf_filter_picture(&mut rec_b_replay, &sqh, &ph_b);
+        assert_eq!(rec_b.y_buf, rec_b_replay.y_buf);
+        assert_eq!(rec_b.u_buf, rec_b_replay.u_buf);
+        assert_eq!(rec_b.v_buf, rec_b_replay.v_buf);
+        if ph_b.alf.pic_enable[0] {
+            assert!(plane_sse(&orig, &rec_b, 0) < sse_before);
+            for fi in 0..ph_b.alf.luma_filter_num {
+                let s = (6 + i32::from(ph_b.alf.luma_shift_minus6[fi])) as u32;
+                let (lo, hi) = alf_coded_center_bounds(true, s);
+                assert!((lo..=hi).contains(&i32::from(ph_b.alf.luma_coeff[fi][14])));
+                assert!((0..=127).contains(&alf_reconstruct_center(&ph_b.alf.luma_coeff[fi], 14, s)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_alf_st_vs_par_with_history_exact() {
+        let mt_par_for = |n: usize, job: std::sync::Arc<dyn Fn(usize) + Send + Sync + 'static>| {
+            let handles: Vec<_> = (0..n)
+                .map(|i| {
+                    let j = std::sync::Arc::clone(&job);
+                    std::thread::spawn(move || j(i))
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("lf hist test thread panicked");
+            }
+        };
+
+        for &(bd, is_ealf) in &[(8i32, false), (8, true), (10, false), (10, true)] {
+            let (sqh, mut ph_base, mut orig, mut rec_base) =
+                make_sqh_and_pics(256, 256, bd, false, true, is_ealf, false, 2, 2);
+            ph_base.picture_qp = (32 + 8 * (bd - 8)) as u8;
+            ph_base.chroma_quant_param_delta_cb = -1;
+            ph_base.chroma_quant_param_delta_cr = 1;
+            fill_textured_pics(&mut orig, &mut rec_base, bd);
+
+            // Seed non-empty AlfHistory from an anchor frame encode
+            let mut ph_anchor = ph_base.clone();
+            let mut rec_anchor = rec_base.clone();
+            alf_encode_picture(&orig, &mut rec_anchor, &sqh, &mut ph_anchor, 1.0);
+            let mut hist = AlfHistory::new();
+            hist.record(PicType::I, 0, &ph_anchor);
+            let view = hist.view_for(PicType::B, 1, is_ealf);
+            assert!(!view.is_empty());
+
+            // Perturb rec slightly to simulate a B-frame with spatially varying error
+            let shift = bd - 8;
+            let max_pel = (1i32 << bd) - 1;
+            for y in 0..256 {
+                let ry = rec_base.y_offset(0, y as isize);
+                for x in 0..256 {
+                    let d = if ((x / 64) + (y / 64)) % 2 == 0 {
+                        2i32 << shift
+                    } else {
+                        -(2i32 << shift)
+                    };
+                    rec_base.y_buf[ry + x] = (i32::from(rec_base.y_buf[ry + x]) + d).clamp(0, max_pel) as Pel;
+                }
+            }
+
+            let mut ph_st = ph_base.clone();
+            let mut rec_st = rec_base.clone();
+            alf_encode_picture_with_hist(&orig, &mut rec_st, &sqh, &mut ph_st, 2.0, Some(&view));
+
+            let mut ph_mt = ph_base.clone();
+            let mut rec_mt = rec_base.clone();
+            alf_encode_picture_par_with_hist(
+                &orig,
+                &mut rec_mt,
+                &sqh,
+                &mut ph_mt,
+                2.0,
+                &mt_par_for,
+                Some(&view),
+            );
+
+            assert_eq!(
+                format!("{:?}", ph_st.alf),
+                format!("{:?}", ph_mt.alf),
+                "ST vs PAR ph.alf mismatch (bd={bd}, ealf={is_ealf})"
+            );
+            assert_eq!(rec_st.y_buf, rec_mt.y_buf, "ST vs PAR y_buf mismatch (bd={bd}, ealf={is_ealf})");
+            assert_eq!(rec_st.u_buf, rec_mt.u_buf, "ST vs PAR u_buf mismatch (bd={bd}, ealf={is_ealf})");
+            assert_eq!(rec_st.v_buf, rec_mt.v_buf, "ST vs PAR v_buf mismatch (bd={bd}, ealf={is_ealf})");
+        }
+    }
+
+    #[test]
+    fn test_alf_history_no_cross_layer_eviction() {
+        let make_ph = |is_ealf: bool, tag: i16| -> Avs3PicHdr {
+            let mut ph = Avs3PicHdr::default();
+            ph.alf.is_ealf = is_ealf;
+            ph.alf.pic_enable = [true, true, true];
+            ph.alf.luma_filter_num = 1;
+            ph.alf.luma_coeff[0][0] = tag;
+            ph.alf.chroma_coeff[0][0] = tag;
+            ph.alf.chroma_coeff[1][0] = -tag;
+            ph
+        };
+
+        for &is_ealf in &[false, true] {
+            let mut hist = AlfHistory::new();
+            // Seed tid=0, tid=1, tid=2 entries across two GOPs
+            hist.record(PicType::I, 0, &make_ph(is_ealf, 1));
+            hist.record(PicType::B, 0, &make_ph(is_ealf, 2));
+            hist.record(PicType::B, 1, &make_ph(is_ealf, 10));
+            hist.record(PicType::B, 2, &make_ph(is_ealf, 20));
+            hist.record(PicType::B, 2, &make_ph(is_ealf, 21));
+
+            let view_tid3_before = hist.view_for(PicType::B, 3, is_ealf);
+            let view_tid2_before = hist.view_for(PicType::B, 2, is_ealf);
+            let view_tid1_before = hist.view_for(PicType::B, 1, is_ealf);
+            assert_eq!(view_tid3_before.luma.len(), 4);
+            assert_eq!(view_tid3_before.luma[0].0[0], 21);
+            assert_eq!(view_tid3_before.luma[1].0[0], 20);
+            assert_eq!(view_tid3_before.luma[2].0[0], 10);
+            assert_eq!(view_tid3_before.luma[3].0[0], 2);
+
+            // Push 12 tid=3 records (would overflow any shared global FIFO)
+            for tag in 30..42 {
+                hist.record(PicType::B, 3, &make_ph(is_ealf, tag));
+                // Every intermediate sequential record MUST leave views for tid <= 3 100% unchanged!
+                assert_eq!(hist.view_for(PicType::B, 3, is_ealf), view_tid3_before);
+                assert_eq!(hist.view_for(PicType::B, 2, is_ealf), view_tid2_before);
+                assert_eq!(hist.view_for(PicType::B, 1, is_ealf), view_tid1_before);
+            }
+            assert_eq!(hist.layers[3].len(), ALF_HIST_LAYER_CAP);
+
+            // And tid=4 sees the latest 4 entries across layers 0..4 (all from tid=3 here: 41, 40, 39, 38)
+            let view_tid4 = hist.view_for(PicType::B, 4, is_ealf);
+            assert_eq!(view_tid4.luma.len(), 4);
+            assert_eq!(view_tid4.luma[0].0[0], 41);
+            assert_eq!(view_tid4.luma[3].0[0], 38);
         }
     }
 }

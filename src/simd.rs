@@ -164,6 +164,8 @@ type BiPredSadU8Fn = fn(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize) 
 type BiPredSadU16Fn = fn(&[Pel], usize, &[Pel], usize, &[Pel], usize, usize, usize) -> u32;
 type AvgPelU16Fn = fn(&mut [Pel], usize, &[Pel], usize, &[Pel], usize, usize, usize);
 type RdoqFindCandSrXyFn = fn(&[i32], usize, usize, usize, i32) -> Option<(usize, usize)>;
+type AcEnergyU16Fn = fn(&[Pel], usize, usize, usize) -> u32;
+type AcEnergy4x4MapFn = fn(&[Pel], usize, usize, usize, &mut [u32]);
 
 struct DspTable {
     tier: DspTier,
@@ -175,6 +177,8 @@ struct DspTable {
     bi_pred_sad_u16: BiPredSadU16Fn,
     avg_pel_u16: AvgPelU16Fn,
     rdoq_find_cand_sr_xy: RdoqFindCandSrXyFn,
+    ac_energy_u16: AcEnergyU16Fn,
+    ac_energy_4x4_map: AcEnergy4x4MapFn,
     sse_u16: SseU16Fn,
     satd_u16: SatdU16Fn,
     sub_block_i16: SubBlockI16Fn,
@@ -234,6 +238,8 @@ impl DspTable {
             bi_pred_sad_u16: bi_pred_sad_u16_scalar,
             avg_pel_u16: avg_pel_u16_scalar,
             rdoq_find_cand_sr_xy: rdoq_find_cand_sr_xy_scalar,
+            ac_energy_u16: ac_energy_u16_scalar,
+            ac_energy_4x4_map: ac_energy_4x4_map_scalar,
             sse_u16: sse_u16_scalar,
             satd_u16: satd_u16_scalar,
             sub_block_i16: sub_block_i16_scalar,
@@ -301,6 +307,8 @@ impl DspTable {
                 t.bi_pred_sad_u16 = avx2_dispatch::bi_pred_sad_u16;
                 t.avg_pel_u16 = avx2_dispatch::avg_pel_u16;
                 t.rdoq_find_cand_sr_xy = avx2_dispatch::rdoq_find_cand_sr_xy;
+                t.ac_energy_u16 = avx2_dispatch::ac_energy_u16;
+                t.ac_energy_4x4_map = avx2_dispatch::ac_energy_4x4_map;
                 t.sse_u16 = avx2_dispatch::sse_u16;
                 t.satd_u16 = avx2_dispatch::satd_u16;
                 t.sub_block_i16 = avx2_dispatch::sub_block_i16;
@@ -1111,6 +1119,77 @@ pub fn rdoq_find_cand_sr_xy_scalar(
         Some((sr_x as usize, sr_y as usize))
     } else {
         None
+    }
+}
+
+/// Scalar 4x4 2D Hadamard AC energy (excludes `(0,0)` DC term, `(sum_15_abs + 1) >> 1`).
+#[inline]
+fn ac_energy_4x4_scalar(src: &[Pel], stride: usize) -> u32 {
+    let mut m = [[0i32; 4]; 4];
+    for y in 0..4 {
+        let row = &src[y * stride..y * stride + 4];
+        let d0 = row[0] as i32;
+        let d1 = row[1] as i32;
+        let d2 = row[2] as i32;
+        let d3 = row[3] as i32;
+        let t0 = d0 + d2;
+        let t1 = d0 - d2;
+        let t2 = d1 + d3;
+        let t3 = d1 - d3;
+        m[y][0] = t0 + t2;
+        m[y][1] = t1 + t3;
+        m[y][2] = t0 - t2;
+        m[y][3] = t1 - t3;
+    }
+
+    let mut sum = 0u32;
+    for x in 0..4 {
+        let t0 = m[0][x] + m[2][x];
+        let t1 = m[0][x] - m[2][x];
+        let t2 = m[1][x] + m[3][x];
+        let t3 = m[1][x] - m[3][x];
+        if x != 0 {
+            sum += (t0 + t2).unsigned_abs();
+        }
+        sum += (t1 + t3).unsigned_abs();
+        sum += (t0 - t2).unsigned_abs();
+        sum += (t1 - t3).unsigned_abs();
+    }
+    (sum + 1) >> 1
+}
+
+/// Sum of 4x4 2D Hadamard AC energies over `(w & !3) x (h & !3)` (scalar reference).
+pub fn ac_energy_u16_scalar(src: &[Pel], stride: usize, w: usize, h: usize) -> u32 {
+    let w_al = w & !3;
+    let h_al = h & !3;
+    let mut total = 0u32;
+    let mut y = 0usize;
+    while y < h_al {
+        let mut x = 0usize;
+        while x < w_al {
+            total += ac_energy_4x4_scalar(&src[y * stride + x..], stride);
+            x += 4;
+        }
+        y += 4;
+    }
+    total
+}
+
+/// Compute per-4x4-block 2D Hadamard AC energy map into `out[by * w4 + bx]` (scalar reference).
+pub fn ac_energy_4x4_map_scalar(
+    src: &[Pel],
+    stride: usize,
+    w4: usize,
+    h4: usize,
+    out: &mut [u32],
+) {
+    debug_assert!(out.len() >= w4 * h4);
+    for by in 0..h4 {
+        let y = by << 2;
+        for bx in 0..w4 {
+            let x = bx << 2;
+            out[by * w4 + bx] = ac_energy_4x4_scalar(&src[y * stride + x..], stride);
+        }
     }
 }
 
@@ -3159,6 +3238,22 @@ mod avx2_dispatch {
         } else {
             super::rdoq_find_cand_sr_xy_scalar(fwd_coeff, w, w_lim, h_lim, thresh)
         }
+    }
+
+    pub fn ac_energy_u16(src: &[Pel], stride: usize, w: usize, h: usize) -> u32 {
+        // SAFETY: only installed in `HW_DSP` when `caps.avx2` is true.
+        unsafe { avx2::ac_energy_u16_avx2(src, stride, w, h) }
+    }
+
+    pub fn ac_energy_4x4_map(
+        src: &[Pel],
+        stride: usize,
+        w4: usize,
+        h4: usize,
+        out: &mut [u32],
+    ) {
+        // SAFETY: only installed in `HW_DSP` when `caps.avx2` is true.
+        unsafe { avx2::ac_energy_4x4_map_avx2(src, stride, w4, h4, out) };
     }
 
     pub fn fwd_trans_2d(
@@ -9989,6 +10084,180 @@ mod avx2 {
         ((_mm_cvtsi128_si32(sum) as u32) + 1) >> 1
     }
 
+    #[inline]
+    unsafe fn hadamard_ac_4x4_quad_avx2(
+        s0: *const u16,
+        s1: *const u16,
+        s2: *const u16,
+        s3: *const u16,
+    ) -> [u32; 4] {
+        /* 4 side-by-side 4x4 blocks: src in [0..=1023], outputs in [-8184..=16368] (i16-safe).
+         * Zero (0,0) DC term in h0_raw before abs so each 4x4 block computes (sum_15_ac + 1) >> 1. */
+        let d0 = _mm256_loadu_si256(s0 as *const __m256i);
+        let d1 = _mm256_loadu_si256(s1 as *const __m256i);
+        let d2 = _mm256_loadu_si256(s2 as *const __m256i);
+        let d3 = _mm256_loadu_si256(s3 as *const __m256i);
+
+        let a0 = _mm256_add_epi16(d0, d2);
+        let a1 = _mm256_sub_epi16(d0, d2);
+        let a2 = _mm256_add_epi16(d1, d3);
+        let a3 = _mm256_sub_epi16(d1, d3);
+
+        let v0 = _mm256_add_epi16(a0, a2);
+        let v1 = _mm256_add_epi16(a1, a3);
+        let v2 = _mm256_sub_epi16(a0, a2);
+        let v3 = _mm256_sub_epi16(a1, a3);
+
+        let t01l = _mm256_unpacklo_epi16(v0, v1);
+        let t23l = _mm256_unpacklo_epi16(v2, v3);
+        let t01h = _mm256_unpackhi_epi16(v0, v1);
+        let t23h = _mm256_unpackhi_epi16(v2, v3);
+
+        let col01_l = _mm256_unpacklo_epi32(t01l, t23l);
+        let col23_l = _mm256_unpackhi_epi32(t01l, t23l);
+        let col01_h = _mm256_unpacklo_epi32(t01h, t23h);
+        let col23_h = _mm256_unpackhi_epi32(t01h, t23h);
+
+        let row0 = _mm256_unpacklo_epi64(col01_l, col01_h);
+        let row1 = _mm256_unpackhi_epi64(col01_l, col01_h);
+        let row2 = _mm256_unpacklo_epi64(col23_l, col23_h);
+        let row3 = _mm256_unpackhi_epi64(col23_l, col23_h);
+
+        let b0 = _mm256_add_epi16(row0, row2);
+        let b1 = _mm256_sub_epi16(row0, row2);
+        let b2 = _mm256_add_epi16(row1, row3);
+        let b3 = _mm256_sub_epi16(row1, row3);
+
+        let dc_mask = _mm256_setr_epi16(0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1);
+        let h0 = _mm256_abs_epi16(_mm256_and_si256(_mm256_add_epi16(b0, b2), dc_mask));
+        let h1 = _mm256_abs_epi16(_mm256_add_epi16(b1, b3));
+        let h2 = _mm256_abs_epi16(_mm256_sub_epi16(b0, b2));
+        let h3 = _mm256_abs_epi16(_mm256_sub_epi16(b1, b3));
+
+        let ones = _mm256_set1_epi16(1);
+        let s32 = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_add_epi16(h0, h1), ones),
+            _mm256_madd_epi16(_mm256_add_epi16(h2, h3), ones),
+        );
+        let lr_sum = _mm256_add_epi32(s32, _mm256_shuffle_epi32::<0xB1>(s32));
+        let lo = _mm256_castsi256_si128(lr_sum);
+        let hi = _mm256_extracti128_si256::<1>(lr_sum);
+        [
+            ((_mm_cvtsi128_si32(lo) as u32) + 1) >> 1,
+            ((_mm_extract_epi32::<2>(lo) as u32) + 1) >> 1,
+            ((_mm_cvtsi128_si32(hi) as u32) + 1) >> 1,
+            ((_mm_extract_epi32::<2>(hi) as u32) + 1) >> 1,
+        ]
+    }
+
+    #[inline]
+    unsafe fn hadamard_ac_4x4_single_sse41(
+        s0: *const u16,
+        s1: *const u16,
+        s2: *const u16,
+        s3: *const u16,
+    ) -> u32 {
+        let d0 = _mm_loadl_epi64(s0 as *const __m128i);
+        let d1 = _mm_loadl_epi64(s1 as *const __m128i);
+        let d2 = _mm_loadl_epi64(s2 as *const __m128i);
+        let d3 = _mm_loadl_epi64(s3 as *const __m128i);
+
+        let a0 = _mm_add_epi16(d0, d2);
+        let a1 = _mm_sub_epi16(d0, d2);
+        let a2 = _mm_add_epi16(d1, d3);
+        let a3 = _mm_sub_epi16(d1, d3);
+
+        let v0 = _mm_add_epi16(a0, a2);
+        let v1 = _mm_add_epi16(a1, a3);
+        let v2 = _mm_sub_epi16(a0, a2);
+        let v3 = _mm_sub_epi16(a1, a3);
+
+        let t01 = _mm_unpacklo_epi16(v0, v1);
+        let t23 = _mm_unpacklo_epi16(v2, v3);
+        let col01 = _mm_unpacklo_epi32(t01, t23); // [row0 | row1]
+        let col23 = _mm_unpackhi_epi32(t01, t23); // [row2 | row3]
+
+        let b02 = _mm_add_epi16(col01, col23); // [b0 | b2]
+        let b13 = _mm_sub_epi16(col01, col23); // [b1 | b3]
+        let b2 = _mm_srli_si128::<8>(b02);
+        let b3 = _mm_srli_si128::<8>(b13);
+
+        let dc_mask = _mm_setr_epi16(0, -1, -1, -1, 0, -1, -1, -1);
+        let h0 = _mm_abs_epi16(_mm_and_si128(_mm_add_epi16(b02, b2), dc_mask));
+        let h1 = _mm_abs_epi16(_mm_add_epi16(b13, b3));
+        let h2 = _mm_abs_epi16(_mm_sub_epi16(b02, b2));
+        let h3 = _mm_abs_epi16(_mm_sub_epi16(b13, b3));
+
+        let ones = _mm_set1_epi16(1);
+        let s32 = _mm_add_epi32(
+            _mm_madd_epi16(_mm_add_epi16(h0, h1), ones),
+            _mm_madd_epi16(_mm_add_epi16(h2, h3), ones),
+        );
+        let sum = _mm_add_epi32(s32, _mm_shuffle_epi32::<0xB1>(s32));
+        ((_mm_cvtsi128_si32(sum) as u32) + 1) >> 1
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn ac_energy_u16_avx2(src: &[u16], stride: usize, w: usize, h: usize) -> u32 {
+        let w_al = w & !3;
+        let h_al = h & !3;
+        let mut total = 0u32;
+        let mut y = 0usize;
+        while y < h_al {
+            let s0 = src.as_ptr().add(y * stride);
+            let s1 = s0.add(stride);
+            let s2 = s1.add(stride);
+            let s3 = s2.add(stride);
+            let mut x = 0usize;
+            while x + 16 <= w_al {
+                let e = hadamard_ac_4x4_quad_avx2(s0.add(x), s1.add(x), s2.add(x), s3.add(x));
+                total += e[0] + e[1] + e[2] + e[3];
+                x += 16;
+            }
+            while x + 4 <= w_al {
+                total += hadamard_ac_4x4_single_sse41(s0.add(x), s1.add(x), s2.add(x), s3.add(x));
+                x += 4;
+            }
+            y += 4;
+        }
+        total
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn ac_energy_4x4_map_avx2(
+        src: &[u16],
+        stride: usize,
+        w4: usize,
+        h4: usize,
+        out: &mut [u32],
+    ) {
+        debug_assert!(out.len() >= w4 * h4);
+        for by in 0..h4 {
+            let y = by << 2;
+            let s0 = src.as_ptr().add(y * stride);
+            let s1 = s0.add(stride);
+            let s2 = s1.add(stride);
+            let s3 = s2.add(stride);
+            let row_out = out.as_mut_ptr().add(by * w4);
+            let mut bx = 0usize;
+            while bx + 4 <= w4 {
+                let x = bx << 2;
+                let e = hadamard_ac_4x4_quad_avx2(s0.add(x), s1.add(x), s2.add(x), s3.add(x));
+                *row_out.add(bx) = e[0];
+                *row_out.add(bx + 1) = e[1];
+                *row_out.add(bx + 2) = e[2];
+                *row_out.add(bx + 3) = e[3];
+                bx += 4;
+            }
+            while bx < w4 {
+                let x = bx << 2;
+                *row_out.add(bx) =
+                    hadamard_ac_4x4_single_sse41(s0.add(x), s1.add(x), s2.add(x), s3.add(x));
+                bx += 1;
+            }
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     pub unsafe fn satd_u16_avx2(
         src: &[u16],
@@ -14255,6 +14524,16 @@ pub fn rdoq_find_cand_sr_xy(
 }
 
 #[inline]
+pub fn ac_energy_u16(src: &[Pel], stride: usize, w: usize, h: usize) -> u32 {
+    (active_dsp().ac_energy_u16)(src, stride, w, h)
+}
+
+#[inline]
+pub fn ac_energy_4x4_map(src: &[Pel], stride: usize, w4: usize, h4: usize, out: &mut [u32]) {
+    (active_dsp().ac_energy_4x4_map)(src, stride, w4, h4, out);
+}
+
+#[inline]
 pub fn sse_u16(
     src: &[Pel],
     src_stride: usize,
@@ -16839,5 +17118,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_ac_energy_simd_exact() {
+        let caps = detect_cpu_caps();
+        if !caps.avx2 {
+            return;
+        }
+        let mut rng = 0x5220_AC44u64;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+
+        let dims = [4usize, 8, 12, 16, 20, 24, 32, 48, 64, 128];
+        for &w in &dims {
+            for &h in &[4usize, 8, 12, 16, 20, 24, 32] {
+                let stride = w + 7; // unaligned stride
+                let w4 = w >> 2;
+                let h4 = h >> 2;
+                for &max_pel in &[255u16, 1023u16] {
+                    /* Patterns: 0=all-0, 1=all-max_pel, 2=flat-mid, 3=checkerboard, 4=gradient, 5=random */
+                    let mut buf = vec![0 as Pel; h * stride];
+                    for pat in 0..6 {
+                        for y in 0..h {
+                            for x in 0..w {
+                                buf[y * stride + x] = match pat {
+                                    0 => 0,
+                                    1 => max_pel,
+                                    2 => max_pel / 3,
+                                    3 => if ((x + y) & 1) == 0 { max_pel } else { 0 },
+                                    4 => ((x * 13 + y * 29) as u16) & max_pel,
+                                    _ => (next_u32(&mut rng) as u16) & max_pel,
+                                };
+                            }
+                        }
+                        let e_sc = ac_energy_u16_scalar(&buf, stride, w, h);
+                        let e_av = avx2_dispatch::ac_energy_u16(&buf, stride, w, h);
+                        assert_eq!(e_sc, e_av, "ac_energy_u16 mismatch {w}x{h} max={max_pel} pat={pat}");
+                        if pat <= 2 {
+                            assert_eq!(e_av, 0, "flat block must have 0 AC energy");
+                        }
+
+                        let mut map_sc = vec![0xDEAD_BEEFu32; w4 * h4];
+                        let mut map_av = vec![0xDEAD_BEEFu32; w4 * h4];
+                        ac_energy_4x4_map_scalar(&buf, stride, w4, h4, &mut map_sc);
+                        avx2_dispatch::ac_energy_4x4_map(&buf, stride, w4, h4, &mut map_av);
+                        assert_eq!(map_sc, map_av, "ac_energy_4x4_map mismatch {w}x{h} max={max_pel} pat={pat}");
+                        let sum_map: u32 = map_av.iter().copied().sum();
+                        assert_eq!(sum_map, e_av, "map sum != ac_energy_u16 {w}x{h} max={max_pel} pat={pat}");
+                    }
+                }
+            }
+        }
+        /* Also test large 128x128 (with unaligned stride) and non-multiple-of-4 truncation */
+        let stride128 = 128 + 13;
+        let mut big = vec![0 as Pel; 128 * stride128];
+        for y in 0..128 {
+            for x in 0..128 {
+                big[y * stride128 + x] = (next_u32(&mut rng) as u16) & 1023;
+            }
+        }
+        assert_eq!(
+            ac_energy_u16_scalar(&big, stride128, 128, 128),
+            avx2_dispatch::ac_energy_u16(&big, stride128, 128, 128)
+        );
+        assert_eq!(
+            ac_energy_u16_scalar(&big, stride128, 19, 15),
+            avx2_dispatch::ac_energy_u16(&big, stride128, 19, 15)
+        );
+        let mut m1 = vec![0u32; 32 * 32];
+        let mut m2 = vec![0u32; 32 * 32];
+        ac_energy_4x4_map_scalar(&big, stride128, 32, 32, &mut m1);
+        avx2_dispatch::ac_energy_4x4_map(&big, stride128, 32, 32, &mut m2);
+        assert_eq!(m1, m2);
+        assert_eq!(m2.iter().copied().sum::<u32>(), avx2_dispatch::ac_energy_u16(&big, stride128, 128, 128));
     }
 }

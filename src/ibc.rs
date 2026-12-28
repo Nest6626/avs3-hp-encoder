@@ -179,12 +179,10 @@ pub fn derive_cbvp_all(
         let ay = y + (h >> 1);
         if ax / lcu == x / lcu && ay < pic.coded_h {
             let scu = (ay >> 2) * pic.scu_w + (ax >> 2);
-            let pm = pic.pred_mode[scu];
-            if pic.coded_flag[scu] != 0
-                && pic.patch_id[scu] == patch_id
-                && (pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8)
-            {
-                cand_a = Some(pic.bv[scu]);
+            let hot = pic.scu_hot[scu];
+            let pm = hot.pred_mode();
+            if hot.is_avail(patch_id) && (pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8) {
+                cand_a = Some(pic.scu_bv_at(scu));
             }
         }
     }
@@ -194,13 +192,12 @@ pub fn derive_cbvp_all(
         let ay = y + (h >> 1);
         if ay < pic.coded_h {
             let scu = (ay >> 2) * pic.scu_w + (ax >> 2);
-            if pic.coded_flag[scu] != 0
-                && pic.patch_id[scu] == patch_id
-                && pic.pred_mode[scu] == PredMode::Isc as u8
-                && !pic.isc_cbvp_ok.is_empty()
-                && pic.isc_cbvp_ok[scu] != 0
+            let hot = pic.scu_hot[scu];
+            if hot.is_avail(patch_id)
+                && hot.pred_mode() == PredMode::Isc as u8
+                && hot.isc_cbvp_ok() != 0
             {
-                cand_a = Some(pic.bv[scu]);
+                cand_a = Some(pic.scu_bv_at(scu));
             }
         }
     }
@@ -211,12 +208,10 @@ pub fn derive_cbvp_all(
         let by = y - 8;
         if by / lcu == y / lcu && bx < pic.coded_w {
             let scu = (by >> 2) * pic.scu_w + (bx >> 2);
-            let pm = pic.pred_mode[scu];
-            if pic.coded_flag[scu] != 0
-                && pic.patch_id[scu] == patch_id
-                && (pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8)
-            {
-                cand_b = Some(pic.bv[scu]);
+            let hot = pic.scu_hot[scu];
+            let pm = hot.pred_mode();
+            if hot.is_avail(patch_id) && (pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8) {
+                cand_b = Some(pic.scu_bv_at(scu));
             }
         }
     }
@@ -226,13 +221,12 @@ pub fn derive_cbvp_all(
         let by = y - 4;
         if bx < pic.coded_w {
             let scu = (by >> 2) * pic.scu_w + (bx >> 2);
-            if pic.coded_flag[scu] != 0
-                && pic.patch_id[scu] == patch_id
-                && pic.pred_mode[scu] == PredMode::Isc as u8
-                && !pic.isc_cbvp_ok.is_empty()
-                && pic.isc_cbvp_ok[scu] != 0
+            let hot = pic.scu_hot[scu];
+            if hot.is_avail(patch_id)
+                && hot.pred_mode() == PredMode::Isc as u8
+                && hot.isc_cbvp_ok() != 0
             {
-                cand_b = Some(pic.bv[scu]);
+                cand_b = Some(pic.scu_bv_at(scu));
             }
         }
     }
@@ -375,7 +369,7 @@ pub fn is_ibc_bv_valid(
         /* Top-left of colocated 64x64 VPDU in current LCU must not yet be reconstructed */
         if col_vx < pic.coded_w && col_vy < pic.coded_h {
             let col_scu = (col_vy >> 2) * pic.scu_w + (col_vx >> 2);
-            if pic.coded_flag[col_scu] != 0 {
+            if pic.scu_hot[col_scu].is_coded() {
                 return false;
             }
         }
@@ -390,7 +384,7 @@ pub fn is_ibc_bv_valid(
         let row = sy * pic.scu_w;
         for sx in sx0..=sx1 {
             let idx = row + sx;
-            if pic.coded_flag[idx] == 0 || pic.patch_id[idx] != patch_id {
+            if !pic.scu_hot[idx].is_avail(patch_id) {
                 return false;
             }
         }
@@ -697,20 +691,16 @@ pub fn ibc_search_cu(
     /* 2. Immediate spatial IBC neighbors (left & top) */
     if x >= 4 {
         let scu = (y >> 2) * rec_pic.scu_w + ((x - 4) >> 2);
-        if rec_pic.coded_flag[scu] != 0
-            && rec_pic.patch_id[scu] == patch_id
-            && rec_pic.pred_mode[scu] == PredMode::Ibc as u8
-        {
-            push_cand(rec_pic.bv[scu], &mut best, &mut best_cnt);
+        let hot = rec_pic.scu_hot[scu];
+        if hot.is_avail(patch_id) && hot.pred_mode() == PredMode::Ibc as u8 {
+            push_cand(rec_pic.scu_bv_at(scu), &mut best, &mut best_cnt);
         }
     }
     if y >= 4 {
         let scu = ((y - 4) >> 2) * rec_pic.scu_w + (x >> 2);
-        if rec_pic.coded_flag[scu] != 0
-            && rec_pic.patch_id[scu] == patch_id
-            && rec_pic.pred_mode[scu] == PredMode::Ibc as u8
-        {
-            push_cand(rec_pic.bv[scu], &mut best, &mut best_cnt);
+        let hot = rec_pic.scu_hot[scu];
+        if hot.is_avail(patch_id) && hot.pred_mode() == PredMode::Ibc as u8 {
+            push_cand(rec_pic.scu_bv_at(scu), &mut best, &mut best_cnt);
         }
     }
 
@@ -867,8 +857,8 @@ mod tests {
         for sy in 0..32 {
             for sx in 0..32 {
                 let idx = sy * pic.scu_w + sx;
-                pic.coded_flag[idx] = 1;
-                pic.patch_id[idx] = 0;
+                pic.scu_hot[idx].set_coded(true);
+                pic.scu_hot[idx].patch_id = 0;
             }
         }
 

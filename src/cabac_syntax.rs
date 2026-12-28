@@ -153,9 +153,9 @@ pub fn get_chroma_dm_luma_mode(
             if p.has_maps() {
                 let br_sx = (x + w - 1) >> 2;
                 let br_sy = (y + h - 1) >> 2;
-                let idx = br_sy * p.scu_w + br_sx;
-                if p.pred_mode[idx] == PredMode::Intra as u8 {
-                    return p.intra_mode[idx];
+                let h_scu = p.scu_hot[br_sy * p.scu_w + br_sx];
+                if h_scu.pred_mode() == PredMode::Intra as u8 {
+                    return h_scu.intra_mode;
                 }
             }
         }
@@ -241,7 +241,7 @@ fn scu_exists(pic: Option<&Avs3Pic>, sx: isize, sy: isize, patch_id: u16) -> boo
         return false;
     }
     let idx = (sy as usize) * p.scu_w + (sx as usize);
-    p.coded_flag[idx] != 0 && p.patch_id[idx] == patch_id
+    p.scu_hot[idx].is_avail(patch_id)
 }
 
 fn get_left_cu_height(pic: Option<&Avs3Pic>, x0: usize, y0: usize, patch_id: u16) -> Option<usize> {
@@ -254,17 +254,28 @@ fn get_left_cu_height(pic: Option<&Avs3Pic>, x0: usize, y0: usize, patch_id: u16
     let sx = sx as usize;
     let sy = sy as usize;
     let scu_w = p.scu_w;
+    let idx = sy * scu_w + sx;
+    let h = p.scu_hot[idx].cu_h();
+    if h != 0 {
+        return Some(h);
+    }
     let scu_h = p.scu_h;
-    let id = p.cu_id[sy * scu_w + sx];
+    let id = p.scu_cu_id[idx];
     if id == 0 {
         return None;
     }
     let mut y_up = sy;
-    while y_up > 0 && p.coded_flag[(y_up - 1) * scu_w + sx] != 0 && p.cu_id[(y_up - 1) * scu_w + sx] == id {
+    while y_up > 0
+        && p.scu_hot[(y_up - 1) * scu_w + sx].is_coded()
+        && p.scu_cu_id[(y_up - 1) * scu_w + sx] == id
+    {
         y_up -= 1;
     }
     let mut y_dn = sy + 1;
-    while y_dn < scu_h && p.coded_flag[y_dn * scu_w + sx] != 0 && p.cu_id[y_dn * scu_w + sx] == id {
+    while y_dn < scu_h
+        && p.scu_hot[y_dn * scu_w + sx].is_coded()
+        && p.scu_cu_id[y_dn * scu_w + sx] == id
+    {
         y_dn += 1;
     }
     Some((y_dn - y_up) * 4)
@@ -280,16 +291,27 @@ fn get_top_cu_width(pic: Option<&Avs3Pic>, x0: usize, y0: usize, patch_id: u16) 
     let sx = sx as usize;
     let sy = sy as usize;
     let scu_w = p.scu_w;
-    let id = p.cu_id[sy * scu_w + sx];
+    let idx = sy * scu_w + sx;
+    let w = p.scu_hot[idx].cu_w();
+    if w != 0 {
+        return Some(w);
+    }
+    let id = p.scu_cu_id[idx];
     if id == 0 {
         return None;
     }
     let mut x_lt = sx;
-    while x_lt > 0 && p.coded_flag[sy * scu_w + (x_lt - 1)] != 0 && p.cu_id[sy * scu_w + (x_lt - 1)] == id {
+    while x_lt > 0
+        && p.scu_hot[sy * scu_w + (x_lt - 1)].is_coded()
+        && p.scu_cu_id[sy * scu_w + (x_lt - 1)] == id
+    {
         x_lt -= 1;
     }
     let mut x_rt = sx + 1;
-    while x_rt < scu_w && p.coded_flag[sy * scu_w + x_rt] != 0 && p.cu_id[sy * scu_w + x_rt] == id {
+    while x_rt < scu_w
+        && p.scu_hot[sy * scu_w + x_rt].is_coded()
+        && p.scu_cu_id[sy * scu_w + x_rt] == id
+    {
         x_rt += 1;
     }
     Some((x_rt - x_lt) * 4)
@@ -323,7 +345,7 @@ fn get_nbr_pred_mode(pic: Option<&Avs3Pic>, sx: isize, sy: isize, patch_id: u16)
         return None;
     }
     let p = pic?;
-    Some(p.pred_mode[(sy as usize) * p.scu_w + (sx as usize)])
+    Some(p.scu_hot[(sy as usize) * p.scu_w + (sx as usize)].pred_mode())
 }
 
 /* =========================================================================
@@ -2044,7 +2066,7 @@ pub fn cabac_encode_cu_with_isc_full(
             if p.has_maps() {
                 let br_sx = (x0 + w - 4) >> 2;
                 let br_sy = (y0 + h - 4) >> 2;
-                let pm = p.pred_mode[br_sy * p.scu_w + br_sx];
+                let pm = p.scu_hot[br_sy * p.scu_w + br_sx].pred_mode();
                 prior_cu_mode = if pm == PredMode::Intra as u8 {
                     1
                 } else if pm == PredMode::Ibc as u8 || pm == PredMode::Isc as u8 {
@@ -2965,9 +2987,9 @@ mod tests {
         for sy in 0..4 {
             for sx in 4..8 {
                 let idx = sy * pic_i.scu_w + sx;
-                pic_i.coded_flag[idx] = 1;
-                pic_i.pred_mode[idx] = PredMode::Ibc as u8;
-                pic_i.intra_mode[idx] = INTRA_VER; // Should be ignored for PriorCuMode==2!
+                pic_i.scu_hot[idx].set_coded(true);
+                pic_i.scu_hot[idx].set_pred_mode(PredMode::Ibc as u8);
+                pic_i.scu_hot[idx].intra_mode = INTRA_VER; // Should be ignored for PriorCuMode==2!
             }
         }
 
@@ -3078,8 +3100,8 @@ mod tests {
         for sy in 0..4 {
             for sx in 0..4 {
                 let idx = sy * pic_b.scu_w + sx;
-                pic_b.coded_flag[idx] = 1;
-                pic_b.pred_mode[idx] = PredMode::Ibc as u8;
+                pic_b.scu_hot[idx].set_coded(true);
+                pic_b.scu_hot[idx].set_pred_mode(PredMode::Ibc as u8);
             }
         }
         let mut bs_b = Bitstream::with_capacity(4096);
@@ -4510,13 +4532,13 @@ mod tests {
             for sy in 0..4 {
                 for sx in 0..4 {
                     let idx = sy * pic.scu_w + sx;
-                    pic.coded_flag[idx] = 1;
-                    pic.pred_mode[idx] = PredMode::Isc as u8;
+                    pic.scu_hot[idx].set_coded(true);
+                    pic.scu_hot[idx].set_pred_mode(PredMode::Isc as u8);
                 }
                 for sx in 4..8 {
                     let idx = sy * pic.scu_w + sx;
-                    pic.coded_flag[idx] = 1;
-                    pic.pred_mode[idx] = PredMode::Ibc as u8;
+                    pic.scu_hot[idx].set_coded(true);
+                    pic.scu_hot[idx].set_pred_mode(PredMode::Ibc as u8);
                 }
             }
 

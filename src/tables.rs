@@ -168,6 +168,44 @@ pub fn fps_to_frame_rate_code(fps: i32) -> u8 {
     }
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Map a rational frame rate `num/den` to `(rounded_fps, Table 48 frame_rate_code)`.
+pub fn fps_ratio_to_frame_rate_code(num: u32, den: u32) -> (i32, u8) {
+    if num == 0 || den == 0 {
+        return (30, 5);
+    }
+    let g = gcd_u32(num, den);
+    let rn = num / g;
+    let rd = den / g;
+    match (rn, rd) {
+        (24000, 1001) => (24, 1),
+        (24, 1) => (24, 2),
+        (25, 1) => (25, 3),
+        (30000, 1001) => (30, 4),
+        (30, 1) => (30, 5),
+        (50, 1) => (50, 6),
+        (60000, 1001) => (60, 7),
+        (60, 1) => (60, 8),
+        (100, 1) => (100, 9),
+        (120, 1) => (120, 10),
+        (200, 1) => (200, 11),
+        (240, 1) => (240, 12),
+        (300, 1) => (300, 13),
+        _ => {
+            let fps = ((num as u64 + (den as u64) / 2) / (den as u64)).max(1) as i32;
+            (fps, fps_to_frame_rate_code(fps))
+        }
+    }
+}
+
 /* =========================================================================
  * Table 86 Chroma QP Mapping (Section 9.5.2)
  * ========================================================================= */

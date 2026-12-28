@@ -67,3 +67,23 @@ Tracks every normative coupling between HLS flags, CABAC syntax/contexts, predic
   - `PrevPpInfoList` / `EvsDpb` / `LcuRowBuf` state is strictly **patch-local and reset at every LCU row start** (`Sec 9.4` + `9.5.6.5.3–4`), ensuring 0B `--threads 1 vs N` determinism and clean checkpoint/rollback during RDO tree search!
   - `IscSubtypeFlag == 1` CUs skip CBF/CUDQP/SBT/SRCC (`CuCtp = 0`), skip DBF (`PredMode::Isc`, Sec 9.10.2), map `TreeComp::Chroma` → `PriorCuMode = 2` (`INTRA_DC`), do NOT update `IntraHmvpTable`, and set `isc_cbvp_ok = false` (Sec 9.5.6.8.2).
   - Under two-stage loop filtering (`ESAO`/`CCSAO`/`ALF`), `CommittedCuLog` / `replay_tree_node_cabac_only` must replay `IscEvsCu` payloads + `PrevPpInfoList` updates deterministically with 0B parity.
+
+---
+
+## 6. Post-`v0.2` Encoder & Determinism Cross-Dependencies (`5.2.2`–`5.4.1`)
+
+- **Chroma QP Delta ↔ RDO / Loop-Filter Lagrange Consistency (`5.2.3` + `5.2.4`)**:
+  - Whenever `derive_chroma_qp(picture_qp, chroma_quant_param_delta_cb/cr, bit_depth) != picture_qp`, CU RDO must weight `sse_u`/`sse_v` by $w_c = 2^{(\text{QP}_Y - \text{QP}_c)/4}$ (and `satd_u`/`satd_v` by $\sqrt{w_c}$ in `select_chroma_intra_mode`), and `ESAO`/`CCSAO`/`ALF` chroma solvers must use $\lambda_c = \lambda_Y \cdot 2^{(\text{QP}_c - \text{QP}_Y)/4}$ — otherwise negative chroma QP offsets cause outer RDO to reject chroma residuals.
+- **`AlfHistory` ↔ Multi-GOP RA-B FPP (`5.2.4` + `5.3.2`)**:
+  - `AlfHistory` MUST bucket entries independently per temporal layer (`layers[0..8]`, cap 4/layer, monotonic `seq`, `PicType::I` clears all) so recording `tid = k` leaf B-frames can NEVER evict `tid < k` parent entries; otherwise `1T` sequential coding diverges from `4T/8T` FPP waves in GOP 2+.
+- **Single-Patch `Row-MT` ↔ `CUDQP` / `IBC` / `ISC` / `CBR` / `FPP` (`5.3.1`)**:
+  - `row_mt_ae_sync` requires `num_patches == 1`, `!use_single_pass`, `lcu_h >= 2`, and `cu_delta_qp_flag == 0 || lcu_size^2 >= cu_qp_group_area` (guarantees `get_prev_cu_qp` at `cx == 0` uses `patch_qp` with zero cross-row state).
+  - `lag_cols`/`sync_rows` expand with `ibc_search_range / lcu_size` when `picture_ibc_enable_flag != 0`; `1T`, `Row-MT NT`, and FPP workers share the identical `row_ae_snap` at `cx == sync_col`, per-row `cu_id = (patch_id << 24) | (ry << 16)`, and per-row CBR target for 0B `1T == NT` parity.
+  - `2-Pass` (`rc.is_pass2()`) and `CBR`/`VBV` exclude RA-B/AI FPP so online drift/BBV feedback stays strictly DOI-ordered (`0B 1T == NT`).
+- **`ScuHot` / Lazy Cold SoA ↔ `CABAC` Split Context / `Row-MT` / `Multi-Patch` (`5.3.3`)**:
+  - `Avs3Pic` packs hot per-4×4 fields into 16B `ScuHot` (incl. `size_aff` holding `cu_w`/`cu_h` log2 codes + `affine_flag`), separates warm `scu_cu_id: Vec<u32>` (frame-end DBF), and lazily allocates `scu_bv: Vec<Mv>` (IBC/ISC only) and `scu_affine_pos: Vec<(u16, u16)>` (Affine only).
+  - `commit_logged_cu_cabac_only` MUST populate `set_cu_size(cu.w, cu.h)` on `ScuHot` (preserving motion/QP/affine fields during direct Row-MT replay) so `cabac_syntax.rs::get_left_cu_height` / `get_top_cu_width` O(1) fast paths match `scu_cu_id` walks bit-for-bit.
+  - `CompactPatchResult` & `CompactLcuExport` merge paths MUST zero the target rectangle in `dst.scu_bv` / `dst.scu_affine_pos` whenever `src` cold buffer is empty but a recycled worker `dst` cold buffer is non-empty, preventing cross-LCU/cross-frame stale cold data.
+- **Pipe I/O (`-i -`/`-o -`) & Y4M Auto-Detection ↔ `AsyncReader`/`AsyncWriter` / `stdout` Hygiene (`5.4.1`)**:
+  - `detect_and_open_input` uses `read_exact_or_eof` (10B prefix + `Cursor::chain`) so fragmented pipe reads never misdetect `b"YUV4MPEG2 "` or drop raw YUV leading bytes.
+  - Whenever `-o -` is set, ALL diagnostic/verbose/MD5/summary output MUST route to `stderr` so `stdout` carries 100% pure AVS3 bitstream bytes (`0B` identical to file mode under both `--async-io 1` and `--async-io 0`).

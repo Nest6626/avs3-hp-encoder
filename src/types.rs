@@ -371,6 +371,25 @@ pub struct Avs3Cfg {
     pub scenecut_thresh: u32,    // 0..=100 (0 = disabled, standard = 40)
     pub dynamic_gop: bool,       // Close RA-B Mini-GOP adaptively on scenecut/keyframe
 
+    /* Post-v0.2 5.2.2: Spatial Variance AQ & Psy-RD / Psy-RDOQ */
+    pub aq_mode: u8,             // 0=off, 1=VAQ, 2=Auto-VAQ, 3=Auto-VAQ+Dark
+    pub aq_strength: f32,        // 0.0..=3.0 (default 1.0)
+    pub psy_rd: f32,             // 0.0..=5.0 (default 0.0)
+    pub psy_rdoq: f32,           // 0.0..=10.0 (default 0.0)
+
+    /* Post-v0.2 5.2.3: 2-Pass VBR/ABR & Adaptive Chroma QP */
+    pub pass: u8,                // 0=1-pass, 1=Pass 1 write stats, 2=Pass 2 global alloc
+    pub stats_path: Option<String>, // 2-pass stats file path
+    pub qcomp: f32,              // Ratecurve compression [0.0..=1.0] (default 0.60)
+    pub chroma_qp_adapt: bool,   // Saturation-adaptive per-frame chroma QP delta
+
+    /* Post-v0.2 5.3.1: Lossless Row-MT & Frame-MT */
+    pub row_mt: bool,            // LCU-row wavefront parallelism inside single patch
+    pub frame_threads: bool,     // Lossless frame-level parallelism (RA-B FPP + AI waves)
+
+    /* Post-v0.2 5.3.2: Async I/O Prefetch & Writer Threads */
+    pub async_io: bool,          // Async input prefetch + output writer threads (0 when flush_per_frame)
+
     /* Milestone 9 Wave 1: EMVR + Weighted Quantization Matrix */
     pub emvr_enable: bool,               // Extended MVR (requires HMVP + AMVR)
     pub weight_quant_enable: bool,       // Weighted Quantization Matrix (Sec 9.2.7)
@@ -450,6 +469,17 @@ impl Default for Avs3Cfg {
             isc_evs_enable: false,
             scenecut_thresh: 0,
             dynamic_gop: true,
+            aq_mode: 0,
+            aq_strength: 1.0,
+            psy_rd: 0.0,
+            psy_rdoq: 0.0,
+            pass: 0,
+            stats_path: None,
+            qcomp: 0.60,
+            chroma_qp_adapt: false,
+            row_mt: false,
+            frame_threads: false,
+            async_io: false,
             emvr_enable: false,
             weight_quant_enable: false,
             weight_quant_data_index: 0,
@@ -988,6 +1018,227 @@ pub struct Avs3PatchHdr {
 }
 
 /* =========================================================================
+ * Compact Per-4x4 SCU Hot Metadata (16 B, 4 SCUs / 64B cache line)
+ * ========================================================================= */
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScuHot {
+    pub mv: [Mv; 2],      // 8 B (offset 0..8)
+    pub ref_idx: [i8; 2], // 2 B (offset 8..10)
+    pub patch_id: u16,    // 2 B (offset 10..12)
+    /// Bit 0 (0x01): coded_flag (0 | 1)
+    /// Bits 1..=3 (0x0E): pred_mode (PredMode as u8, 0..=5)
+    /// Bit 4 (0x10): cbf_y (0 | 1)
+    /// Bit 5 (0x20): bgc_flag (0 | 1)
+    /// Bit 6 (0x40): bgc_idx (0 | 1)
+    /// Bit 7 (0x80): isc_cbvp_ok (0 | 1)
+    pub flags: u8,        // 1 B (offset 12)
+    pub intra_mode: u8,   // 1 B (offset 13)
+    pub qp: u8,           // 1 B (offset 14)
+    /// Bits 0..=2 (0x07): w_code (0 = unset; 1..=6 => w = 2 << code in 4..=128)
+    /// Bits 3..=5 (0x38): h_code (0 = unset; 1..=6 => h = 2 << code in 4..=128)
+    /// Bits 6..=7 (0xC0): affine_flag (0 = none, 1 = 4-param, 2 = 6-param)
+    pub size_aff: u8,     // 1 B (offset 15)
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ScuHot>() == 16);
+    assert!(core::mem::align_of::<ScuHot>() == 16);
+};
+
+impl Default for ScuHot {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl ScuHot {
+    pub const FLAG_CODED: u8 = 0x01;
+    pub const PRED_MODE_SHIFT: u8 = 1;
+    pub const PRED_MODE_MASK: u8 = 0x0E;
+    pub const FLAG_CBF_Y: u8 = 0x10;
+    pub const FLAG_BGC: u8 = 0x20;
+    pub const FLAG_BGC_IDX: u8 = 0x40;
+    pub const FLAG_ISC_CBVP_OK: u8 = 0x80;
+
+    pub const EMPTY: Self = Self {
+        mv: [Mv::ZERO; 2],
+        ref_idx: [-1, -1],
+        patch_id: 0,
+        flags: 0,
+        intra_mode: 0,
+        qp: 0,
+        size_aff: 0,
+    };
+
+    pub const UNCODED_PATCH: Self = Self {
+        patch_id: u16::MAX,
+        ..Self::EMPTY
+    };
+
+    #[inline]
+    pub fn encode_size_code(dim: usize) -> u8 {
+        if dim < 4 {
+            0
+        } else {
+            (avs3_log2(dim) as u8).saturating_sub(1).min(6)
+        }
+    }
+
+    #[inline]
+    pub fn decode_size_code(code: u8) -> usize {
+        if code == 0 {
+            0
+        } else {
+            2usize << code
+        }
+    }
+
+    #[inline]
+    pub fn pack_flags(
+        coded: bool,
+        pred_mode: u8,
+        cbf_y: u8,
+        bgc_flag: u8,
+        bgc_idx: u8,
+        isc_cbvp_ok: u8,
+    ) -> u8 {
+        u8::from(coded)
+            | ((pred_mode & 0x07) << Self::PRED_MODE_SHIFT)
+            | (if cbf_y != 0 { Self::FLAG_CBF_Y } else { 0 })
+            | (if bgc_flag != 0 { Self::FLAG_BGC } else { 0 })
+            | (if bgc_idx != 0 { Self::FLAG_BGC_IDX } else { 0 })
+            | (if isc_cbvp_ok != 0 {
+                Self::FLAG_ISC_CBVP_OK
+            } else {
+                0
+            })
+    }
+
+    #[inline]
+    pub fn pack_size_aff(w: usize, h: usize, aff: u8) -> u8 {
+        Self::encode_size_code(w) | (Self::encode_size_code(h) << 3) | ((aff & 0x03) << 6)
+    }
+
+    #[inline]
+    pub fn is_coded(self) -> bool {
+        (self.flags & Self::FLAG_CODED) != 0
+    }
+
+    #[inline]
+    pub fn coded_flag(self) -> u8 {
+        self.flags & Self::FLAG_CODED
+    }
+
+    #[inline]
+    pub fn is_avail(self, patch_id: u16) -> bool {
+        self.is_coded() && self.patch_id == patch_id
+    }
+
+    #[inline]
+    pub fn pred_mode(self) -> u8 {
+        (self.flags & Self::PRED_MODE_MASK) >> Self::PRED_MODE_SHIFT
+    }
+
+    #[inline]
+    pub fn cbf_y(self) -> u8 {
+        u8::from((self.flags & Self::FLAG_CBF_Y) != 0)
+    }
+
+    #[inline]
+    pub fn bgc_flag(self) -> u8 {
+        u8::from((self.flags & Self::FLAG_BGC) != 0)
+    }
+
+    #[inline]
+    pub fn bgc_idx(self) -> u8 {
+        u8::from((self.flags & Self::FLAG_BGC_IDX) != 0)
+    }
+
+    #[inline]
+    pub fn isc_cbvp_ok(self) -> u8 {
+        u8::from((self.flags & Self::FLAG_ISC_CBVP_OK) != 0)
+    }
+
+    #[inline]
+    pub fn cu_w(self) -> usize {
+        Self::decode_size_code(self.size_aff & 0x07)
+    }
+
+    #[inline]
+    pub fn cu_h(self) -> usize {
+        Self::decode_size_code((self.size_aff >> 3) & 0x07)
+    }
+
+    #[inline]
+    pub fn affine_flag(self) -> u8 {
+        (self.size_aff >> 6) & 0x03
+    }
+
+    #[inline]
+    pub fn set_coded(&mut self, v: bool) {
+        if v {
+            self.flags |= Self::FLAG_CODED;
+        } else {
+            self.flags &= !Self::FLAG_CODED;
+        }
+    }
+
+    #[inline]
+    pub fn set_pred_mode(&mut self, pm: u8) {
+        self.flags = (self.flags & !Self::PRED_MODE_MASK) | ((pm & 0x07) << Self::PRED_MODE_SHIFT);
+    }
+
+    #[inline]
+    pub fn set_cbf_y(&mut self, v: u8) {
+        if v != 0 {
+            self.flags |= Self::FLAG_CBF_Y;
+        } else {
+            self.flags &= !Self::FLAG_CBF_Y;
+        }
+    }
+
+    #[inline]
+    pub fn set_bgc(&mut self, flag: u8, idx: u8) {
+        self.flags &= !(Self::FLAG_BGC | Self::FLAG_BGC_IDX);
+        if flag != 0 {
+            self.flags |= Self::FLAG_BGC;
+        }
+        if idx != 0 {
+            self.flags |= Self::FLAG_BGC_IDX;
+        }
+    }
+
+    #[inline]
+    pub fn set_isc_cbvp_ok(&mut self, v: u8) {
+        if v != 0 {
+            self.flags |= Self::FLAG_ISC_CBVP_OK;
+        } else {
+            self.flags &= !Self::FLAG_ISC_CBVP_OK;
+        }
+    }
+
+    #[inline]
+    pub fn set_cu_size(&mut self, w: usize, h: usize) {
+        self.size_aff = (self.size_aff & 0xC0)
+            | Self::encode_size_code(w)
+            | (Self::encode_size_code(h) << 3);
+    }
+
+    #[inline]
+    pub fn set_size_aff(&mut self, w: usize, h: usize, aff: u8) {
+        self.size_aff = Self::pack_size_aff(w, h, aff);
+    }
+
+    #[inline]
+    pub fn set_affine_flag(&mut self, aff: u8) {
+        self.size_aff = (self.size_aff & 0x3F) | ((aff & 0x03) << 6);
+    }
+}
+
+/* =========================================================================
  * Picture Frame Buffer + Per-4x4 Coding Metadata (100% Safe Rust)
  * ========================================================================= */
 
@@ -1035,24 +1286,17 @@ pub struct Avs3Pic {
     pub ref_poi: [[i32; AVS3_MAX_REFS]; 2],
     pub num_ref_active: [usize; 2],
 
-    /* Per-4x4 SCU Maps (non-empty when allocated with alloc_maps = true) */
+    /* Per-4x4 SCU Maps — Hot/Cold SoA Split (non-empty when alloc_maps = true) */
     pub scu_w: usize,
     pub scu_h: usize,
-    pub mv: [Vec<Mv>; 2],
-    pub ref_idx: [Vec<i8>; 2],
-    pub bv: Vec<Mv>,         // Per-4x4 IBC block vector (1/4-pel units)
-    pub pred_mode: Vec<u8>,  // PredMode as u8
-    pub intra_mode: Vec<u8>, // Luma EIPM mode (0..65)
-    pub qp_map: Vec<u8>,     // Per-4x4 luma QP
-    pub cbf_y: Vec<u8>,      // Per-4x4 luma CBF flag
-    pub patch_id: Vec<u16>,  // Per-4x4 patch index
-    pub cu_id: Vec<u32>,     // Unique non-zero CU id per committed CU
-    pub coded_flag: Vec<u8>, // 1 once 4x4 SCU is reconstructed
-    pub affine_flag: Vec<u8>, // 1 if 4x4 SCU belongs to an Affine CU
-    pub cu_pos_size: Vec<(u16, u16, u8, u8)>, // Per-4x4 SCU owning (cu_x, cu_y, cu_w, cu_h)
-    pub bgc_flag: Vec<u8>,    // Per-4x4 SCU BGC enable flag (0 | 1)
-    pub bgc_idx: Vec<u8>,     // Per-4x4 SCU BGC weight index (0 | 1)
-    pub isc_cbvp_ok: Vec<u8>, // Per-4x4 SCU ISC neighbor valid for IBC CBVP (Sec 9.5.6.4.2.1)
+    /// Hot per-4x4 SCU metadata (16 B/SCU, 4 SCUs per 64B cache line).
+    pub scu_hot: Vec<ScuHot>,
+    /// Warm per-4x4 unique CU id (4 B/SCU, used primarily by frame-end DBF).
+    pub scu_cu_id: Vec<u32>,
+    /// Cold per-4x4 IBC/ISC block vector (4 B/SCU, lazy-allocated on first IBC/ISC CU).
+    pub scu_bv: Vec<Mv>,
+    /// Cold per-4x4 Affine owning CU top-left `(cu_x, cu_y)` (4 B/SCU, lazy-allocated on first Affine CU).
+    pub scu_affine_pos: Vec<(u16, u16)>,
 }
 
 impl Avs3Pic {
@@ -1129,52 +1373,84 @@ impl Avs3Pic {
             num_ref_active: [0; 2],
             scu_w,
             scu_h,
-            mv: [vec![Mv::ZERO; n_scu], vec![Mv::ZERO; n_scu]],
-            ref_idx: [vec![-1; n_scu], vec![-1; n_scu]],
-            bv: vec![Mv::ZERO; n_scu],
-            pred_mode: vec![PredMode::Intra as u8; n_scu],
-            intra_mode: vec![0; n_scu],
-            qp_map: vec![0; n_scu],
-            cbf_y: vec![0; n_scu],
-            patch_id: vec![0; n_scu],
-            cu_id: vec![0; n_scu],
-            coded_flag: vec![0; n_scu],
-            affine_flag: vec![0; n_scu],
-            cu_pos_size: vec![(0, 0, 0, 0); n_scu],
-            bgc_flag: vec![0; n_scu],
-            bgc_idx: vec![0; n_scu],
-            isc_cbvp_ok: vec![0; n_scu],
+            scu_hot: vec![ScuHot::EMPTY; n_scu],
+            scu_cu_id: vec![0; n_scu],
+            scu_bv: Vec::new(),
+            scu_affine_pos: Vec::new(),
         }
     }
 
     pub fn clear_maps(&mut self) {
-        if self.coded_flag.is_empty() {
+        if self.scu_hot.is_empty() {
             return;
         }
-        self.mv[0].fill(Mv::ZERO);
-        self.mv[1].fill(Mv::ZERO);
-        self.ref_idx[0].fill(-1);
-        self.ref_idx[1].fill(-1);
-        self.bv.fill(Mv::ZERO);
-        self.pred_mode.fill(PredMode::Intra as u8);
-        self.intra_mode.fill(0);
-        self.qp_map.fill(0);
-        self.cbf_y.fill(0);
-        self.patch_id.fill(0);
-        self.cu_id.fill(0);
-        self.coded_flag.fill(0);
-        self.affine_flag.fill(0);
-        self.cu_pos_size.fill((0, 0, 0, 0));
-        self.bgc_flag.fill(0);
-        self.bgc_idx.fill(0);
-        self.isc_cbvp_ok.fill(0);
+        self.scu_hot.fill(ScuHot::EMPTY);
+        self.scu_cu_id.fill(0);
+        if !self.scu_bv.is_empty() {
+            self.scu_bv.fill(Mv::ZERO);
+        }
+        if !self.scu_affine_pos.is_empty() {
+            self.scu_affine_pos.fill((0, 0));
+        }
         self.y_u8_valid = false;
         self.hpel_valid = false;
     }
 
+    pub fn clear_maps_uncoded(&mut self) {
+        if self.scu_hot.is_empty() {
+            return;
+        }
+        self.scu_hot.fill(ScuHot::UNCODED_PATCH);
+        self.scu_cu_id.fill(0);
+        if !self.scu_bv.is_empty() {
+            self.scu_bv.fill(Mv::ZERO);
+        }
+        if !self.scu_affine_pos.is_empty() {
+            self.scu_affine_pos.fill((0, 0));
+        }
+        self.y_u8_valid = false;
+        self.hpel_valid = false;
+    }
+
+    pub fn reset_patch_ids(&mut self, patch_id: u16) {
+        for h in &mut self.scu_hot {
+            h.patch_id = patch_id;
+        }
+    }
+
     #[inline]
     pub fn has_maps(&self) -> bool {
-        !self.coded_flag.is_empty()
+        !self.scu_hot.is_empty()
+    }
+
+    #[inline]
+    pub fn ensure_scu_bv(&mut self) -> &mut [Mv] {
+        let n = self.scu_hot.len();
+        if self.scu_bv.len() != n {
+            self.scu_bv.resize(n, Mv::ZERO);
+        }
+        &mut self.scu_bv
+    }
+
+    #[inline]
+    pub fn ensure_scu_affine_pos(&mut self) -> &mut [(u16, u16)] {
+        let n = self.scu_hot.len();
+        if self.scu_affine_pos.len() != n {
+            self.scu_affine_pos.resize(n, (0, 0));
+        }
+        &mut self.scu_affine_pos
+    }
+
+    #[inline]
+    pub fn scu_bv_at(&self, idx: usize) -> Mv {
+        self.scu_bv.get(idx).copied().unwrap_or(Mv::ZERO)
+    }
+
+    #[inline]
+    pub fn scu_affine_pos_size(&self, idx: usize) -> (u16, u16, u8, u8) {
+        let (x, y) = self.scu_affine_pos.get(idx).copied().unwrap_or((0, 0));
+        let h = self.scu_hot[idx];
+        (x, y, h.cu_w() as u8, h.cu_h() as u8)
     }
 
     pub fn sync_y_u8(&mut self) {
@@ -1652,5 +1928,146 @@ mod tests {
         for (i, (&src, &dst)) in pic.y_buf.iter().zip(pic.y_buf_u8.iter()).enumerate() {
             assert_eq!(dst, src as u8, "mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn test_scu_hot_layout_and_bitfields() {
+        assert_eq!(core::mem::size_of::<ScuHot>(), 16);
+        assert_eq!(core::mem::align_of::<ScuHot>(), 16);
+        assert_eq!(ScuHot::default(), ScuHot::EMPTY);
+        assert_eq!(ScuHot::UNCODED_PATCH.patch_id, u16::MAX);
+        assert!(!ScuHot::UNCODED_PATCH.is_coded());
+
+        let dims = [0usize, 4, 8, 16, 32, 64, 128];
+        for (expected_code, &d) in dims.iter().enumerate() {
+            assert_eq!(ScuHot::encode_size_code(d), expected_code as u8);
+            assert_eq!(ScuHot::decode_size_code(expected_code as u8), d);
+        }
+
+        // Verify independent read/write of every bitfield without crosstalk
+        let mut h = ScuHot::EMPTY;
+        for &coded in &[false, true] {
+            for pm in 0u8..=5 {
+                for &cbf in &[0u8, 1] {
+                    for &bgc in &[0u8, 1] {
+                        for &bgc_i in &[0u8, 1] {
+                            for &isc in &[0u8, 1] {
+                                h.flags = ScuHot::pack_flags(coded, pm, cbf, bgc, bgc_i, isc);
+                                assert_eq!(h.is_coded(), coded);
+                                assert_eq!(h.coded_flag(), u8::from(coded));
+                                assert_eq!(h.is_avail(0), coded);
+                                assert!(!h.is_avail(1));
+                                assert_eq!(h.pred_mode(), pm);
+                                assert_eq!(h.cbf_y(), cbf);
+                                assert_eq!(h.bgc_flag(), bgc);
+                                assert_eq!(h.bgc_idx(), bgc_i);
+                                assert_eq!(h.isc_cbvp_ok(), isc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut s = ScuHot::EMPTY;
+        s.set_coded(true);
+        s.set_pred_mode(PredMode::Isc as u8);
+        s.set_cbf_y(1);
+        s.set_bgc(1, 0);
+        s.set_isc_cbvp_ok(1);
+        assert_eq!(s.is_coded(), true);
+        assert_eq!(s.pred_mode(), PredMode::Isc as u8);
+        assert_eq!(s.cbf_y(), 1);
+        assert_eq!(s.bgc_flag(), 1);
+        assert_eq!(s.bgc_idx(), 0);
+        assert_eq!(s.isc_cbvp_ok(), 1);
+
+        s.set_bgc(0, 1);
+        assert_eq!(s.pred_mode(), PredMode::Isc as u8);
+        assert_eq!(s.cbf_y(), 1);
+        assert_eq!(s.bgc_flag(), 0);
+        assert_eq!(s.bgc_idx(), 1);
+        assert_eq!(s.isc_cbvp_ok(), 1);
+
+        s.set_coded(false);
+        assert!(!s.is_coded());
+        assert_eq!(s.pred_mode(), PredMode::Isc as u8);
+        s.set_cbf_y(0);
+        s.set_isc_cbvp_ok(0);
+        assert_eq!(s.cbf_y(), 0);
+        assert_eq!(s.isc_cbvp_ok(), 0);
+        assert_eq!(s.bgc_idx(), 1);
+
+        for &w in &dims {
+            for &ht in &dims {
+                for aff in 0u8..=2 {
+                    s.set_size_aff(w, ht, aff);
+                    assert_eq!(s.cu_w(), w);
+                    assert_eq!(s.cu_h(), ht);
+                    assert_eq!(s.affine_flag(), aff);
+                    s.set_affine_flag(2 - aff);
+                    assert_eq!(s.cu_w(), w);
+                    assert_eq!(s.cu_h(), ht);
+                    assert_eq!(s.affine_flag(), 2 - aff);
+                    s.set_cu_size(ht, w);
+                    assert_eq!(s.cu_w(), ht);
+                    assert_eq!(s.cu_h(), w);
+                    assert_eq!(s.affine_flag(), 2 - aff);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_avs3_pic_lazy_cold_scu_maps() {
+        let mut pic = Avs3Pic::new(64, 64, 64, 8, true);
+        let n_scu = pic.scu_w * pic.scu_h;
+        assert!(pic.has_maps());
+        assert_eq!(pic.scu_hot.len(), n_scu);
+        assert_eq!(pic.scu_cu_id.len(), n_scu);
+        assert!(pic.scu_bv.is_empty());
+        assert!(pic.scu_affine_pos.is_empty());
+        assert_eq!(pic.scu_bv_at(0), Mv::ZERO);
+        assert_eq!(pic.scu_affine_pos_size(0), (0, 0, 0, 0));
+
+        pic.scu_hot[3].set_coded(true);
+        pic.scu_hot[3].set_size_aff(32, 16, 1);
+        pic.scu_cu_id[3] = 42;
+        assert_eq!(pic.scu_affine_pos_size(3), (0, 0, 32, 16));
+
+        pic.ensure_scu_bv()[3] = Mv::new(8, -4);
+        assert_eq!(pic.scu_bv.len(), n_scu);
+        assert_eq!(pic.scu_bv_at(3), Mv::new(8, -4));
+
+        pic.ensure_scu_affine_pos()[3] = (16, 24);
+        assert_eq!(pic.scu_affine_pos.len(), n_scu);
+        assert_eq!(pic.scu_affine_pos_size(3), (16, 24, 32, 16));
+
+        pic.reset_patch_ids(5);
+        assert!(pic.scu_hot.iter().all(|h| h.patch_id == 5));
+        assert!(pic.scu_hot[3].is_avail(5));
+        assert!(!pic.scu_hot[3].is_avail(4));
+
+        pic.y_u8_valid = true;
+        pic.hpel_valid = true;
+        pic.clear_maps();
+        assert!(!pic.y_u8_valid && !pic.hpel_valid);
+        assert_eq!(pic.scu_hot[3], ScuHot::EMPTY);
+        assert_eq!(pic.scu_cu_id[3], 0);
+        assert_eq!(pic.scu_bv_at(3), Mv::ZERO);
+        assert_eq!(pic.scu_affine_pos_size(3), (0, 0, 0, 0));
+
+        pic.scu_hot[3].set_coded(true);
+        pic.scu_cu_id[3] = 7;
+        pic.scu_bv[3] = Mv::new(4, 4);
+        pic.scu_affine_pos[3] = (8, 8);
+        pic.y_u8_valid = true;
+        pic.hpel_valid = true;
+        pic.clear_maps_uncoded();
+        assert!(!pic.y_u8_valid && !pic.hpel_valid);
+        assert_eq!(pic.scu_hot[3], ScuHot::UNCODED_PATCH);
+        assert_eq!(pic.scu_cu_id[3], 0);
+        assert_eq!(pic.scu_bv_at(3), Mv::ZERO);
+        assert_eq!(pic.scu_affine_pos_size(3), (0, 0, 0, 0));
     }
 }

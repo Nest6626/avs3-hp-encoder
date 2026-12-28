@@ -56,6 +56,7 @@ class TestCase:
     require_bbv_ran: bool = False
     min_sqh_count: int = 1
     extra_args: List[str] = dataclasses.field(default_factory=list)
+    pass1_extra_args: Optional[List[str]] = None
 
 
 ALL_CASES: List[TestCase] = [
@@ -1921,6 +1922,359 @@ ALL_CASES: List[TestCase] = [
         omit_legacy_defaults=True,
         extra_args=["--preset", "fast", "--gop", "8", "--intra-period", "64", "--crf", "26", "--cutree", "1", "--lookahead", "12", "--scenecut", "40", "--threads", "4"],
     ),
+    # ---- 5.2.2: Spatial Variance AQ + Psy-RD / Psy-RDOQ ----
+    TestCase(
+        name="opt522_8bit_ai_vaq3_psy_dark",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=192,
+        frames=2,
+        qp=30,
+        pattern="tex",
+        gop_mode="ai",
+        intra_period=1,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "medium", "--aq-mode", "3", "--aq-strength", "1.2", "--psy-rd", "1.2", "--psy-rdoq", "1.0", "--intra-period", "1"],
+    ),
+    TestCase(
+        name="opt522_10bit_rab_vaq2_psy_wqm_lf",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=256,
+        height=192,
+        frames=9,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=8,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "slow", "--aq-mode", "2", "--psy-rd", "1.0", "--psy-rdoq", "0.8", "--wq", "1", "--esao", "1", "--ccsao", "1", "--ealf", "1", "--intra-period", "32", "--gop", "8"],
+    ),
+    TestCase(
+        name="opt522_8bit_crf_cutree_vaq3_gop16_fpp",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=320,
+        height=192,
+        frames=17,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--crf", "26", "--cutree", "1", "--aq-mode", "3", "--psy-rd", "0.8", "--gop", "16", "--intra-period", "32", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt522_8bit_zl_cbr_vaq1_psy",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=192,
+        frames=6,
+        qp=28,
+        pattern="moving",
+        gop_mode="ldp",
+        intra_period=32,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "zl-medium", "--bitrate", "400", "--vbv-bufsize", "400", "--bbv-delay", "1", "--aq-mode", "1", "--psy-rd", "0.8", "--psy-rdoq", "0.5"],
+    ),
+    TestCase(
+        name="opt522_8bit_tune_psnr_rab",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=192,
+        frames=5,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=4,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "slow", "--tune", "psnr", "--intra-period", "32", "--gop", "4"],
+    ),
+    # ---- 5.2.3: 2-Pass VBR/ABR + Saturation-Adaptive Chroma QP ----
+    TestCase(
+        name="opt523_8bit_2pass_vbr_rab_gop8",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=320,
+        height=192,
+        frames=17,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=8,
+        dbf=None,
+        omit_legacy_defaults=True,
+        check_bbv=True,
+        pass1_extra_args=["--preset", "fast", "--bitrate", "350", "--gop", "8", "--intra-period", "32", "--bbv-delay", "1"],
+        extra_args=["--preset", "medium", "--bitrate", "350", "--vbv-maxrate", "500", "--vbv-bufsize", "400", "--gop", "8", "--intra-period", "32", "--bbv-delay", "1", "--qcomp", "0.65"],
+    ),
+    TestCase(
+        name="opt523_10bit_2pass_vbr_ldp_bbv",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=256,
+        height=192,
+        frames=12,
+        qp=28,
+        pattern="moving",
+        gop_mode="ldp",
+        intra_period=12,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        check_bbv=True,
+        pass1_extra_args=["--preset", "fast", "--bitrate", "400", "--intra-period", "12", "--bbv-delay", "1"],
+        extra_args=["--preset", "fast", "--bitrate", "400", "--vbv-maxrate", "450", "--vbv-bufsize", "400", "--intra-period", "12", "--bbv-delay", "1", "--qcomp", "0.60"],
+    ),
+    TestCase(
+        name="opt523_8bit_2pass_crf_to_vbr_gop16",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=320,
+        height=192,
+        frames=17,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        check_bbv=True,
+        pass1_extra_args=["--preset", "fast", "--crf", "28", "--gop", "16", "--intra-period", "32"],
+        extra_args=["--preset", "fast", "--bitrate", "300", "--gop", "16", "--intra-period", "32", "--bbv-delay", "1"],
+    ),
+    TestCase(
+        name="opt523_8bit_chroma_qp_offset_adapt",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=192,
+        frames=9,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=4,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "medium", "--chroma-qp-offset", "-2", "--chroma-qp-adapt", "1", "--gop", "4", "--intra-period", "32"],
+    ),
+    TestCase(
+        name="opt523_10bit_chroma_adapt_vivid_lf",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=256,
+        height=192,
+        frames=9,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=4,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "slow", "--chroma-qp-offset", "-1", "--cb-qp-delta", "-3", "--chroma-qp-adapt", "1", "--esao", "1", "--ccsao", "1", "--ealf", "1", "--gop", "4", "--intra-period", "32"],
+    ),
+    # ---- 5.2.4: ALF/EALF DP Class Merge + Golomb Refinement + AlfHistory ----
+    TestCase(
+        name="opt524_8bit_lowbr_ealf_hist_gop16",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=320,
+        height=192,
+        frames=17,
+        qp=40,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "slow", "--qp", "40", "--ealf", "1", "--esao", "1", "--ccsao", "1", "--gop", "16", "--intra-period", "32", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt524_10bit_ealf_hist_scenecut_rab",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=256,
+        height=192,
+        frames=13,
+        qp=36,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=6,
+        gop_size=4,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "slow", "--qp", "36", "--ealf", "1", "--esao", "1", "--ccsao", "1", "--chroma-qp-adapt", "1", "--gop", "4", "--intra-period", "6"],
+    ),
+    TestCase(
+        name="opt524_8bit_alf9_lowbr_cbr_bbv",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=320,
+        height=192,
+        frames=17,
+        qp=34,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=8,
+        dbf=None,
+        omit_legacy_defaults=True,
+        check_bbv=True,
+        extra_args=["--preset", "fast", "--bitrate", "160", "--vbv-bufsize", "200", "--bbv-delay", "1", "--alf", "1", "--ealf", "0", "--esao", "1", "--ccsao", "1", "--gop", "8", "--intra-period", "32"],
+    ),
+    # ---- 5.3.1: Lossless Single-Patch Row-MT + All-Intra Frame-MT ----
+    TestCase(
+        name="opt531_8bit_ldp_rowmt_1x1_lf",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=256,
+        frames=9,
+        qp=28,
+        pattern="moving",
+        gop_mode="ldp",
+        intra_period=32,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "medium", "--lcu", "64", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--threads", "4", "--esao", "1", "--ccsao", "1", "--alf", "1", "--intra-period", "32", "--gop", "1"],
+    ),
+    TestCase(
+        name="opt531_10bit_zl_cbr_rowmt_1x1_bbv",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=256,
+        height=256,
+        frames=9,
+        qp=28,
+        pattern="moving",
+        gop_mode="ldp",
+        intra_period=32,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        check_bbv=True,
+        extra_args=["--preset", "zl-medium", "--lcu", "64", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--threads", "4", "--bitrate", "400", "--vbv-bufsize", "400", "--bbv-delay", "1"],
+    ),
+    TestCase(
+        name="opt531_8bit_ai_framemt_1x1_lf",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=192,
+        frames=10,
+        qp=28,
+        pattern="moving",
+        gop_mode="ai",
+        intra_period=1,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--frame-threads", "1", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--threads", "4", "--esao", "1", "--alf", "1", "--intra-period", "1", "--gop", "1"],
+    ),
+    TestCase(
+        name="opt531_8bit_scc_rowmt_1x1_ibc_isc",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=256,
+        height=256,
+        frames=5,
+        qp=26,
+        pattern="scc",
+        gop_mode="ai",
+        intra_period=1,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--tune", "scc", "--lcu", "64", "--row-mt", "1", "--frame-threads", "0", "--patch-cols", "1", "--patch-rows", "1", "--threads", "4", "--isc-evs", "1", "--intra-period", "1", "--gop", "1"],
+    ),
+    # ---- 5.3.2: Parallel Lookahead + Async I/O Prefetch/Writer ----
+    TestCase(
+        name="opt532_8bit_par_lookahead_cutree_aio",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=320,
+        height=192,
+        frames=17,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=8,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "12", "--scenecut", "40", "--async-io", "1", "--gop", "8", "--intra-period", "32", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt532_10bit_par_lookahead_gop16_aio",
+        milestone="m9",
+        profile="0x32",
+        bit_depth=10,
+        width=256,
+        height=192,
+        frames=17,
+        qp=28,
+        pattern="moving",
+        gop_mode="rab",
+        intra_period=32,
+        gop_size=16,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "fast", "--crf", "28", "--cutree", "1", "--lookahead", "8", "--async-io", "1", "--gop", "16", "--intra-period", "32", "--threads", "4"],
+    ),
+    TestCase(
+        name="opt532_8bit_ultrafast_aio_640x384",
+        milestone="m9",
+        profile="0x30",
+        bit_depth=8,
+        width=640,
+        height=384,
+        frames=16,
+        qp=28,
+        pattern="moving",
+        gop_mode="ldp",
+        intra_period=32,
+        gop_size=1,
+        dbf=None,
+        omit_legacy_defaults=True,
+        extra_args=["--preset", "ultrafast", "--async-io", "1", "--intra-period", "32", "--gop", "1", "--threads", "4"],
+    ),
 ]
 
 
@@ -2149,6 +2503,49 @@ def run_case(
     _generate_case_yuv(in_yuv, tc.width, tc.height, tc.frames, tc.bit_depth, tc.pattern)
 
     enc_cmd = build_encoder_cmd(enc_bin, tc, in_yuv, out_bs, rec_yuv, help_text, global_extra)
+    if tc.pass1_extra_args is not None:
+        stats_file = case_dir / "2pass.log"
+        if stats_file.exists():
+            stats_file.unlink()
+        p1_bs = case_dir / "pass1.avs3"
+        p1_rec = case_dir / "pass1_recon.yuv"
+        p1_cmd = [
+            str(enc_bin),
+            "-i", str(in_yuv),
+            "-o", str(p1_bs),
+            "-r", str(p1_rec),
+            "-w", str(tc.width),
+            "-h", str(tc.height),
+            "-d", str(tc.bit_depth),
+            "-f", str(tc.frames),
+            "--qp", str(tc.qp),
+        ]
+        if "--profile" in help_text:
+            p1_cmd.extend(["--profile", tc.profile])
+        p1_cmd.extend(tc.pass1_extra_args)
+        p1_cmd.extend(["--pass", "1", "--stats", str(stats_file)])
+        p1_cmd.extend(global_extra)
+        try:
+            p1_proc = subprocess.run(p1_cmd, capture_output=True, text=True, timeout=timeout, env=_mingw_env())
+        except subprocess.TimeoutExpired:
+            return {
+                "case": tc.name,
+                "tc": dataclasses.asdict(tc),
+                "passed": False,
+                "fail_reasons": [f"Pass 1 timed out after {timeout}s"],
+                "enc_cmd": p1_cmd,
+            }
+        if p1_proc.returncode != 0 or not stats_file.is_file() or stats_file.stat().st_size == 0:
+            return {
+                "case": tc.name,
+                "tc": dataclasses.asdict(tc),
+                "passed": False,
+                "fail_reasons": [f"Pass 1 failed (rc={p1_proc.returncode}, stats_ok={stats_file.is_file() and stats_file.stat().st_size > 0})"],
+                "enc_cmd": p1_cmd,
+                "enc_stderr": (p1_proc.stderr or "")[-2000:],
+            }
+        enc_cmd.extend(["--pass", "2", "--stats", str(stats_file)])
+
     t0 = time.perf_counter()
     try:
         enc_proc = subprocess.run(enc_cmd, capture_output=True, text=True, timeout=timeout, env=_mingw_env())
@@ -2473,6 +2870,221 @@ def run_m4_equivalence_checks(enc_bin: Path, work_root: Path, timeout: int) -> L
         ["--preset", "fast", "--gop", "16", "--scenecut", "40", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--threads", "1", "--simd", "1"],
         ["--preset", "fast", "--gop", "16", "--scenecut", "40", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--threads", "1", "--simd", "0"],
     ))
+    checks.append(_run_pair(
+        "simd1_vs_simd0_opt522_vaq3_psy", 256, 128, 9, 8, "moving",
+        ["--preset", "slow", "--aq-mode", "3", "--psy-rd", "1.2", "--psy-rdoq", "1.0", "--wq", "1", "--gop", "8", "--intra-period", "32", "--threads", "1", "--simd", "1"],
+        ["--preset", "slow", "--aq-mode", "3", "--psy-rd", "1.2", "--psy-rdoq", "1.0", "--wq", "1", "--gop", "8", "--intra-period", "32", "--threads", "1", "--simd", "0"],
+    ))
+    checks.append(_run_pair(
+        "mt1_vs_mt8_opt522_vaq3_psy_fpp", 256, 128, 9, 8, "moving",
+        ["--preset", "medium", "--aq-mode", "3", "--psy-rd", "1.0", "--psy-rdoq", "0.8", "--gop", "8", "--intra-period", "32", "--patch-cols", "1", "--patch-rows", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "medium", "--aq-mode", "3", "--psy-rd", "1.0", "--psy-rdoq", "0.8", "--gop", "8", "--intra-period", "32", "--patch-cols", "1", "--patch-rows", "1", "--threads", "8", "--simd", "1"],
+    ))
+
+    def _run_2pass_pair(name: str, w: int, h: int, f: int, bd: int, pat: str, args_a: List[str], args_b: List[str]) -> Dict[str, Any]:
+        in_yuv = eq_dir / f"{name}_in.yuv"
+        _generate_case_yuv(in_yuv, w, h, f, bd, pat)
+        res = []
+        for tag, args in (("a", args_a), ("b", args_b)):
+            st = eq_dir / f"{name}_{tag}.log"
+            bs1, rec1 = eq_dir / f"{name}_{tag}_p1.avs3", eq_dir / f"{name}_{tag}_p1.yuv"
+            bs2, rec2 = eq_dir / f"{name}_{tag}_p2.avs3", eq_dir / f"{name}_{tag}_p2.yuv"
+            for p in (st, bs1, rec1, bs2, rec2):
+                if p.exists():
+                    p.unlink()
+            base = ["-i", str(in_yuv), "-w", str(w), "-h", str(h), "-d", str(bd), "-f", str(f), "--qp", "28"]
+            p1 = subprocess.run([str(enc_bin)] + base + ["-o", str(bs1), "-r", str(rec1)] + args + ["--pass", "1", "--stats", str(st)],
+                                env=_toolchain_env(), capture_output=True, text=True, timeout=timeout)
+            p2 = subprocess.run([str(enc_bin)] + base + ["-o", str(bs2), "-r", str(rec2)] + args + ["--pass", "2", "--stats", str(st)],
+                                env=_toolchain_env(), capture_output=True, text=True, timeout=timeout)
+            res.append((p1.returncode, p2.returncode, st, bs2, rec2))
+        a, b = res
+        ok = (
+            a[0] == 0 and a[1] == 0 and b[0] == 0 and b[1] == 0
+            and a[2].is_file() and b[2].is_file() and a[2].read_bytes() == b[2].read_bytes()
+            and a[3].is_file() and b[3].is_file() and a[3].read_bytes() == b[3].read_bytes()
+            and a[4].is_file() and b[4].is_file() and a[4].read_bytes() == b[4].read_bytes()
+        )
+        detail = "EXACT (0B diff stats + bitstream + recon)" if ok else (
+            f"rc=(a:{a[0]}/{a[1]}, b:{b[0]}/{b[1]}), "
+            f"stats_eq={a[2].exists() and b[2].exists() and a[2].read_bytes()==b[2].read_bytes()}, "
+            f"bs_eq={a[3].exists() and b[3].exists() and a[3].read_bytes()==b[3].read_bytes()}, "
+            f"rec_eq={a[4].exists() and b[4].exists() and a[4].read_bytes()==b[4].read_bytes()}"
+        )
+        return {"name": name, "passed": ok, "detail": detail}
+
+    checks.append(_run_2pass_pair(
+        "simd1_vs_simd0_opt523_2pass_chroma", 256, 128, 9, 8, "moving",
+        ["--preset", "medium", "--bitrate", "350", "--chroma-qp-adapt", "1", "--gop", "4", "--intra-period", "32", "--threads", "1", "--simd", "1"],
+        ["--preset", "medium", "--bitrate", "350", "--chroma-qp-adapt", "1", "--gop", "4", "--intra-period", "32", "--threads", "1", "--simd", "0"],
+    ))
+    checks.append(_run_2pass_pair(
+        "mt1_vs_mt4_opt523_2pass_chroma", 256, 128, 9, 8, "moving",
+        ["--preset", "fast", "--bitrate", "350", "--chroma-qp-adapt", "1", "--gop", "8", "--intra-period", "32", "--patch-cols", "2", "--patch-rows", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "fast", "--bitrate", "350", "--chroma-qp-adapt", "1", "--gop", "8", "--intra-period", "32", "--patch-cols", "2", "--patch-rows", "1", "--threads", "4", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "simd1_vs_simd0_opt524_ealf_hist_lowbr", 256, 128, 9, 8, "moving",
+        ["--preset", "slow", "--qp", "38", "--ealf", "1", "--esao", "1", "--ccsao", "1", "--chroma-qp-adapt", "1", "--gop", "8", "--intra-period", "32", "--threads", "1", "--simd", "1"],
+        ["--preset", "slow", "--qp", "38", "--ealf", "1", "--esao", "1", "--ccsao", "1", "--chroma-qp-adapt", "1", "--gop", "8", "--intra-period", "32", "--threads", "1", "--simd", "0"],
+    ))
+    checks.append(_run_pair(
+        "mt1_vs_mt8_opt524_ealf_hist_fpp", 256, 128, 9, 8, "moving",
+        ["--preset", "slow", "--qp", "38", "--ealf", "1", "--esao", "1", "--ccsao", "1", "--chroma-qp-adapt", "1", "--gop", "8", "--intra-period", "32", "--patch-cols", "1", "--patch-rows", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "slow", "--qp", "38", "--ealf", "1", "--esao", "1", "--ccsao", "1", "--chroma-qp-adapt", "1", "--gop", "8", "--intra-period", "32", "--patch-cols", "1", "--patch-rows", "1", "--threads", "8", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "mt1_vs_mt8_opt531_ldp_rowmt_1x1", 256, 256, 8, 8, "moving",
+        ["--preset", "medium", "--lcu", "64", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--esao", "1", "--ccsao", "1", "--alf", "1", "--intra-period", "32", "--gop", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "medium", "--lcu", "64", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--esao", "1", "--ccsao", "1", "--alf", "1", "--intra-period", "32", "--gop", "1", "--threads", "8", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "mt1_vs_mt8_opt531_ai_framemt_1x1", 256, 192, 10, 8, "moving",
+        ["--preset", "fast", "--frame-threads", "1", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--esao", "1", "--alf", "1", "--intra-period", "1", "--gop", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "fast", "--frame-threads", "1", "--row-mt", "1", "--patch-cols", "1", "--patch-rows", "1", "--esao", "1", "--alf", "1", "--intra-period", "1", "--gop", "1", "--threads", "8", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "simd1_vs_simd0_opt531_rowmt_framemt", 256, 256, 8, 8, "moving",
+        ["--preset", "medium", "--lcu", "64", "--row-mt", "1", "--frame-threads", "1", "--patch-cols", "1", "--patch-rows", "1", "--gop", "4", "--intra-period", "32", "--threads", "4", "--simd", "1"],
+        ["--preset", "medium", "--lcu", "64", "--row-mt", "1", "--frame-threads", "1", "--patch-cols", "1", "--patch-rows", "1", "--gop", "4", "--intra-period", "32", "--threads", "4", "--simd", "0"],
+    ))
+    checks.append(_run_pair(
+        "aio1_vs_aio0_opt532_rab_md5", 320, 192, 17, 8, "moving",
+        ["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--gop", "8", "--intra-period", "32", "--threads", "4", "--async-io", "1"],
+        ["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--gop", "8", "--intra-period", "32", "--threads", "4", "--async-io", "0"],
+    ))
+    checks.append(_run_pair(
+        "mt1_vs_mt8_opt532_par_lookahead_cutree", 320, 192, 17, 8, "moving",
+        ["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "12", "--scenecut", "40", "--gop", "8", "--intra-period", "32", "--patch-cols", "1", "--patch-rows", "1", "--threads", "1", "--simd", "1"],
+        ["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "12", "--scenecut", "40", "--gop", "8", "--intra-period", "32", "--patch-cols", "1", "--patch-rows", "1", "--threads", "8", "--simd", "1"],
+    ))
+    checks.append(_run_pair(
+        "simd1_vs_simd0_opt532_par_lookahead_aio", 320, 192, 17, 8, "moving",
+        ["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--async-io", "1", "--gop", "8", "--intra-period", "32", "--threads", "4", "--simd", "1"],
+        ["--preset", "fast", "--crf", "26", "--cutree", "1", "--lookahead", "8", "--async-io", "1", "--gop", "8", "--intra-period", "32", "--threads", "4", "--simd", "0"],
+    ))
+    return checks
+
+
+def _write_y4m_from_yuv(yuv_path: Path, y4m_path: Path, w: int, h: int, frames: int, bd: int, fps_tag: str = "30:1") -> None:
+    cs = "420p10" if bd == 10 else "420"
+    bps = 2 if bd > 8 else 1
+    frame_sz = (w * h + (w // 2) * (h // 2) * 2) * bps
+    raw = yuv_path.read_bytes()
+    with open(y4m_path, "wb") as fp:
+        fp.write(f"YUV4MPEG2 W{w} H{h} F{fps_tag} Ip A1:1 C{cs} XTEST=1\n".encode("ascii"))
+        for i in range(frames):
+            fp.write(b"FRAME XMETA=1\n")
+            fp.write(raw[i * frame_sz : (i + 1) * frame_sz])
+
+
+def run_opt541_checks(enc_bin: Path, work_root: Path, timeout: int) -> List[Dict[str, Any]]:
+    """
+    Verify 5.4.1 Pipe I/O (-i - / -o -) & native YUV4MPEG2 (.y4m) strict conformance + 0B determinism:
+      1. opt541_8bit_y4m_auto_file: no -w/-h/-d/--fps, HPM 0/0, 0B recon==dec, 0B == raw .yuv encode
+      2. opt541_10bit_y4m_auto_file: C420p10 no -w/-h/-d/--fps/--profile, auto 0x32, HPM 0/0, 0B recon==dec
+      3. opt541_pipe_y4m_stdin_stdout: -i - -o - with --verbose --md5 1 (--async-io 1 & 0), 0B == file mode
+      4. opt541_pipe_raw_yuv_zl_stdout: raw YUV stdin -> stdout with zl-ultrafast, HPM 0/0, 0B == file mode
+    """
+    d = work_root / "_opt541"
+    d.mkdir(parents=True, exist_ok=True)
+    checks: List[Dict[str, Any]] = []
+
+    def _validate_strict(bs_path: Path, dec_yuv: Path, rep_json: Path, rec_yuv: Optional[Path], w: int, h: int, bd: int, f: int) -> tuple[bool, str]:
+        for p in (dec_yuv, rep_json):
+            if p.exists():
+                p.unlink()
+        vp = subprocess.run(
+            [sys.executable, str(VALIDATOR_PY), str(bs_path), "-o", str(dec_yuv), "--json", str(rep_json)],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        rep = json.loads(rep_json.read_text(encoding="utf-8")) if rep_json.is_file() else {}
+        ew = (rep.get("error_count", -1), rep.get("warning_count", -1))
+        ok = (vp.returncode == 0 and rep.get("verdict") == "PASS" and ew == (0, 0))
+        if ok and rec_yuv is not None:
+            cmp = compare_yuv_exact(rec_yuv, dec_yuv, w, h, bd, expected_frames=f)
+            ok = bool(cmp.get("exact"))
+            if not ok:
+                return False, f"recon!=dec ({cmp.get('diff_bytes', '?')}B)"
+        return ok, f"E={ew[0]}/W={ew[1]}, {bs_path.stat().st_size}B"
+
+    # 1. 8-bit .y4m auto file vs raw .yuv
+    w, h, f = 256, 128, 5
+    raw8 = d / "in8.yuv"
+    y4m8 = d / "in8.y4m"
+    generate_yuv(raw8, w, h, f, 8, "moving")
+    _write_y4m_from_yuv(raw8, y4m8, w, h, f, 8, "30:1")
+    bs_raw8, rec_raw8 = d / "raw8.avs3", d / "raw8.yuv"
+    bs_y4m8, rec_y4m8 = d / "y4m8.avs3", d / "y4m8.yuv"
+    p_raw8 = subprocess.run(
+        [str(enc_bin), "-i", str(raw8), "-o", str(bs_raw8), "-r", str(rec_raw8), "-w", str(w), "-h", str(h), "-d", "8", "-f", str(f), "--fps", "30", "--qp", "28", "--preset", "fast", "--gop", "4", "--threads", "2"],
+        env=_toolchain_env(), capture_output=True, text=True, timeout=timeout,
+    )
+    p_y4m8 = subprocess.run(
+        [str(enc_bin), "-i", str(y4m8), "-o", str(bs_y4m8), "-r", str(rec_y4m8), "--qp", "28", "--preset", "fast", "--gop", "4", "--threads", "2"],
+        env=_toolchain_env(), capture_output=True, text=True, timeout=timeout,
+    )
+    ok_v, msg_v = _validate_strict(bs_y4m8, d / "y4m8_dec.yuv", d / "y4m8_rep.json", rec_y4m8, w, h, 8, f)
+    eq8 = (p_raw8.returncode == 0 and p_y4m8.returncode == 0 and bs_raw8.read_bytes() == bs_y4m8.read_bytes() and rec_raw8.read_bytes() == rec_y4m8.read_bytes())
+    checks.append({"name": "opt541_8bit_y4m_auto_file", "passed": ok_v and eq8, "detail": f"{msg_v}, raw_eq={eq8}"})
+
+    # 2. 10-bit C420p10 .y4m auto file (auto 0x32 High 10)
+    raw10 = d / "in10.yuv"
+    y4m10 = d / "in10.y4m"
+    generate_yuv(raw10, w, h, f, 10, "moving")
+    _write_y4m_from_yuv(raw10, y4m10, w, h, f, 10, "30000:1001")
+    bs_y4m10, rec_y4m10 = d / "y4m10.avs3", d / "y4m10.yuv"
+    p_y4m10 = subprocess.run(
+        [str(enc_bin), "-i", str(y4m10), "-o", str(bs_y4m10), "-r", str(rec_y4m10), "--qp", "28", "--preset", "fast", "--gop", "4", "--threads", "2", "-v"],
+        env=_toolchain_env(), capture_output=True, text=True, timeout=timeout,
+    )
+    ok10_v, msg10_v = _validate_strict(bs_y4m10, d / "y4m10_dec.yuv", d / "y4m10_rep.json", rec_y4m10, w, h, 10, f)
+    prof_ok = "profile=0x32" in (p_y4m10.stdout + p_y4m10.stderr)
+    checks.append({"name": "opt541_10bit_y4m_auto_file", "passed": p_y4m10.returncode == 0 and ok10_v and prof_ok, "detail": f"{msg10_v}, auto_0x32={prof_ok}"})
+
+    # 3. Pipe Y4M stdin -> stdout (--async-io 1 & 0, --verbose --md5 1)
+    y4m8_bytes = y4m8.read_bytes()
+    bs_y4m8_md5 = d / "y4m8_md5.avs3"
+    subprocess.run(
+        [str(enc_bin), "-i", str(y4m8), "-o", str(bs_y4m8_md5), "--qp", "28", "--preset", "fast", "--gop", "4", "--threads", "2", "--md5", "1"],
+        env=_toolchain_env(), capture_output=True, text=True, timeout=timeout, check=True,
+    )
+    y4m8_md5_ref = bs_y4m8_md5.read_bytes()
+    pipe_ok = True
+    pipe_msgs = []
+    for aio in ("1", "0"):
+        pp = subprocess.run(
+            [str(enc_bin), "-i", "-", "-o", "-", "--qp", "28", "--preset", "fast", "--gop", "4", "--threads", "2", "--async-io", aio, "--verbose", "--md5", "1"],
+            input=y4m8_bytes, env=_toolchain_env(), capture_output=True, timeout=timeout,
+        )
+        pbs = d / f"pipe_y4m_aio{aio}.avs3"
+        pbs.write_bytes(pp.stdout)
+        # Verify stdout starts with AVS3 start code 00 00 01 B0 (0 text contamination) and matches file mode 0B
+        clean_hdr = pp.stdout[:4] == b"\x00\x00\x01\xb0"
+        eq_file = (pp.stdout == y4m8_md5_ref)
+        ok_pv, msg_pv = _validate_strict(pbs, d / f"pipe_y4m_aio{aio}_dec.yuv", d / f"pipe_y4m_aio{aio}_rep.json", None, w, h, 8, f)
+        ok_a = (pp.returncode == 0 and clean_hdr and eq_file and ok_pv)
+        pipe_ok = pipe_ok and ok_a
+        pipe_msgs.append(f"aio={aio}:clean={clean_hdr},eq={eq_file},{msg_pv}")
+    checks.append({"name": "opt541_pipe_y4m_stdin_stdout", "passed": pipe_ok, "detail": "; ".join(pipe_msgs)})
+
+    # 4. Pipe raw YUV stdin -> stdout zerolatency
+    raw8_bytes = raw8.read_bytes()
+    bs_zl_file = d / "zl_file.avs3"
+    pf = subprocess.run(
+        [str(enc_bin), "-i", str(raw8), "-o", str(bs_zl_file), "-w", str(w), "-h", str(h), "-d", "8", "-f", str(f), "--qp", "28", "--preset", "zl-ultrafast", "--threads", "2"],
+        env=_toolchain_env(), capture_output=True, timeout=timeout,
+    )
+    pz = subprocess.run(
+        [str(enc_bin), "-i", "-", "-o", "-", "-w", str(w), "-h", str(h), "-d", "8", "-f", str(f), "--qp", "28", "--preset", "zl-ultrafast", "--threads", "2", "--verbose"],
+        input=raw8_bytes, env=_toolchain_env(), capture_output=True, timeout=timeout,
+    )
+    pbs_zl = d / "pipe_zl.avs3"
+    pbs_zl.write_bytes(pz.stdout)
+    ok_zv, msg_zv = _validate_strict(pbs_zl, d / "pipe_zl_dec.yuv", d / "pipe_zl_rep.json", None, w, h, 8, f)
+    eq_zl = (pf.returncode == 0 and pz.returncode == 0 and pz.stdout == bs_zl_file.read_bytes())
+    checks.append({"name": "opt541_pipe_raw_yuv_zl_stdout", "passed": ok_zv and eq_zl, "detail": f"{msg_zv}, file_eq={eq_zl}"})
+
     return checks
 
 
@@ -2607,6 +3219,16 @@ def main() -> int:
         eq_checks = run_m4_equivalence_checks(enc_bin, work_root, args.timeout)
         print("=== M4/M5/M6/M7/M8/M9 DETERMINISM & BIT-EXACT EQUIVALENCE CHECKS ===")
         for ec in eq_checks:
+            st = "PASS" if ec["passed"] else "FAIL"
+            print(f"  [{st}] {ec['name']}: {ec['detail']}")
+            if not ec["passed"]:
+                eq_failed += 1
+        print()
+
+    if args.milestone in ("m9", "all") and not args.case:
+        p541_checks = run_opt541_checks(enc_bin, work_root, args.timeout)
+        print("=== 5.4.1 PIPE I/O & YUV4MPEG2 (.y4m) CHECKS ===")
+        for ec in p541_checks:
             st = "PASS" if ec["passed"] else "FAIL"
             print(f"  [{st}] {ec['name']}: {ec['detail']}")
             if not ec["passed"]:

@@ -1,4 +1,4 @@
-# AVS3 High Profile Clean-Room Video Encoder (v0.2.1 — Rust + AVX2/VNNI + ASM)
+# AVS3 High Profile Clean-Room Video Encoder (v0.2.2 — Rust + AVX2/VNNI + ASM)
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Progress & Roadmap](docs/ROADMAP.md)
 
@@ -27,6 +27,14 @@ A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) 
   - **5.1.2 ME & Subpel Kernels (0B Exact, E2E `1.19x` vs `5.1.1`)**: 5 new <=256-bit `DspTable` kernels (`sad_x4_u8`, `sad_x4_u16`, fused `bi_pred_sad_u8`, fused `bi_pred_sad_u16`, non-destructive `avg_pel_u16`) + `bi_pred_avg` `w >= 4` SSE4.1 path; lazy DPB-reusable exact 8-tap frame-level Hpel cache (`hpel_y[0..3]` + 8-bit `hpel_u8[0..3]`, `hpel_margin = 56`, skipping AI/leaf B-frames); 4-way batched Coarse4/Diamond/Hpel ME; 12-phase `QPEL_MIDPOINT` fused Qpel ME; zero-copy `mem::swap` bi/SMVD refinement.
   - **5.1.3 Intra RMD Pruning & Quant/RDOQ SIMD (`256_ai_slow` `1.46x`, `320_rab_slow` `1.15x`, Full E2E `<4m` / `1.39x` vs M9)**: 256-bit 4-block AVX2 Hadamard SATD (`hadamard_4x4_quad_avx2`) + SSE4.1 4x4 tail; 4-wide single-YMM `quant_block`/`dequant_block`; AVX2/SSE4.1 `rdoq_find_cand_sr_xy` (safe for `i32::MIN`) + integer fast-skip & OR-fold `recompute_sr`; zero-mutation read-only `IntraLumaModeCostCache` (0B exact); true-angle monotonic 62-mode `EIPM_ANG_ORDER` two-stage coarse-to-fine RMD on `medium`/`slow`/`veryslow` (`ultrafast..fast` and `placebo` remain 0B exact).
   - **5.2.1 Scenecut, Dynamic Mini-GOP & GOP-16 B-Pyramid**: Level-order GOP-16 B-Pyramid (`sqh.output_reorder_delay = 8` when `max_dpb_size >= 11`, tight-DPB `ORD16_SM` fallback `<= 4`) unlocking **`2 -> 4 -> 8`-way lossless FPP** (pure `1x1` single-patch: `1T -> 4T` **`2.35x`**, `1T -> 8T` **`3.04x`**, 0B exact; **`-9.58%`** bytes vs GOP-4); zero-alloc `HalfResAnalyzer` + deterministic `eval_scenecut` + Cutree cross-scene barrier + RA-B/LD-P dynamic Mini-GOP close & Closed-GOP I-frame insertion (multi-scene A/B: RA-B GOP-16 **`-46.4%` bits / `+12.46 dB` / `1.72x` faster**; LD-P **`-47.2%` bits / `+10.54 dB` / `1.37x` faster**).
+- **v0.2.2 Feature, Quality, Multi-Core & I/O Highlights (`5.2.2`–`5.4.1`)**:
+  - **5.2.2 Spatial Variance AQ + Psy-RD / Psy-RDOQ**: Frame-level deterministic pure-`u64` `16x16` `vaq_qp_map` (`--aq-mode 0..3`, `--aq-strength 0.0..3.0`, AVS3 8-QP/octave calibrated), `orig_ac_prefix` 2D integral image, energy-preserving Psy-RD (`--psy-rd`) & Psy-RDOQ (`--psy-rdoq`, `quant_block_rdoq_[wq_]psy`), `--tune psnr|zl-psnr`, plus 2 new <=256-bit `DspTable` kernels (`ac_energy_u16`, `ac_energy_4x4_map`).
+  - **5.2.3 2-Pass VBR / ABR & Adaptive Chroma QP**: Deterministic DOI-order stats export/import (`--pass 1|2`, `--stats`, `--qcomp`), `TwoPassPlan::solve` (log-space bisection + leaky-bucket VBV/BBV clamping & cross-preset closed-loop convergence), saturation-adaptive per-picture chroma QP (`--chroma-qp-offset`, `--chroma-qp-adapt`), and Lagrange-consistent `2^((QP_Y - QP_C)/4)` chroma SSE weighting.
+  - **5.2.4 Loop Filter Solver Quality**: `O(K*M^2)` exact contiguous-interval DP `ALF`/`EALF` class merging (`solve_alf_luma_order_dp`), 3-pass coordinate descent + Exp-Golomb polish, FPP-safe per-temporal-layer `AlfHistory` (zero cross-layer eviction, mathematically 0B `1T == NT` across arbitrary GOPs), and unified chroma lambda `2^((qp_c - qp_y)/4)` across `ALF`/`ESAO`/`CCSAO`.
+  - **5.3.1 Lossless Single-Patch `Row-MT` & All-Intra `Frame-MT`**: Zero-`unsafe` LCU-row wavefront parallelism inside single patches (`--row-mt`, `AtomicUsize`+`Condvar` IBC-aware dependency span + `CompactLcuExport`) and lossless All-Intra frame-parallel waves (`--frame-threads`, up to `eff_threads.min(8)` frames; RA-B FPP gated on `--frame-threads`).
+  - **5.3.2 Parallel Lookahead & Pure-Safe Async I/O**: Reused `Arc<Vec<u8>>` half-res planes + row-parallel 2x2 downsampling/coarse-ME (`simd::sad_x4_u8`) + `LookaheadQueue` `pic_pool` reuse; pure-safe (`#![forbid(unsafe_code)]`) `AsyncReader` (4-frame `Avs3Pic` recycle prefetch) & `AsyncWriter` (8-slot recycled `Vec<u8>` bitstream/recon writer, `--async-io`, forced `0` on zerolatency/`flush_per_frame`).
+  - **5.3.3 SCU Hot/Cold SoA Split**: Replaced 17 scattered per-4x4 SCU heap `Vec`s (`35 B/SCU`) with 16-byte aligned `ScuHot` + warm `scu_cu_id` (`4 B/SCU`) + lazy cold `scu_bv` / `scu_affine_pos` (`0 B` when unused -> **`20 B/SCU`, `-42.9%` footprint** on normal video); `O(1)` `ScuHot::cu_h()`/`cu_w()` lookup in `cabac_syntax.rs`; single-pass `scu_hot.fill(...)` commit; Row-MT/Patch-MT per-row SCU copies cut by **`88%`**.
+  - **5.4.1 Pipe I/O (`-i -` / `-o -`) & Native `YUV4MPEG2 (.y4m)` Parser**: Pipe-safe 10B prefix auto-detection (`--y4m <0|1>`, handles fragmented 1–2B reads), progressive `Ip` `C420`/`420jpeg`/`420mpeg2`/`420paldv` (8-bit) & `C420p10` (10-bit -> auto `0x32` High 10), auto width/height/bit_depth/Table 48 fractional fps (`24000/1001..300/1`), strict `stdout` cleanliness (all logs/verbose/MD5/summary routed to `stderr` when `-o -`), compatible with `--async-io 1|0` and zerolatency streaming.
 - **Rate Control, Lookahead CRF/Cutree, & Zerolatency Streaming**:
   - Lookahead **CRF** (`--crf`, optional VBV cap via `--vbv-maxrate`/`--vbv-bufsize`) and backward temporal propagation **Cutree** adaptive QP (`--cutree`, `--lookahead 0..40`) for LD-P & RA-B
   - Frame + LCU-row CBR & leaky-bucket BBV/VBV rate control (`--bitrate`, `--vbv-maxrate`, `--vbv-bufsize`) with **Appendix C Eq. (C.2) Method 1** 90 kHz `bbv_delay` (`--bbv-delay 1`) and deterministic underflow re-encode guard
@@ -53,30 +61,30 @@ A clean-room, from-scratch **AVS3 High Profile** (`0x30` 8-bit & `0x32` 10-bit) 
 
 | Module | Role |
 |---|---|
-| `src/types.rs` | Normative constants, `PredMode` (`Intra`/`Ibc`/`Isc`), `Avs3Cfg` (incl. `scenecut_thresh`, `dynamic_gop`), `WeightQuantPicParam`, `EsaoPicParam`/`CcsaoPicParam`/`AlfPicParam`, `IscPart`, `IscEvsCu`/`IscEvsString`/`IscEvsRowState`, `Avs3Pic` (`AlignedVec<T>` 64-pel `stride_y` / 32-pel `stride_c`, `y_buf_u8`, lazy `hpel_y`/`hpel_u8`, `bv`, `affine_flag`, `bgc_flag`/`bgc_idx`, `isc_cbvp_ok`, `cu_delta_qp_flag`), `CuInfo` (`extend_mvr_flag`, `isc_subtype_flag`), `Dpb` |
-| `src/tables.rs` | Appendix B level limits + BBV-aware selector, Table 48 fps, Table 86 chroma QP, Table 124 `AVS3_ESAO_TABLE_UV`, Table 76/112/114 AWP & Affine, Table 110 DMVR search pos, Tables 118–119 OBMC weights, Appendix D & Sec 9.2.7.2 WQM tables |
-| `src/preset.rs` | Rebalanced dual preset families (`Preset`, `Tune`, `RdoqMode`, `PresetParams` incl. `mtt_max_depth`, `tree_prune_level`, `cu_cache_enable`, `isc_rdo_level`, `emvr_enable`, `weight_quant_enable`, `isc_evs_enable`, M7/M8/M9 tools), `resolve_threads`, `apply_preset_to_cfg` |
+| `src/types.rs` | Normative constants, `PredMode`, `Avs3Cfg` (incl. `scenecut_thresh`, `dynamic_gop`, `aq_*`, `psy_*`, `pass`/`qcomp`/`chroma_qp_adapt`, `row_mt`, `frame_threads`, `async_io`), `ScuHot` (16B aligned hot/cold SoA split + lazy `scu_bv`/`scu_affine_pos`), `Avs3Pic` (`AlignedVec<T>`, lazy `hpel_y`/`hpel_u8`), `WeightQuantPicParam`, `Esao`/`Ccsao`/`AlfPicParam`, `IscPart`/`IscEvsCu`, `CuInfo`, `Dpb` |
+| `src/tables.rs` | Appendix B level limits + BBV-aware selector, Table 48 fps (`fps_ratio_to_frame_rate_code`), Table 86 chroma QP, Table 124 `AVS3_ESAO_TABLE_UV`, Table 76/112/114 AWP & Affine, Table 110 DMVR search pos, Tables 118–119 OBMC weights, Appendix D & Sec 9.2.7.2 WQM tables |
+| `src/preset.rs` | Rebalanced dual preset families (`Preset`, `Tune` incl. `Psnr`/`ZerolatencyPsnr`, `RdoqMode`, `PresetParams` incl. `mtt_max_depth`, `tree_prune_level`, `cu_cache_enable`, `default_aq_*`/`psy_*`/`chroma_qp_adapt`/`row_mt`/`frame_threads`/`async_io`, M7–M9 tools), `resolve_threads`, `apply_preset_to_cfg` |
 | `src/bitstream.rs` | Bit-level writer, Exp-Golomb `ue(v)`/`se(v)`, normative Appendix A (`'10'` stuffing) anti-emulation |
 | `src/hls.rs` | SQH (`0xB0`, incl. Table 16 WQM & `emvr_enable_flag`), I/Inter-PicHdr (`0xB3`/`0xB6` incl. Table 29/30 WQM, Table 37 ALF/EALF, Table 38 ESAO, Table 39 CCSAO, OBMC, ISC OS & EVS/UBVS flags), PatchHdr (`0x00..0x7F`), `compute_auto_patch_grid`, PatchEnd/SeqEnd/MD5 |
-| `src/simd.rs` | Isolated `#[allow(unsafe_code)]` 3-tier `DspTable` (`Scalar`/`AVX2`/`AVX2+VNNI`), `AlignedVec<T>`, SSE4.2 CRC32C, `sad_x4_{u8,u16}`, fused `bi_pred_sad_{u8,u16}`, `avg_pel_u16`, 4-block SATD, `w>=4` quant/dequant & `rdoq_find_cand_sr_xy`, `vpshufb` ESAO/CCSAO, ALF/EALF, AWP/BGC/OBMC/BIO/DMVR, Affine/inter MC (`w >= 4`), `intra_bilinear`, `pack_u16_to_u8`, and 13 Stage C `global_asm!` transform kernels (`mod stage_c_tr`) |
+| `src/simd.rs` | Isolated `#[allow(unsafe_code)]` 3-tier `DspTable` (`Scalar`/`AVX2`/`AVX2+VNNI`), `AlignedVec<T>`, SSE4.2 CRC32C, `sad_x4_{u8,u16}`, fused `bi_pred_sad_{u8,u16}`, `avg_pel_u16`, 4-block SATD, `ac_energy_{u16,4x4_map}`, `w>=4` quant/dequant & `rdoq_find_cand_sr_xy`, `vpshufb` ESAO/CCSAO, ALF/EALF, AWP/BGC/OBMC/BIO/DMVR, Affine/inter MC (`w >= 4`), `intra_bilinear`, `pack_u16_to_u8`, and 13 Stage C `global_asm!` transform kernels (`mod stage_c_tr`) |
 | `src/maec.rs` | Dual-window MAEC arithmetic coder, compact 4B `MaecCtx(u32)` (440 Table 60 contexts incl. `CTX_EXTEND_MVR = 115` & `CTX_ISC_* 418..427`, `MaecRdoState` `-33.2%`), branchless `maec_rdo_bin_step`, `#[cold]` real coders, zero-alloc nested RDO undo trail (`push_undo_range`), and batch `fill_ctx_pair_costs_q8` |
 | `src/srcc.rs` | Scan Region-based Coefficient Coding (`SRCC`, Table 36), `OnceLock` diagonal scan LUT (`get_scan_order_yx`), 32B `POPCNT5_CAP3` LUT, OR-fold `find_scan_region_xy`, DC-only fast path, `const MODE` direct-RDO kernels, 5-bit rolling bitmasks, `SrccRegionThresholds`, and RDOQ cost helpers |
 | `src/cabac_syntax.rs` | QT/BT/EQT tree (`Table 34`), implicit splits, `CHROMA_NOT_SPLIT`, Intra/Inter/IBC/ISC-OS/ISC-EVS-UBVS CU syntax (`Tables 35, 40, 41 & 42`), `IntraLumaModeCostCache`, batched `encode_egk_ep`/`encode_tu_ep`, AMVR, EMVR, UMVE, SMVD, BGC, AWP, Affine, LCU ESAO/CCSAO/ALF flags |
 | `src/intra_pred.rs` | 66-mode `EIPM`, `MIPF` 4-tap interpolation (Tables 101–102), MPM derivation, Chroma DM/DC/Hor/Ver/Bi/TSCPM (AVX2 `intra_bilinear`) |
 | `src/transform.rs` | Bit-exact forward & inverse integer DCT-II (`4..64`), DST-VII (`4..32`), and DCT-VIII (`4..16`), routed to Stage C zero-transpose `global_asm!` |
-| `src/quant.rs` | Normative Table 100 & Sec 9.6.2 WQM dequantization (`>=32` zero-out), dead-zone quantization (`quant_block_wq`), SRCC-coupled `quant_block_rdoq` / `quant_block_rdoq_wq` with `fill_ctx_pair_costs_q8` & `set_nz_mask` bit-scan |
+| `src/quant.rs` | Normative Table 100 & Sec 9.6.2 WQM dequantization (`>=32` zero-out), dead-zone quantization (`quant_block_wq`), SRCC-coupled `quant_block_rdoq[_wq][_psy]` with `fill_ctx_pair_costs_q8` & `set_nz_mask` bit-scan |
 | `src/dpb.rs` | Reference Picture List (`RPL0`/`RPL1`) & Decoded Picture Buffer management |
 | `src/mvp.rs` | Spatial MVP, TMVP, `SbTMVP`, `HMVP`, `AMVR`, `EMVR` (`derive_emvr_mvp`, Table 94), Enhanced `UMVE`, `AWP` (Table 99), `Affine` MVP/merge + `MemoryAccess` guard, `BGC` state propagation, and `OBMC` Sec 9.5.7.11 neighbor uni-motion derivation |
 | `src/ibc.rs` | Normative `IBC` (shared 12-entry `IntraHmvpTable`, 7-class `derive_cbvp_all` with ISC neighbor interop, LCU-128 VPDU constraints, `{32, 32}` chroma filter, `sad_u8` `ibc_search_cu`) |
 | `src/isc.rs` | Safe normative `ISC / SP` engine: Ordinary String (`OS`) & `EVS/UBVS` (`isc_evs_on_lcu_start`, `isc_evs_update_row_state`, `isc_evs_validate_cu`, `isc_evs_ubvs_predict_cu`, `isc_evs_ubvs_search_cu`), `TravScan`, `NoOverlapStrLen`, `EvsDpb`/VPDU/budget legality, CRC32C/AVX2 hash matching |
 | `src/inter_mc.rs` | Zero-alloc `MeScratch` SIMD MC/ME (`build_pic_hpel_planes`, `sad_x4`, 12-phase `QPEL_MIDPOINT`, zero-copy bi/SMVD), `SMVD`, `OnceLock<AwpWeightLut>` `AWP` (`Tables 115–117`), `Affine` 1/16-pel luma & 1/32-pel chroma MC, `BGC` refinement, `BIO` optical flow, `DMVR` 21-pt refinement, and `OBMC` top/left blending |
 | `src/deblock.rs` | AVS3 In-Loop Deblocking Filter (Section 9.10, standard & improved High Profile `dbf_type=1`, Intra/IBC guard, `ISC` edge skip per Sec 9.10.2, 0B-exact 2-pass parallel DBF) |
-| `src/loop_filter.rs` | Normative `ESAO` (`Sec 9.11.2`, Table 124), `CCSAO` (`Sec 9.11.3`, Tables 125–126), & `ALF`/`EALF` (`Sec 9.12`, 9-tap/16-reg & 15-tap/64-reg Wiener RDO solvers) with parallel `Arc`-backed `*_encode_picture_par` |
-| `src/rc.rs` | CBR + leaky-bucket BBV/VBV (`compute_bbv_delay` Eq. C.2) + Lookahead CRF/VBV rate control (`RateControl`) |
-| `src/encoder.rs` | Zero-`unsafe` persistent `Avs3ThreadPool`, lossless RA-B `FPP` (GOP-4/8/16 `2->4->8`-way), `HalfResAnalyzer` scenecut & dynamic Mini-GOP, `EIPM_ANG_ORDER` two-stage RMD, `LcuSubCuCache`, `PrecomputedIntraLuma`, `SbtBaseCache`, `CommittedCuLog` CABAC-only Stage-3 replay (incl. `IscEvsCu`), two-stage `RdoqMode`, WQM/EMVR/EVS-UBVS RDO, QT/BT/EQT pruning, `LookaheadQueue` Cutree, M7–M9 RDO, PIR |
+| `src/loop_filter.rs` | Normative `ESAO` (`Sec 9.11.2`), `CCSAO` (`Sec 9.11.3`), & `ALF`/`EALF` (`Sec 9.12`) with exact contiguous-interval DP class merging, Golomb polish, per-temporal-layer FPP-safe `AlfHistory`, unified chroma $\lambda_c$, and parallel `Arc`-backed `*_encode_picture_par` |
+| `src/rc.rs` | CBR + leaky-bucket BBV/VBV (`compute_bbv_delay` Eq. C.2) + Lookahead CRF/VBV + 2-Pass VBR/ABR (`Pass1FrameStat`, `TwoPassPlan::solve`, configurable `qcomp`) |
+| `src/encoder.rs` | Zero-`unsafe` persistent `Avs3ThreadPool`, lossless `Row-MT` wavefront (`CompactLcuExport`) + AI `Frame-MT` + RA-B `FPP` (GOP-4/8/16), parallel `HalfResAnalyzer` & `LookaheadQueue` `pic_pool`, VAQ/`orig_ac_prefix`/Psy-RD, saturation-adaptive chroma QP & Lagrange weights, `AlfHistory`, `EIPM_ANG_ORDER`, `LcuSubCuCache`, `CommittedCuLog` CABAC-only Stage-3 replay, two-stage `RdoqMode`, WQM/EMVR/EVS-UBVS RDO, QT/BT/EQT pruning, PIR |
 | `src/md5.rs` | Clean-room RFC 1321 MD5 implementation + coded-plane `u16` picture digest (`0xB2`) |
-| `src/yuv_io.rs` | 8-bit (`uint8`) and 10-bit (`uint16` LE) planar YUV420p I/O, border padding (`y_buf_u8` sync via AVX2 `pack_u16_to_u8`), and PSNR |
-| `src/main.rs` | Pure safe (`#![forbid(unsafe_code)]`) CLI executable (`avs3enc`) with timing/FPS/P99 telemetry and `--verbose` `Config:`/`DSP:` diagnostics |
+| `src/yuv_io.rs` | 8-bit (`uint8`) & 10-bit (`uint16` LE) planar YUV420p I/O, pipe-safe native `YUV4MPEG2 (.y4m)` parser (`Y4mHeader`, `detect_and_open_input`, `y4m_read_{header,frame}`), border padding (`y_buf_u8` sync), and PSNR |
+| `src/main.rs` | Pure safe (`#![forbid(unsafe_code)]`) CLI (`avs3enc`), Pipe I/O (`-i -` / `-o -`, clean `stdout`), `--y4m`, pure-safe `AsyncReader`/`AsyncWriter` prefetch/write pipeline, timing/FPS/P99 telemetry & `--verbose` `Config:`/`DSP:` diagnostics |
 
 Project progress, unpublished local development items, and the post-`5.4` optimization backlog are tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md). Normative clause indexes, verified formulas/tables, cross-tool dependencies, and stage-by-stage verification logs are documented in `docs/spec/` (`SPEC_INDEX.md`, `SPEC_KNOWLEDGE.md`, `DEPENDENCIES.md`, `TODO.md`).
 
@@ -97,6 +105,7 @@ Project progress, unpublished local development items, and the post-`5.4` optimi
 
 Additional internal knobs per preset (`ultrafast..placebo`):
 - `tree_prune_level`: `4, 3, 3, 3, 2, 2, 1, 0`; `cu_cache_enable`: `false, true, true, true, true, true, true, false`
+- `v0.2.2` defaults (`ultrafast..placebo`): `default_aq_mode`: `0, 0, 1, 1, 2, 2, 2, 2` (`cudqp=true` on `veryfast+`); `default_psy_rd`: `0, 0, 0, 0, 0.8, 1.0, 1.0, 1.0`; `default_psy_rdoq`: `0, 0, 0, 0, 0.5, 0.8, 1.0, 1.0`; `default_chroma_qp_adapt`: `false` (`ultrafast..fast`), `true` (`medium..placebo`); `default_row_mt`: `false` (`ultrafast`), `true` (`superfast..placebo`); `default_frame_threads` / `default_async_io`: `true` (Universal), `false` (`zl-*`). `--tune psnr|zl-psnr` and `--tune scc|zl-scc` reset `aq=0, psy=0, cudqp=false, chroma_qp_adapt=false`.
 - `default_lookahead`: `0, 0, 8, 12, 16, 24, 32, 40`; `default_scenecut`: `0, 0, 40, 40, 40, 40, 40, 40` (`0` on all `zl-*`, AI, and PIR); `hierarchical_me`: `false` on `ultrafast..veryfast`, `true` on `fast..placebo`
 - `amvr_max_modes`: `2, 2, 3, 3, 5, 5, 5, 5`; `umve_max_steps`: `2, 2, 3, 4, 5, 5, 8, 8`
 - `ibc_search_range`: `32, 48, 64, 96, 128, 128, 128, 128`; `ibc_rdo_top_k`: `1, 1, 1, 1, 2, 2, 2, 4`
@@ -134,6 +143,16 @@ target\release\avs3enc.exe -i in_720p.yuv -o stream720.avs3 -w 1280 -h 720 --tun
 
 # Lookahead CRF + Cutree AQ (with optional VBV cap) on RA-B / LD-P
 target\release\avs3enc.exe -i in_720p.yuv -o crf720.avs3 -r recon.yuv -w 1280 -h 720 --preset fast --intra-period 32 --gop 4 --crf 26 --cutree 1 --lookahead 8 --vbv-maxrate 2500 --vbv-bufsize 1000
+
+# Native YUV4MPEG2 (.y4m) input (auto-detects W/H/bit-depth/Table 48 fps, C420p10 -> 0x32)
+target\release\avs3enc.exe -i clip_10bit.y4m -o out_10bit.avs3 --preset medium --gop 8 --intra-period 32
+
+# Zero-temp-file Pipe I/O (logs/verbose/MD5 automatically routed to stderr when -o -)
+ffmpeg -i input.mp4 -f yuv4mpegpipe - | target\release\avs3enc.exe -i - -o - --preset fast --gop 8 --crf 26 > out.avs3
+
+# 2-Pass VBR/ABR with VBV/BBV control
+target\release\avs3enc.exe -i in_720p.yuv -o pass1.avs3 -w 1280 -h 720 --preset fast --gop 8 --crf 26 --pass 1 --stats enc.log
+target\release\avs3enc.exe -i in_720p.yuv -o pass2.avs3 -w 1280 -h 720 --preset medium --gop 8 --bitrate 1500 --vbv-maxrate 2500 --vbv-bufsize 1000 --pass 2 --stats enc.log
 ```
 
 Key streaming, rate-control & SCC options:
@@ -153,9 +172,13 @@ Key streaming, rate-control & SCC options:
 - `--intra-refresh <0|1>`: Enables Periodic Intra Refresh (rolling vertical intra LCU column wave + constrained left-region MV search) to eliminate I-frame bitrate spikes.
 - `--repeat-headers <0|1>`: Emits `00 00 01 B0` SQH ahead of every intra picture for mid-stream join/recovery.
 - `--simd <0|1>`: Runtime toggle for AVX2/VNNI/ASM acceleration (`1` by default, `0` forces scalar fallback).
-- `-v, --verbose`: Prints per-frame stats plus `Config:` (incl. `rdoq` mode, `prune`, `mtt`, `cache`, `isc_evs`, `emvr`, `wq`, `sc`, `dgop`) and `DSP:` ISA probe line.
+- `--aq-mode <0..3>`, `--aq-strength <0.0..3.0>`, `--psy-rd <0.0..5.0>`, `--psy-rdoq <0.0..10.0>`: Spatial variance AQ (`0`=off, `1`=VAQ, `2`=Auto-VAQ, `3`=Auto-VAQ+Dark) and energy-preserving Psy-RD/Psy-RDOQ (`--tune psnr|zl-psnr` resets all to `0`).
+- `--pass <0|1|2>`, `--stats <path>`, `--qcomp <0.0..1.0>`, `--chroma-qp-offset <-16..16>`, `--chroma-qp-adapt <0|1>`: 2-pass VBR/ABR rate control (stats file default `avs3_2pass.log`) and chroma QP offset / saturation-adaptive per-frame chroma QP (`--cb-qp-delta`/`--cr-qp-delta` override per plane).
+- `--row-mt <0|1>`, `--frame-threads <0|1>`, `--async-io <0|1>`: Single-patch LCU-row wavefront parallelism (`1` on `superfast+`), lossless frame-level parallelism for AI & RA-B (`1` Universal, `0` ZL), and async input prefetch + output writer threads (`1` Universal, `0` ZL/`flush_per_frame`).
+- `-i <path|->`, `-o <path|->`, `--y4m <0|1>`: Stdin/stdout pipe I/O (`-r -` rejected; `-o -` routes all logs/verbose/MD5/summary to `stderr` for binary-clean `stdout`) and YUV4MPEG2 auto/explicit parser (`W`/`H`/`d`/`fps` auto-detected from Y4M header).
+- `-v, --verbose`: Prints per-frame stats plus `Config:` (incl. `rdoq`, `prune`, `mtt`, `cache`, `isc_evs`, `emvr`, `wq`, `sc`, `dgop`, `aq`, `psy`, `pass`, `qcomp`, `cqp`, `row_mt`, `fthreads`, `aio`) and `DSP:` ISA probe line.
 
-## Build & Verification (`v0.2.1`, M1–M9 + `5.1.1`–`5.2.1`)
+## Build & Verification (`v0.2.2`, M1–M9 + `5.1.1`–`5.4.1`)
 
 Requires Rust stable (`x86_64-pc-windows-gnu` on Windows with MinGW64 `gcc` on `PATH`, or any standard Rust 2021 toolchain).
 
@@ -166,12 +189,24 @@ cargo build --release
 cargo test --release
 ```
 
-Verified **`v0.2.1`** gate (M1–M9 + post-`v0.2` optimizations `5.1.1`, `5.1.2`, `5.1.3`, and `5.2.1`):
-- **Build & Audit**: `0` warnings, `0` external crates, `0` `unsafe` outside `src/simd.rs`; `llvm-objdump` confirms **`ZMM=0`, `EVEX(0x62)=0`, `vpgather=0`, `aadd=0`, `YMM spills=0`**, **`143/143`** VEX `vpdpwssd` across all kernels (incl. all 13 Stage C `global_asm!` symbols).
-- **Unit Tests**: **136/136** passing (`cargo test --release`, incl. 3-tier `Scalar == pure AVX2 == AVX2+VNNI` `global_asm!` transform parity, WQM/RDOQ-WQM, EMVR Table 94 MVP/CABAC, ISC EVS/UBVS state/CABAC/search/Stage-3 replay, `5.1.1` branchless MAEC/SRCC/POPCNT5, `5.1.2` `sad_x4`/fused `bi_pred_sad`/Hpel cache, `5.1.3` 4-block SATD/`rdoq_find_cand_sr_xy`/`IntraLumaModeCostCache`/`EIPM_ANG_ORDER`, and `5.2.1` GOP-16/tight-DPB/scenecut/8-way FPP tests).
-- **End-to-End Strict Conformance (`tests/run_e2e.py --milestone all`)**: **109/109** strict M1–M9 + `5.2.1` cases (`0` errors, `0` warnings, valid `00 00 01 B1` end code, **0B `recon.yuv == dec.yuv`**) + **26/26** 0B `--simd 1 vs 0` & `ST == MT` determinism checks (104-case M1–M9 E2E dropped to **`03:57`** in `5.1.3`, **`1.39x`** faster than M9's `6m9s`; full 109-case M1–M9+`5.2.1` E2E: **`04:36`**).
+Verified **`v0.2.2`** gate (M1–M9 + post-`v0.2` optimizations `5.1.1`–`5.4.1`):
+- **Build & Audit**: `0` warnings, `0` external crates, `0` `unsafe` outside `src/simd.rs` (`#![forbid(unsafe_code)]` on `src/main.rs`); `llvm-objdump` confirms **`ZMM=0`, `EVEX(0x62)=0`, `vpgather=0`, `aadd=0`, `YMM spills=0`**, **`143/143`** VEX `vpdpwssd` across all kernels (incl. all 13 Stage C `global_asm!` symbols).
+- **Unit Tests**: **158/158** passing (`157` lib + `1` bin via `cargo test --release`, adding `5.2.2` `ac_energy` SIMD/VAQ/Psy-RD/RDOQ, `5.2.3` 2-pass stats/VBV/chroma-adapt, `5.2.4` `AlfHistory` per-layer no-eviction & DP merge, `5.3.1` `Row-MT`/AI `Frame-MT`, `5.3.2` parallel `HalfResAnalyzer` & `pack_pic_yuv_bytes`, `5.3.3` `ScuHot` layout/lazy cold maps, and `5.4.1` Y4M/fragmented-pipe/`fps_ratio_to_frame_rate_code` tests).
+- **End-to-End Strict Conformance (`tests/run_e2e.py --milestone all`)**: **129/129** strict M1–M9 + `5.2.1`–`5.3.2` cases (`0` errors, `0` warnings, valid `00 00 01 B1` end code, **0B `recon.yuv == dec.yuv`**) + **38/38** 0B `--simd 1 vs 0` / `ST == MT` / `aio=1 vs 0` determinism checks + **4/4** `5.4.1` Pipe & Y4M checks (`0` stdout pollution, 0B file-vs-pipe parity; full E2E runtime **`05:41`**).
 
 ## Performance Benchmarks
+
+### `v0.2.2` Quality, Scaling, Memory & I/O Benchmarks (`5.2.2`–`5.4.1`)
+
+| Phase | Key Result / Controlled A/B (Arrow Lake-HX) | Determinism / Conformance |
+|---|---|---|
+| **5.2.2 VAQ & Psy-RD/RDOQ** | Mixed dark/flat + texture (`320x192` 17f RA-B GOP-8 `medium` QP=32): **`-19.7%..-26.9%` bytes** & dark/flat-half **`+1.45..+1.64 dB`** (`SSIM 0.9949 -> 0.9961`); `slow` AC energy retention **`0.9970 -> 0.9990`** | `114/114` E2E, `28/28` 0B det. |
+| **5.2.3 2-Pass VBR & Chroma QP** | Target convergence **`+0.06% / -0.05% / -0.07%`** across E2E; cross-preset `vf CRF28->med` **`+1.259 dB`** global / **`+1.388 dB`** hard half (BBV PASS); vivid QP=24 `adapt=1`: **`+1.625 dB` U-PSNR**; grayscale QP=24: **`-2.6%` B** | `119/119` E2E, `30/30` 0B det. |
+| **5.2.4 ALF/EALF DP & `AlfHistory`** | Pure 4-pt BD-Rate (`320x192` 17f `slow` vs `ALF OFF`): `EALF 15-tap` **`Y=-0.31%, U=-5.34%, V=-7.75%`**; low-BR QP=42: **`-0.66%` B / `+0.026 Y / +0.493 U / +0.581 V dB`** | `122/122` E2E, `32/32` 0B det. (FPP-safe per-layer) |
+| **5.3.1 `Row-MT` & AI `Frame-MT`** | Single-patch `1x1`: AI `640x384` `fast` `8T` **`7.548x` (`16.38 fps`, 94.4% eff.)**; LD-P `720p` `fast` `LCU=64` `8T` **`4.368x`** (`LCU=128` `2.893x`); RA-B GOP-8 `640x384` `fast` `8T` **`3.210x`** | **`0B` ST == 4T == 8T**; `126/126` E2E, `35/35` 0B det. |
+| **5.3.2 Parallel Lookahead & Async I/O** | `1080p` 30f `ultrafast 8T` + `-r recon.yuv`: `aio=0` `50.32 fps` -> `aio=1` **`75.45 fps` (`1.499x`)**; `720p` 25f `fast --crf 26 --cutree 1 --lookahead 16 --gop 8` (`1x1`): `1T aio=0` -> `8T aio=1` **`3.012x`** | **`0B` exact**; `129/129` E2E, `38/38` 0B det. |
+| **5.3.3 SCU Hot/Cold SoA Split** | `1080p` 30f `ultrafast 8T` + recon: **`1.170x` (`29.80 -> 34.86 fps`), Peak RSS `-44.7 MB (-8.4%)`**; `1080p` 17f `fast 8T`: Peak RSS **`-55.3 MB (-6.4%)`**; `1080p` 9f `medium 8T`: **`1.012x`, `-48.7 MB (-6.2%)`**; `720p` 17f `medium 1T`: **`1.027x`** | **`5/5` A/B `bs_eq=True` & `recon_eq=True` (0B)** |
+| **5.4.1 Pipe I/O & Native Y4M** | `opt541_8bit_y4m_auto_file` (`raw_eq=True`), `opt541_10bit_y4m_auto_file` (`auto_0x32=True`), `opt541_pipe_y4m_stdin_stdout` (`aio=1/0`, `--verbose --md5 1`, `clean=True, eq=True`), `opt541_pipe_raw_yuv_zl_stdout` (`file_eq=True`) | **`4/4` PASS (`E=0/W=0`, `0B` exact)** |
 
 ### `v0.2.1` Post-M9 Optimization & Coding Gains (`5.1.1`–`5.1.3` + `5.2.1`)
 

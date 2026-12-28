@@ -391,7 +391,7 @@ impl IscCuBounds {
                     let mut ok = !(cur_vx == col_vx && cur_vy == col_vy);
                     if ok && col_vx < pic.coded_w && col_vy < pic.coded_h {
                         let col_scu = (col_vy >> 2) * pic.scu_w + (col_vx >> 2);
-                        if pic.coded_flag[col_scu] != 0 {
+                        if pic.scu_hot[col_scu].is_coded() {
                             ok = false;
                         }
                     }
@@ -482,7 +482,7 @@ impl IscCuBounds {
             }
         } else {
             let scu = ((ry as usize) >> 2) * pic.scu_w + ((rx as usize) >> 2);
-            if pic.coded_flag[scu] == 0 || pic.patch_id[scu] != self.patch_id {
+            if !pic.scu_hot[scu].is_avail(self.patch_id) {
                 return false;
             }
         }
@@ -732,8 +732,8 @@ pub fn isc_update_intra_hmvp(
 }
 
 /// Section 9.5.6.8.2 e) (p.228) & Section 9.5.6.4.2.1 Step 2b(2)/(4) (pp.219-220):
-/// Populate `pic.bv[scu]` (in 1/4-pel units; `Mv::ZERO` if unmatched) with the string vector
-/// of each 4x4 SCU's bottom-left pixel `(x0, y0 + 3)`, and set `pic.isc_cbvp_ok[scu]` to `1`
+/// Populate `pic.scu_bv[scu]` (in 1/4-pel units; `Mv::ZERO` if unmatched) with the string vector
+/// of each 4x4 SCU's bottom-left pixel `(x0, y0 + 3)`, and set `pic.scu_hot[scu].set_isc_cbvp_ok` to `1`
 /// iff the covering matched substring satisfies `!((y1 == y2) || (x1 == x2) || (StrLen == (y2 - y1 + 1) * w))`.
 pub fn isc_fill_scu_sv_map(
     pic: &mut Avs3Pic,
@@ -743,6 +743,10 @@ pub fn isc_fill_scu_sv_map(
     h: usize,
     parts: &[IscPart],
 ) {
+    if !pic.has_maps() {
+        return;
+    }
+    pic.ensure_scu_bv();
     /* Precompute per-part [start, end) and non-collinear/non-rect CBVP flag */
     let mut part_ranges = [(0u16, 0u16, 0u8); ISC_MAX_PARTS];
     let mut str_pos = 0usize;
@@ -809,10 +813,8 @@ pub fn isc_fill_scu_sv_map(
             };
 
             let scu = row_off + sx;
-            pic.bv[scu] = bv_qpel;
-            if !pic.isc_cbvp_ok.is_empty() {
-                pic.isc_cbvp_ok[scu] = cbvp_ok;
-            }
+            pic.scu_bv[scu] = bv_qpel;
+            pic.scu_hot[scu].set_isc_cbvp_ok(cbvp_ok);
         }
     }
 }
@@ -938,9 +940,9 @@ impl IscSearchScratch {
             /* Also index up to 3 pixels left of CU boundary ONLY if already coded in SAME patch */
             let min_px = if x >= 3 {
                 let sy = py >> 2;
-                let cur_patch_id = rec_pic.patch_id[sy * rec_pic.scu_w + cur_scu_x];
+                let cur_patch_id = rec_pic.scu_hot[sy * rec_pic.scu_w + cur_scu_x].patch_id;
                 let scu_l = sy * rec_pic.scu_w + ((x - 3) >> 2);
-                if rec_pic.coded_flag[scu_l] != 0 && rec_pic.patch_id[scu_l] == cur_patch_id {
+                if rec_pic.scu_hot[scu_l].is_avail(cur_patch_id) {
                     x - 3
                 } else {
                     x
@@ -3014,8 +3016,8 @@ mod tests {
         for sy in 0..32 {
             for sx in 0..32 {
                 let idx = sy * pic.scu_w + sx;
-                pic.coded_flag[idx] = 1;
-                pic.patch_id[idx] = 0;
+                pic.scu_hot[idx].set_coded(true);
+                pic.scu_hot[idx].patch_id = 0;
             }
         }
 
@@ -3196,26 +3198,26 @@ mod tests {
         for sy in 0..2 {
             for sx in 0..2 {
                 let scu = sy * pic.scu_w + sx;
-                pic.coded_flag[scu] = 1;
-                pic.pred_mode[scu] = PredMode::Isc as u8;
-                pic.patch_id[scu] = 0;
+                pic.scu_hot[scu].set_coded(true);
+                pic.scu_hot[scu].set_pred_mode(PredMode::Isc as u8);
+                pic.scu_hot[scu].patch_id = 0;
             }
         }
         isc_fill_scu_sv_map(&mut pic, 0, 0, 8, 8, &parts);
         /* SCU (0,0) bottom-left pixel is (0,3) -> pos=3*8+(8-1-0)=31 -> Part 3 (-8,0) -> (-32,0) in 1/4-pel */
-        assert_eq!(pic.bv[0], Mv::new(-32, 0));
-        assert_eq!(pic.isc_cbvp_ok[0], 1); // Part 3 starts mid-row (4,2) ends (0,7) -> non-rect!
+        assert_eq!(pic.scu_bv_at(0), Mv::new(-32, 0));
+        assert_eq!(pic.scu_hot[0].isc_cbvp_ok(), 1); // Part 3 starts mid-row (4,2) ends (0,7) -> non-rect!
 
         /* IBC CU at (8, 0) in P-picture checks Step 2b(2) at (x-4, y+h/2) = (4, 4) -> SCU (1,1) */
         let (cbvp_p, use_p) = derive_cbvp_all(&tab, &pic, &sqh, PicType::P, 8, 0, 8, 8, 0);
         assert!(use_p);
         /* Class 2 (left) filled by tab.list[0] or [1], Class 4 (top-left) not valid -> even idx 4 falls back to cand_a! */
-        assert_eq!(cbvp_p[4], pic.bv[1 * pic.scu_w + 1]);
+        assert_eq!(cbvp_p[4], pic.scu_bv_at(1 * pic.scu_w + 1));
 
         /* IBC CU at (8, 0) in I-picture checks Step 2b(1) at (x-8, y+h/2) = (0, 4) -> SCU (0,1) */
         let (cbvp_i, use_i) = derive_cbvp_all(&tab, &pic, &sqh, PicType::I, 8, 0, 8, 8, 0);
         assert!(use_i);
-        assert_eq!(cbvp_i[4], pic.bv[1 * pic.scu_w]);
+        assert_eq!(cbvp_i[4], pic.scu_bv_at(1 * pic.scu_w));
 
         /* Verify newest-first ordering for isc_sv_recent_index (`0` = newest `list[cnt - 1]`) */
         assert_eq!(isc_encode_sv_flags(Mv::new(-8, 0), &tab), (false, true, 0));
@@ -3278,8 +3280,8 @@ mod tests {
             for sy in 0..8usize {
                 for sx in 0..8usize {
                     let scu = sy * rec.scu_w + sx;
-                    rec.coded_flag[scu] = 1;
-                    rec.patch_id[scu] = 0;
+                    rec.scu_hot[scu].set_coded(true);
+                    rec.scu_hot[scu].patch_id = 0;
                 }
             }
             scratch.index_cu(&rec, 0, 0, 32, 32);
@@ -3342,8 +3344,8 @@ mod tests {
             for sy in 0..4usize {
                 for sx in 8..12usize {
                     let scu = sy * rec.scu_w + sx;
-                    rec.coded_flag[scu] = 1;
-                    rec.patch_id[scu] = 0;
+                    rec.scu_hot[scu].set_coded(true);
+                    rec.scu_hot[scu].patch_id = 0;
                 }
             }
             scratch.index_cu(&rec, 32, 0, 16, 16);

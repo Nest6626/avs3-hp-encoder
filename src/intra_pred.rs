@@ -358,7 +358,7 @@ fn is_luma_sample_avail(pic: &Avs3Pic, sx: isize, sy: isize, patch_id: u16) -> b
         return false;
     }
     let scu_idx = ((sy as usize) >> 2) * pic.scu_w + ((sx as usize) >> 2);
-    pic.coded_flag[scu_idx] != 0 && pic.patch_id[scu_idx] == patch_id
+    pic.scu_hot[scu_idx].is_avail(patch_id)
 }
 
 #[inline]
@@ -375,19 +375,18 @@ fn is_chroma_sample_avail(pic: &Avs3Pic, cx: isize, cy: isize, patch_id: u16) ->
 pub fn derive_mpm(pic: &Avs3Pic, x: usize, y: usize, patch_id: u16) -> [u8; 2] {
     let mut mode_a = INTRA_DC;
     let mut mode_b = INTRA_DC;
-    let xi = x as isize;
-    let yi = y as isize;
-
-    if is_luma_sample_avail(pic, xi - 1, yi, patch_id) {
+    if x > 0 && x <= pic.coded_w && y < pic.coded_h {
         let scu_a = (y >> 2) * pic.scu_w + ((x - 1) >> 2);
-        if pic.pred_mode[scu_a] == PredMode::Intra as u8 {
-            mode_a = pic.intra_mode[scu_a];
+        let h = pic.scu_hot[scu_a];
+        if h.is_avail(patch_id) && h.pred_mode() == PredMode::Intra as u8 {
+            mode_a = h.intra_mode;
         }
     }
-    if is_luma_sample_avail(pic, xi, yi - 1, patch_id) {
+    if y > 0 && y <= pic.coded_h && x < pic.coded_w {
         let scu_b = ((y - 1) >> 2) * pic.scu_w + (x >> 2);
-        if pic.pred_mode[scu_b] == PredMode::Intra as u8 {
-            mode_b = pic.intra_mode[scu_b];
+        let h = pic.scu_hot[scu_b];
+        if h.is_avail(patch_id) && h.pred_mode() == PredMode::Intra as u8 {
+            mode_b = h.intra_mode;
         }
     }
 
@@ -463,8 +462,9 @@ pub fn get_chroma_dm_luma_mode(
         let br_x = (x + w - 1).min(pic.coded_w - 1);
         let br_y = (y + h - 1).min(pic.coded_h - 1);
         let scu = (br_y >> 2) * pic.scu_w + (br_x >> 2);
-        if pic.pred_mode[scu] == PredMode::Intra as u8 {
-            return pic.intra_mode[scu];
+        let hot = pic.scu_hot[scu];
+        if hot.pred_mode() == PredMode::Intra as u8 {
+            return hot.intra_mode;
         }
         return INTRA_DC;
     }
@@ -1521,7 +1521,9 @@ mod tests {
         for bd in [8i32, 10] {
             let max_val = (1i32 << bd) - 1;
             let mut pic = Avs3Pic::new(256, 256, 128, bd, true);
-            pic.coded_flag.fill(1);
+            for h in &mut pic.scu_hot {
+                h.set_coded(true);
+            }
 
             /* Flat-field invariance across all 65 non-PCM luma modes */
             for fv in [0u16, 1u16 << (bd - 1), max_val as u16] {
@@ -1597,7 +1599,7 @@ mod tests {
 
             for sy in 0..pic.scu_h {
                 for sx in 32..pic.scu_w {
-                    pic.patch_id[sy * pic.scu_w + sx] = 1;
+                    pic.scu_hot[sy * pic.scu_w + sx].patch_id = 1;
                 }
             }
             let refp = get_luma_ref(&pic, 128, 16, 16, 16, 1);
@@ -1606,10 +1608,10 @@ mod tests {
 
             let scu_tl = pic.scu_idx(16, 16);
             let scu_br = pic.scu_idx(20, 20);
-            pic.pred_mode[scu_tl] = PredMode::Intra as u8;
-            pic.intra_mode[scu_tl] = 12;
-            pic.pred_mode[scu_br] = PredMode::Intra as u8;
-            pic.intra_mode[scu_br] = 47;
+            pic.scu_hot[scu_tl].set_pred_mode(PredMode::Intra as u8);
+            pic.scu_hot[scu_tl].intra_mode = 12;
+            pic.scu_hot[scu_br].set_pred_mode(PredMode::Intra as u8);
+            pic.scu_hot[scu_br].intra_mode = 47;
             assert_eq!(
                 get_chroma_dm_luma_mode(&pic, 16, 16, 8, 8, TreeComp::Chroma, 12),
                 47
@@ -1656,7 +1658,7 @@ mod tests {
         let mut pic = Avs3Pic::new(32, 32, 128, 8, true);
         for sy in 0..4 {
             for sx in 0..pic.scu_w {
-                pic.coded_flag[sy * pic.scu_w + sx] = 1;
+                pic.scu_hot[sy * pic.scu_w + sx].set_coded(true);
             }
         }
         /* Top luma row y=15: make r[2]=10, r[3]=50, r[4]=90 => centered avg = 50 (3*50+90 -> 60) */

@@ -114,6 +114,7 @@ fn rdoq_eval_block_rd(
     is_chroma: bool,
     srcc_is_intra: bool,
     step_fwd: f64,
+    psy_step_scale: f64,
     lambda_per_q8: f64,
     ae: &MaecEncoder,
     sig_costs: &mut [(u32, u32); 17],
@@ -187,7 +188,11 @@ fn rdoq_eval_block_rd(
             let abs_c = (fwd_coeff[blkpos] as i64).unsigned_abs() as f64;
 
             let err_q = abs_c - (abs_q as f64) * step_fwd;
-            delta_d += (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
+            let mut dd = (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
+            if psy_step_scale > 0.0 && (px | py) != 0 {
+                dd -= psy_step_scale * (abs_c - err_q.abs());
+            }
+            delta_d += dd;
 
             let num_gt1 = POPCNT5_CAP3[(pre5_gt1_mask as usize) & 31] as usize;
             let num_gt2 = POPCNT5_CAP3[(pre5_gt2_mask as usize) & 31] as usize;
@@ -231,6 +236,37 @@ pub fn quant_block_rdoq(
     lambda_sse: f64,
     ae: &MaecEncoder,
 ) -> usize {
+    quant_block_rdoq_psy(
+        fwd_coeff,
+        qcoeff,
+        w,
+        h,
+        qp,
+        is_intra,
+        is_chroma,
+        srcc_is_intra,
+        lambda_sse,
+        ae,
+        0.0,
+    )
+}
+
+/// SRCC-coupled RDOQ with optional Energy-Preserving Psy-RDOQ (`psy_rdoq > 0.0` on luma AC).
+/// - When `psy_rdoq <= 0.0` or `is_chroma`, matches `quant_block_rdoq` 100% bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_block_rdoq_psy(
+    fwd_coeff: &[i32],
+    qcoeff: &mut [Coeff],
+    w: usize,
+    h: usize,
+    qp: i32,
+    is_intra: bool,
+    is_chroma: bool,
+    srcc_is_intra: bool,
+    lambda_sse: f64,
+    ae: &MaecEncoder,
+    psy_rdoq: f64,
+) -> usize {
     debug_assert!((4..=64).contains(&w) && (4..=64).contains(&h));
     debug_assert!((0..80).contains(&qp));
 
@@ -247,6 +283,12 @@ pub fn quant_block_rdoq(
     let inv_step = 1.0 / step_fwd;
     let err_scale = 1.0 / 1024.0;
     let lambda_per_q8 = lambda_sse * (1.0 / 256.0);
+    let psy_k = if !is_chroma && psy_rdoq > 0.0 {
+        0.45 * psy_rdoq * err_scale
+    } else {
+        0.0
+    };
+    let psy_step_scale = psy_k * step_fwd;
 
     /* Step 1: Identify candidate bounding box `(sr_x0, sr_y0)` where unrounded level > 0.5.
      * Compute exact IEEE-754 integer threshold `thresh_u32` such that:
@@ -358,7 +400,10 @@ pub fn quant_block_rdoq(
             let lev_hi = (lev_lo + 1).min(32767);
             for cand in [lev_lo, lev_hi] {
                 let err_q = abs_c - (cand as f64) * step_fwd;
-                let delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
+                let mut delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
+                if psy_step_scale > 0.0 && (px | py) != 0 {
+                    delta_d -= psy_step_scale * (abs_c - err_q.abs());
+                }
                 let level_q8 = 256
                     + if cand == 1 {
                         gt1_c0
@@ -457,6 +502,7 @@ pub fn quant_block_rdoq(
         is_chroma,
         srcc_is_intra,
         step_fwd,
+        psy_step_scale,
         lambda_per_q8,
         ae,
         &mut sig_costs,
@@ -483,6 +529,7 @@ pub fn quant_block_rdoq(
                     is_chroma,
                     srcc_is_intra,
                     step_fwd,
+                    psy_step_scale,
                     lambda_per_q8,
                     ae,
                     &mut sig_costs,
@@ -522,6 +569,7 @@ pub fn quant_block_rdoq(
                     is_chroma,
                     srcc_is_intra,
                     step_fwd,
+                    psy_step_scale,
                     lambda_per_q8,
                     ae,
                     &mut sig_costs,
@@ -752,6 +800,7 @@ fn rdoq_eval_block_rd_wq(
     srcc_is_intra: bool,
     step_fwd: f64,
     wq: &WeightQuantPicParam,
+    psy_k: f64,
     lambda_per_q8: f64,
     ae: &MaecEncoder,
     sig_costs: &mut [(u32, u32); 17],
@@ -827,7 +876,11 @@ fn rdoq_eval_block_rd_wq(
             let step_xy = step_fwd * wqm * (1.0 / 64.0);
 
             let err_q = abs_c - (abs_q as f64) * step_xy;
-            delta_d += (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
+            let mut dd = (err_q * err_q - abs_c * abs_c) * (1.0 / 1024.0);
+            if psy_k > 0.0 && (px | py) != 0 {
+                dd -= (psy_k * step_xy) * (abs_c - err_q.abs());
+            }
+            delta_d += dd;
 
             let num_gt1 = POPCNT5_CAP3[(pre5_gt1_mask as usize) & 31] as usize;
             let num_gt2 = POPCNT5_CAP3[(pre5_gt2_mask as usize) & 31] as usize;
@@ -874,8 +927,42 @@ pub fn quant_block_rdoq_wq(
     ae: &MaecEncoder,
     wq: &WeightQuantPicParam,
 ) -> usize {
+    quant_block_rdoq_wq_psy(
+        fwd_coeff,
+        qcoeff,
+        w,
+        h,
+        qp,
+        is_intra,
+        is_chroma,
+        srcc_is_intra,
+        lambda_sse,
+        ae,
+        wq,
+        0.0,
+    )
+}
+
+/// SRCC-coupled RDOQ with Weighted Quantization Matrix (`wq`) and optional Energy-Preserving Psy-RDOQ.
+/// - When `!wq.active`, forwards directly to `quant_block_rdoq_psy`.
+/// - When `psy_rdoq <= 0.0` or `is_chroma`, matches `quant_block_rdoq_wq` 100% bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_block_rdoq_wq_psy(
+    fwd_coeff: &[i32],
+    qcoeff: &mut [Coeff],
+    w: usize,
+    h: usize,
+    qp: i32,
+    is_intra: bool,
+    is_chroma: bool,
+    srcc_is_intra: bool,
+    lambda_sse: f64,
+    ae: &MaecEncoder,
+    wq: &WeightQuantPicParam,
+    psy_rdoq: f64,
+) -> usize {
     if !wq.active {
-        return quant_block_rdoq(
+        return quant_block_rdoq_psy(
             fwd_coeff,
             qcoeff,
             w,
@@ -886,6 +973,7 @@ pub fn quant_block_rdoq_wq(
             srcc_is_intra,
             lambda_sse,
             ae,
+            psy_rdoq,
         );
     }
     if lambda_sse <= 0.0 {
@@ -903,6 +991,11 @@ pub fn quant_block_rdoq_wq(
     let step_fwd = (DEQUANT_TAB[qpi] as f64) * (16.0 / ((1u64 << DEQUANT_SHIFT[qpi]) as f64));
     let err_scale = 1.0 / 1024.0;
     let lambda_per_q8 = lambda_sse * (1.0 / 256.0);
+    let psy_k = if !is_chroma && psy_rdoq > 0.0 {
+        0.45 * psy_rdoq * err_scale
+    } else {
+        0.0
+    };
 
     /* Step 1: Candidate bounding box where |c| / step_fwd_xy > 0.5 */
     let mut sr_x_cand: isize = -1;
@@ -1003,7 +1096,10 @@ pub fn quant_block_rdoq_wq(
                 let lev_hi = (lev_lo + 1).min(32767);
                 for cand in [lev_lo, lev_hi] {
                     let err_q = abs_c - (cand as f64) * step_xy;
-                    let delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
+                    let mut delta_d = (err_q * err_q - abs_c * abs_c) * err_scale;
+                    if psy_k > 0.0 && (px | py) != 0 {
+                        delta_d -= (psy_k * step_xy) * (abs_c - err_q.abs());
+                    }
                     let level_q8 = 256
                         + if cand == 1 {
                             gt1_c0
@@ -1103,6 +1199,7 @@ pub fn quant_block_rdoq_wq(
         srcc_is_intra,
         step_fwd,
         wq,
+        psy_k,
         lambda_per_q8,
         ae,
         &mut sig_costs,
@@ -1130,6 +1227,7 @@ pub fn quant_block_rdoq_wq(
                     srcc_is_intra,
                     step_fwd,
                     wq,
+                    psy_k,
                     lambda_per_q8,
                     ae,
                     &mut sig_costs,
@@ -1170,6 +1268,7 @@ pub fn quant_block_rdoq_wq(
                     srcc_is_intra,
                     step_fwd,
                     wq,
+                    psy_k,
                     lambda_per_q8,
                     ae,
                     &mut sig_costs,
@@ -2200,5 +2299,114 @@ mod tests {
             8, 8, 24, 8, true, false, true, 5.0, &ae, TrType::Dct2, TrType::Dct2, &wq_flat,
         );
         assert_eq!((n_r_wq, q_r_wq), (n_r_ref, q_r_ref));
+    }
+
+    #[test]
+    fn test_psy_rdoq_invariants() {
+        use crate::tables::{AVS3_WQ_DEFAULT_4X4, AVS3_WQ_DEFAULT_8X8};
+        use crate::types::PicType;
+
+        let ae = MaecEncoder::new_rdo(PicType::I);
+        let qp = 34i32;
+        let lambda = 0.68 * 2.0_f64.powf((qp - 12) as f64 / 4.0);
+        let step_fwd = (DEQUANT_TAB[qp as usize] as f64)
+            * (16.0 / ((1u64 << DEQUANT_SHIFT[qp as usize]) as f64));
+
+        let mut wq_app_d = WeightQuantPicParam::default();
+        wq_app_d.active = true;
+        wq_app_d.active_4x4 = AVS3_WQ_DEFAULT_4X4;
+        wq_app_d.active_8x8 = AVS3_WQ_DEFAULT_8X8;
+
+        /* Textured 8x8 luma block with moderate AC coefficients near quantization threshold */
+        let mut fwd = [0i32; 64];
+        fwd[0] = (step_fwd * 4.2) as i32;
+        for y in 0..8 {
+            for x in 0..8 {
+                if (x | y) == 0 {
+                    continue;
+                }
+                let sgn = if ((x + y) & 1) == 0 { 1.0 } else { -1.0 };
+                let mag = if x + y <= 4 {
+                    0.82 * step_fwd
+                } else if x + y <= 7 {
+                    0.68 * step_fwd
+                } else {
+                    0.0
+                };
+                fwd[y * 8 + x] = (sgn * mag) as i32;
+            }
+        }
+
+        /* 1. psy_rdoq == 0.0 is 100% bit-exact with quant_block_rdoq / quant_block_rdoq_wq */
+        let (mut q0, mut q0p) = ([0 as Coeff; 64], [0 as Coeff; 64]);
+        let n0 = quant_block_rdoq(&fwd, &mut q0, 8, 8, qp, true, false, true, lambda, &ae);
+        let n0p = quant_block_rdoq_psy(&fwd, &mut q0p, 8, 8, qp, true, false, true, lambda, &ae, 0.0);
+        assert_eq!((n0, q0), (n0p, q0p), "psy_rdoq=0.0 must match quant_block_rdoq");
+
+        let (mut qw0, mut qw0p) = ([0 as Coeff; 64], [0 as Coeff; 64]);
+        let nw0 = quant_block_rdoq_wq(&fwd, &mut qw0, 8, 8, qp, true, false, true, lambda, &ae, &wq_app_d);
+        let nw0p = quant_block_rdoq_wq_psy(&fwd, &mut qw0p, 8, 8, qp, true, false, true, lambda, &ae, &wq_app_d, 0.0);
+        assert_eq!((nw0, qw0), (nw0p, qw0p), "WQ psy_rdoq=0.0 must match quant_block_rdoq_wq");
+
+        /* 2. Chroma blocks (is_chroma=true) are completely unaffected by psy_rdoq > 0 */
+        let (mut qc0, mut qc1) = ([0 as Coeff; 64], [0 as Coeff; 64]);
+        let nc0 = quant_block_rdoq_psy(&fwd, &mut qc0, 8, 8, qp, true, true, true, lambda, &ae, 0.0);
+        let nc1 = quant_block_rdoq_psy(&fwd, &mut qc1, 8, 8, qp, true, true, true, lambda, &ae, 2.5);
+        assert_eq!((nc0, qc0), (nc1, qc1), "Chroma RDOQ must ignore psy_rdoq");
+
+        let (mut qcw0, mut qcw1) = ([0 as Coeff; 64], [0 as Coeff; 64]);
+        let ncw0 = quant_block_rdoq_wq_psy(&fwd, &mut qcw0, 8, 8, qp, true, true, true, lambda, &ae, &wq_app_d, 0.0);
+        let ncw1 = quant_block_rdoq_wq_psy(&fwd, &mut qcw1, 8, 8, qp, true, true, true, lambda, &ae, &wq_app_d, 2.5);
+        assert_eq!((ncw0, qcw0), (ncw1, qcw1), "Chroma WQ RDOQ must ignore psy_rdoq");
+
+        /* 3. Pure DC block is completely unaffected by psy_rdoq > 0 */
+        let mut fwd_dc = [0i32; 64];
+        fwd_dc[0] = (step_fwd * 0.72) as i32;
+        let (mut qd0, mut qd1) = ([0 as Coeff; 64], [0 as Coeff; 64]);
+        let nd0 = quant_block_rdoq_psy(&fwd_dc, &mut qd0, 8, 8, qp, true, false, true, lambda, &ae, 0.0);
+        let nd1 = quant_block_rdoq_psy(&fwd_dc, &mut qd1, 8, 8, qp, true, false, true, lambda, &ae, 3.0);
+        assert_eq!((nd0, qd0), (nd1, qd1), "Pure DC block must not be modified by psy_rdoq");
+
+        /* 4. Textured luma AC energy preserved >= baseline for both non-WQM & WQM */
+        let ac_l1 = |q: &[Coeff; 64]| -> i64 {
+            q[1..].iter().map(|&v| (v as i64).abs()).sum()
+        };
+        let mut q1 = [0 as Coeff; 64];
+        quant_block_rdoq_psy(&fwd, &mut q1, 8, 8, qp, true, false, true, lambda, &ae, 1.0);
+        assert!(
+            ac_l1(&q1) >= ac_l1(&q0),
+            "Expected Psy-RDOQ AC energy ({}) >= baseline ({})",
+            ac_l1(&q1),
+            ac_l1(&q0)
+        );
+        let mut qw1 = [0 as Coeff; 64];
+        quant_block_rdoq_wq_psy(&fwd, &mut qw1, 8, 8, qp, true, false, true, lambda, &ae, &wq_app_d, 1.0);
+        assert!(
+            ac_l1(&qw1) >= ac_l1(&qw0),
+            "Expected WQ Psy-RDOQ AC energy ({}) >= baseline ({})",
+            ac_l1(&qw1),
+            ac_l1(&qw0)
+        );
+
+        /* 5. Weak noise (|c| <= 0.5 * step_fwd) stays strictly all-zero even under high psy_rdoq */
+        let mut fwd_noise = [0i32; 64];
+        let weak = (0.45 * step_fwd) as i32;
+        for (i, slot) in fwd_noise.iter_mut().enumerate() {
+            *slot = if (i & 1) == 0 { weak } else { -weak };
+        }
+        let mut qn = [99 as Coeff; 64];
+        assert_eq!(
+            quant_block_rdoq_psy(&fwd_noise, &mut qn, 8, 8, qp, true, false, true, lambda, &ae, 5.0),
+            0,
+            "Weak sub-threshold noise must stay all-zero"
+        );
+        assert!(qn.iter().all(|&v| v == 0));
+        let mut qnw = [99 as Coeff; 64];
+        assert_eq!(
+            quant_block_rdoq_wq_psy(&fwd_noise, &mut qnw, 8, 8, qp, true, false, true, lambda, &ae, &wq_app_d, 5.0),
+            0,
+            "Weak sub-threshold noise (WQM) must stay all-zero"
+        );
+        assert!(qnw.iter().all(|&v| v == 0));
     }
 }

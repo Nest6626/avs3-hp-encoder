@@ -10,6 +10,8 @@ pub enum Tune {
     Zerolatency,
     Scc,
     ZerolatencyScc,
+    Psnr,
+    ZerolatencyPsnr,
 }
 
 impl Tune {
@@ -19,20 +21,30 @@ impl Tune {
             "zerolatency" | "zl" => Ok(Self::Zerolatency),
             "scc" | "screen" => Ok(Self::Scc),
             "zl-scc" | "zerolatency-scc" | "scc-zl" | "screen-zl" => Ok(Self::ZerolatencyScc),
+            "psnr" => Ok(Self::Psnr),
+            "zl-psnr" | "zerolatency-psnr" | "psnr-zl" => Ok(Self::ZerolatencyPsnr),
             _ => Err(format!(
-                "unknown tune '{s}' (expected: default, zerolatency, scc, zl-scc)"
+                "unknown tune '{s}' (expected: default, zerolatency, scc, zl-scc, psnr, zl-psnr)"
             )),
         }
     }
 
     #[inline]
     pub const fn is_zerolatency(self) -> bool {
-        matches!(self, Self::Zerolatency | Self::ZerolatencyScc)
+        matches!(
+            self,
+            Self::Zerolatency | Self::ZerolatencyScc | Self::ZerolatencyPsnr
+        )
     }
 
     #[inline]
     pub const fn is_scc(self) -> bool {
         matches!(self, Self::Scc | Self::ZerolatencyScc)
+    }
+
+    #[inline]
+    pub const fn is_psnr(self) -> bool {
+        matches!(self, Self::Psnr | Self::ZerolatencyPsnr)
     }
 }
 
@@ -154,8 +166,8 @@ impl Preset {
 
     pub fn with_tune(self, tune: Tune) -> Self {
         match tune {
-            Tune::Default | Tune::Scc => self,
-            Tune::Zerolatency | Tune::ZerolatencyScc => match self {
+            Tune::Default | Tune::Scc | Tune::Psnr => self,
+            Tune::Zerolatency | Tune::ZerolatencyScc | Tune::ZerolatencyPsnr => match self {
                 Self::Ultrafast | Self::ZlUltrafast => Self::ZlUltrafast,
                 Self::Superfast | Self::ZlSuperfast => Self::ZlSuperfast,
                 Self::Veryfast | Self::ZlVeryfast => Self::ZlVeryfast,
@@ -224,6 +236,14 @@ pub struct PresetParams {
     pub hierarchical_me: bool,
     pub default_lookahead: usize,
     pub default_scenecut: u32,
+    pub default_aq_mode: u8,
+    pub default_aq_strength: f32,
+    pub default_psy_rd: f32,
+    pub default_psy_rdoq: f32,
+    pub default_chroma_qp_adapt: bool,
+    pub default_row_mt: bool,
+    pub default_frame_threads: bool,
+    pub default_async_io: bool,
     pub rdoq_enable: bool,
     pub rdoq_mode: RdoqMode,
     pub tree_prune_level: u8,
@@ -269,6 +289,7 @@ impl PresetParams {
         let resolved = preset.with_tune(tune);
         let is_zl = resolved.is_zerolatency();
         let is_scc = tune.is_scc();
+        let is_psnr = tune.is_psnr();
         let base = resolved.base_level();
 
         let mut p = match base {
@@ -312,6 +333,14 @@ impl PresetParams {
                 hierarchical_me: false,
                 default_lookahead: 0,
                 default_scenecut: 0,
+                default_aq_mode: 0,
+                default_aq_strength: 1.0,
+                default_psy_rd: 0.0,
+                default_psy_rdoq: 0.0,
+                default_chroma_qp_adapt: false,
+                default_row_mt: false,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 4,
@@ -378,6 +407,14 @@ impl PresetParams {
                 hierarchical_me: false,
                 default_lookahead: 0,
                 default_scenecut: 0,
+                default_aq_mode: 0,
+                default_aq_strength: 1.0,
+                default_psy_rd: 0.0,
+                default_psy_rdoq: 0.0,
+                default_chroma_qp_adapt: false,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 3,
@@ -428,7 +465,7 @@ impl PresetParams {
                 default_tscpm: true,
                 default_ist: false,
                 default_sbt: false,
-                default_cudqp: false,
+                default_cudqp: true,
                 auto_patch_for_mt: true,
                 is_zerolatency: is_zl,
                 default_amvr: true,
@@ -444,6 +481,14 @@ impl PresetParams {
                 hierarchical_me: false,
                 default_lookahead: 8,
                 default_scenecut: 40,
+                default_aq_mode: 1,
+                default_aq_strength: 1.0,
+                default_psy_rd: 0.0,
+                default_psy_rdoq: 0.0,
+                default_chroma_qp_adapt: false,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 3,
@@ -494,7 +539,7 @@ impl PresetParams {
                 default_tscpm: true,
                 default_ist: false,
                 default_sbt: false,
-                default_cudqp: false,
+                default_cudqp: true,
                 auto_patch_for_mt: true,
                 is_zerolatency: is_zl,
                 default_amvr: true,
@@ -510,6 +555,14 @@ impl PresetParams {
                 hierarchical_me: true,
                 default_lookahead: 12,
                 default_scenecut: 40,
+                default_aq_mode: 1,
+                default_aq_strength: 1.0,
+                default_psy_rd: 0.0,
+                default_psy_rdoq: 0.0,
+                default_chroma_qp_adapt: false,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: false,
                 rdoq_mode: RdoqMode::Off,
                 tree_prune_level: 3,
@@ -560,7 +613,7 @@ impl PresetParams {
                 default_tscpm: true,
                 default_ist: true,
                 default_sbt: false,
-                default_cudqp: false,
+                default_cudqp: true,
                 auto_patch_for_mt: true,
                 is_zerolatency: is_zl,
                 default_amvr: true,
@@ -576,6 +629,14 @@ impl PresetParams {
                 hierarchical_me: true,
                 default_lookahead: 16,
                 default_scenecut: 40,
+                default_aq_mode: 2,
+                default_aq_strength: 1.0,
+                default_psy_rd: 0.8,
+                default_psy_rdoq: 0.5,
+                default_chroma_qp_adapt: true,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::WinnerOnly,
                 tree_prune_level: 2,
@@ -626,7 +687,7 @@ impl PresetParams {
                 default_tscpm: true,
                 default_ist: true,
                 default_sbt: true,
-                default_cudqp: false,
+                default_cudqp: true,
                 auto_patch_for_mt: true,
                 is_zerolatency: is_zl,
                 default_amvr: true,
@@ -642,6 +703,14 @@ impl PresetParams {
                 hierarchical_me: true,
                 default_lookahead: 24,
                 default_scenecut: 40,
+                default_aq_mode: 2,
+                default_aq_strength: 1.0,
+                default_psy_rd: 1.0,
+                default_psy_rdoq: 0.8,
+                default_chroma_qp_adapt: true,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::WinnerOnly,
                 tree_prune_level: 2,
@@ -708,6 +777,14 @@ impl PresetParams {
                 hierarchical_me: true,
                 default_lookahead: 32,
                 default_scenecut: 40,
+                default_aq_mode: 2,
+                default_aq_strength: 1.0,
+                default_psy_rd: 1.0,
+                default_psy_rdoq: 1.0,
+                default_chroma_qp_adapt: true,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::Top2,
                 tree_prune_level: 1,
@@ -774,6 +851,14 @@ impl PresetParams {
                 hierarchical_me: true,
                 default_lookahead: 40,
                 default_scenecut: 40,
+                default_aq_mode: 2,
+                default_aq_strength: 1.0,
+                default_psy_rd: 1.0,
+                default_psy_rdoq: 1.0,
+                default_chroma_qp_adapt: true,
+                default_row_mt: true,
+                default_frame_threads: !is_zl,
+                default_async_io: !is_zl,
                 rdoq_enable: true,
                 rdoq_mode: RdoqMode::Full,
                 tree_prune_level: 0,
@@ -812,6 +897,8 @@ impl PresetParams {
             p.auto_patch_for_mt = true;
             p.default_lookahead = 0;
             p.default_scenecut = 0;
+            p.default_frame_threads = false;
+            p.default_async_io = false;
             p.smvd_enable = false;
             p.bgc_enable = false;
             p.bio_enable = false;
@@ -838,6 +925,11 @@ impl PresetParams {
             p.default_isc = true;
             p.default_amvr = true;
             p.default_umve = true;
+            p.default_aq_mode = 0;
+            p.default_psy_rd = 0.0;
+            p.default_psy_rdoq = 0.0;
+            p.default_cudqp = false;
+            p.default_chroma_qp_adapt = false;
             p.isc_rdo_level = if matches!(base, Preset::Slow | Preset::Veryslow | Preset::Placebo) {
                 2
             } else {
@@ -847,6 +939,14 @@ impl PresetParams {
                 p.awp_enable = false;
                 p.dmvr_enable = false;
             }
+        }
+
+        if is_psnr {
+            p.default_aq_mode = 0;
+            p.default_psy_rd = 0.0;
+            p.default_psy_rdoq = 0.0;
+            p.default_cudqp = false;
+            p.default_chroma_qp_adapt = false;
         }
 
         p
@@ -870,11 +970,14 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
     let resolved = preset.with_tune(tune);
     let is_zl = resolved.is_zerolatency() || tune.is_zerolatency();
     let is_scc = tune.is_scc();
-    let resolved_tune = match (is_zl, is_scc) {
-        (true, true) => Tune::ZerolatencyScc,
-        (true, false) => Tune::Zerolatency,
-        (false, true) => Tune::Scc,
-        (false, false) => Tune::Default,
+    let is_psnr = tune.is_psnr();
+    let resolved_tune = match (is_zl, is_scc, is_psnr) {
+        (true, true, _) => Tune::ZerolatencyScc,
+        (true, false, true) => Tune::ZerolatencyPsnr,
+        (true, false, false) => Tune::Zerolatency,
+        (false, true, _) => Tune::Scc,
+        (false, false, true) => Tune::Psnr,
+        (false, false, false) => Tune::Default,
     };
     let params = PresetParams::from_preset(resolved, resolved_tune);
 
@@ -912,6 +1015,17 @@ pub fn apply_preset_to_cfg(cfg: &mut Avs3Cfg, preset: Preset, tune: Tune) {
         params.default_scenecut
     };
     cfg.dynamic_gop = cfg.scenecut_thresh > 0;
+    cfg.aq_mode = params.default_aq_mode;
+    cfg.aq_strength = params.default_aq_strength;
+    cfg.psy_rd = params.default_psy_rd;
+    cfg.psy_rdoq = params.default_psy_rdoq;
+    cfg.chroma_qp_adapt = params.default_chroma_qp_adapt;
+    cfg.row_mt = params.default_row_mt;
+    cfg.frame_threads = params.default_frame_threads;
+    cfg.async_io = params.default_async_io;
+    if cfg.aq_mode > 0 && cfg.aq_strength > 0.0 {
+        cfg.cudqp_enable = true;
+    }
     cfg.num_intra_hmvp_cand = if cfg.ibc_enable || cfg.isc_enable {
         AVS3_MAX_INTRA_HMVP_CAND
     } else {
@@ -1194,5 +1308,116 @@ mod tests {
             PresetParams::from_preset(Preset::Fast, Tune::Scc).isc_rdo_level,
             1
         );
+
+        // 5.2.2: Tune::Psnr / ZerolatencyPsnr & per-preset VAQ/Psy defaults
+        assert_eq!(Tune::parse("psnr").unwrap(), Tune::Psnr);
+        assert_eq!(Tune::parse("zl-psnr").unwrap(), Tune::ZerolatencyPsnr);
+        assert!(Tune::Psnr.is_psnr() && !Tune::Psnr.is_zerolatency());
+        assert!(Tune::ZerolatencyPsnr.is_psnr() && Tune::ZerolatencyPsnr.is_zerolatency());
+        assert_eq!(Preset::Medium.with_tune(Tune::Psnr), Preset::Medium);
+        assert_eq!(
+            Preset::Medium.with_tune(Tune::ZerolatencyPsnr),
+            Preset::ZlMedium
+        );
+        assert_eq!(uf.default_aq_mode, 0);
+        assert_eq!(uf.default_psy_rd, 0.0);
+        assert_eq!(sf.default_aq_mode, 0);
+        assert_eq!(vf.default_aq_mode, 1);
+        assert!(vf.default_cudqp && vf.default_psy_rd == 0.0 && vf.default_psy_rdoq == 0.0);
+        assert_eq!(fast.default_aq_mode, 1);
+        assert!(fast.default_cudqp);
+        assert_eq!(med.default_aq_mode, 2);
+        assert!(med.default_cudqp);
+        assert_eq!(med.default_psy_rd, 0.8);
+        assert_eq!(med.default_psy_rdoq, 0.5);
+        assert_eq!(slow.default_aq_mode, 2);
+        assert!(slow.default_cudqp);
+        assert_eq!(slow.default_psy_rd, 1.0);
+        assert_eq!(slow.default_psy_rdoq, 0.8);
+        assert_eq!(vs.default_aq_mode, 2);
+        assert_eq!(vs.default_psy_rd, 1.0);
+        assert_eq!(vs.default_psy_rdoq, 1.0);
+        assert_eq!(pl.default_aq_mode, 2);
+        assert_eq!(pl.default_psy_rd, 1.0);
+        assert_eq!(pl.default_psy_rdoq, 1.0);
+        assert_eq!(zl_uf.default_aq_mode, 0);
+        assert_eq!(zl_med.default_aq_mode, 2);
+        assert_eq!(zl_med.default_psy_rd, 0.8);
+        assert_eq!(zl_med.default_psy_rdoq, 0.5);
+
+        let mut cfg_psnr = Avs3Cfg::default();
+        apply_preset_to_cfg(&mut cfg_psnr, Preset::Slow, Tune::Psnr);
+        assert_eq!(cfg_psnr.tune, Tune::Psnr);
+        assert_eq!(cfg_psnr.aq_mode, 0);
+        assert_eq!(cfg_psnr.psy_rd, 0.0);
+        assert_eq!(cfg_psnr.psy_rdoq, 0.0);
+        assert!(!cfg_psnr.cudqp_enable);
+
+        let mut cfg_zl_psnr = Avs3Cfg::default();
+        apply_preset_to_cfg(&mut cfg_zl_psnr, Preset::Medium, Tune::ZerolatencyPsnr);
+        assert_eq!(cfg_zl_psnr.preset, Preset::ZlMedium);
+        assert_eq!(cfg_zl_psnr.tune, Tune::ZerolatencyPsnr);
+        assert!(cfg_zl_psnr.low_delay);
+        assert_eq!(cfg_zl_psnr.aq_mode, 0);
+        assert_eq!(cfg_zl_psnr.psy_rd, 0.0);
+        assert_eq!(cfg_zl_psnr.psy_rdoq, 0.0);
+        assert!(!cfg_zl_psnr.cudqp_enable);
+
+        // SCC disables VAQ/Psy/CUDQP to protect text/UI edges & exact IBC/ISC matches
+        assert_eq!(cfg_scc.aq_mode, 0);
+        assert_eq!(cfg_scc.psy_rd, 0.0);
+        assert_eq!(cfg_scc.psy_rdoq, 0.0);
+        assert!(!cfg_scc.cudqp_enable);
+
+        // 5.2.3: default_chroma_qp_adapt across universal, zl-*, psnr, scc
+        assert!(!uf.default_chroma_qp_adapt);
+        assert!(!sf.default_chroma_qp_adapt);
+        assert!(!vf.default_chroma_qp_adapt);
+        assert!(!fast.default_chroma_qp_adapt);
+        assert!(med.default_chroma_qp_adapt);
+        assert!(slow.default_chroma_qp_adapt);
+        assert!(vs.default_chroma_qp_adapt);
+        assert!(pl.default_chroma_qp_adapt);
+        assert!(!zl_uf.default_chroma_qp_adapt);
+        assert!(zl_med.default_chroma_qp_adapt);
+        assert!(!cfg_psnr.chroma_qp_adapt);
+        assert!(!cfg_zl_psnr.chroma_qp_adapt);
+        assert!(!cfg_scc.chroma_qp_adapt);
+
+        // 5.3.1: default_row_mt & default_frame_threads
+        assert!(!uf.default_row_mt && uf.default_frame_threads);
+        assert!(sf.default_row_mt && sf.default_frame_threads);
+        assert!(vf.default_row_mt && vf.default_frame_threads);
+        assert!(fast.default_row_mt && fast.default_frame_threads);
+        assert!(med.default_row_mt && med.default_frame_threads);
+        assert!(slow.default_row_mt && slow.default_frame_threads);
+        assert!(vs.default_row_mt && vs.default_frame_threads);
+        assert!(pl.default_row_mt && pl.default_frame_threads);
+        assert!(!zl_uf.default_row_mt && !zl_uf.default_frame_threads);
+        assert!(zl_med.default_row_mt && !zl_med.default_frame_threads);
+        assert!(zl_slow.default_row_mt && !zl_slow.default_frame_threads);
+        assert!(cfg_zl_reset.row_mt && !cfg_zl_reset.frame_threads);
+
+        // 5.3.2: default_async_io (true on universal, false on zerolatency & bare default)
+        assert!(!Avs3Cfg::default().async_io);
+        assert!(uf.default_async_io);
+        assert!(sf.default_async_io);
+        assert!(vf.default_async_io);
+        assert!(fast.default_async_io);
+        assert!(med.default_async_io);
+        assert!(slow.default_async_io);
+        assert!(vs.default_async_io);
+        assert!(pl.default_async_io);
+        assert!(!zl_uf.default_async_io);
+        assert!(!zl_sf.default_async_io);
+        assert!(!zl_med.default_async_io);
+        assert!(!zl_slow.default_async_io);
+        assert!(!cfg_zl_reset.async_io);
+        let mut cfg_univ = Avs3Cfg::default();
+        apply_preset_to_cfg(&mut cfg_univ, Preset::Medium, Tune::Default);
+        assert!(cfg_univ.async_io);
+        let mut cfg_zlscc_aio = Avs3Cfg::default();
+        apply_preset_to_cfg(&mut cfg_zlscc_aio, Preset::Fast, Tune::ZerolatencyScc);
+        assert!(!cfg_zlscc_aio.async_io);
     }
 }

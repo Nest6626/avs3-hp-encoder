@@ -7,7 +7,8 @@ use crate::simd::{
 };
 use crate::tables::derive_chroma_qp;
 use crate::types::{
-    clip3, is_intra_like, Avs3Pic, Avs3PicHdr, Avs3Sqh, Dpb, Mv, Pel, PredMode, COMP_U, COMP_V,
+    clip3, is_intra_like, Avs3Pic, Avs3PicHdr, Avs3Sqh, Dpb, Mv, Pel, PredMode, ScuHot, COMP_U,
+    COMP_V,
 };
 
 /* =========================================================================
@@ -50,25 +51,26 @@ fn same_mv_and_ref(rp: Option<usize>, mvp: Mv, rq: Option<usize>, mvq: Mv) -> bo
     }
 }
 
-fn is_bs_zero_by_cu(pic: &Avs3Pic, dpb: Option<&Dpb>, scu_p: usize, scu_q: usize) -> bool {
+#[inline]
+fn is_bs_zero_by_cu(hp: &ScuHot, hq: &ScuHot, dpb: Option<&Dpb>) -> bool {
     /* Condition a): Both CUs have all zero quantized transform coeffs */
-    if pic.cbf_y[scu_p] != 0 || pic.cbf_y[scu_q] != 0 {
+    if hp.cbf_y() != 0 || hq.cbf_y() != 0 {
         return false;
     }
     /* Condition b): Neither CU is Intra (or IBC per Section 9.10.4 b)) */
-    if is_intra_like(pic.pred_mode[scu_p]) || is_intra_like(pic.pred_mode[scu_q]) {
+    if is_intra_like(hp.pred_mode()) || is_intra_like(hq.pred_mode()) {
         return false;
     }
     /* Condition c): Motion similarity between 4x4 luma blocks BP and BQ */
-    let p_r0 = get_ref_slot_safe(dpb, 0, pic.ref_idx[0][scu_p]);
-    let p_r1 = get_ref_slot_safe(dpb, 1, pic.ref_idx[1][scu_p]);
-    let q_r0 = get_ref_slot_safe(dpb, 0, pic.ref_idx[0][scu_q]);
-    let q_r1 = get_ref_slot_safe(dpb, 1, pic.ref_idx[1][scu_q]);
+    let p_r0 = get_ref_slot_safe(dpb, 0, hp.ref_idx[0]);
+    let p_r1 = get_ref_slot_safe(dpb, 1, hp.ref_idx[1]);
+    let q_r0 = get_ref_slot_safe(dpb, 0, hq.ref_idx[0]);
+    let q_r1 = get_ref_slot_safe(dpb, 1, hq.ref_idx[1]);
 
-    let p_mv0 = pic.mv[0][scu_p];
-    let p_mv1 = pic.mv[1][scu_p];
-    let q_mv0 = pic.mv[0][scu_q];
-    let q_mv1 = pic.mv[1][scu_q];
+    let p_mv0 = hp.mv[0];
+    let p_mv1 = hp.mv[1];
+    let q_mv0 = hq.mv[0];
+    let q_mv1 = hq.mv[1];
 
     if same_mv_and_ref(p_r0, p_mv0, q_r0, q_mv0) && same_mv_and_ref(p_r1, p_mv1, q_r1, q_mv1) {
         return true;
@@ -121,24 +123,24 @@ fn compute_luma_edge_params(
 
         let scu_p = pic.scu_idx(px, py);
         let scu_q = pic.scu_idx(qx, qy);
+        let hp = pic.scu_hot[scu_p];
+        let hq = pic.scu_hot[scu_q];
 
-        if !cplf && pic.patch_id[scu_p] != pic.patch_id[scu_q] {
+        if !cplf && hp.patch_id != hq.patch_id {
             continue;
         }
-        if pic.cu_id[scu_p] == pic.cu_id[scu_q] {
+        if pic.scu_cu_id[scu_p] == pic.scu_cu_id[scu_q] {
             continue;
         }
         /* Section 9.10.2 p.369: Skip deblocking on boundaries of ISC CUs */
-        if pic.pred_mode[scu_p] == PredMode::Isc as u8
-            || pic.pred_mode[scu_q] == PredMode::Isc as u8
-        {
+        if hp.pred_mode() == PredMode::Isc as u8 || hq.pred_mode() == PredMode::Isc as u8 {
             continue;
         }
-        if is_bs_zero_by_cu(pic, dpb, scu_p, scu_q) {
+        if is_bs_zero_by_cu(&hp, &hq, dpb) {
             continue;
         }
 
-        let qp_av = (pic.qp_map[scu_p] as i32 + pic.qp_map[scu_q] as i32 + 1) >> 1;
+        let qp_av = (hp.qp as i32 + hq.qp as i32 + 1) >> 1;
         let idx_a = clip3(0, 63, qp_av - qp_bd_off + ph.alpha_c_offset as i32) as usize;
         let idx_b = clip3(0, 63, qp_av - qp_bd_off + ph.beta_offset as i32) as usize;
         alpha[k] = (DBF_ALPHA_TAB[idx_a] as i32) << bd_shift;
@@ -231,25 +233,25 @@ fn compute_chroma_edge_params(
 
         let scu_p = pic.scu_idx(c_px << 1, c_py << 1);
         let scu_q = pic.scu_idx(c_qx << 1, c_qy << 1);
+        let hp = pic.scu_hot[scu_p];
+        let hq = pic.scu_hot[scu_q];
 
-        if !cplf && pic.patch_id[scu_p] != pic.patch_id[scu_q] {
+        if !cplf && hp.patch_id != hq.patch_id {
             continue;
         }
-        if pic.cu_id[scu_p] == pic.cu_id[scu_q] {
+        if pic.scu_cu_id[scu_p] == pic.scu_cu_id[scu_q] {
             continue;
         }
         /* Section 9.10.2 p.369: Skip deblocking on boundaries of ISC CUs */
-        if pic.pred_mode[scu_p] == PredMode::Isc as u8
-            || pic.pred_mode[scu_q] == PredMode::Isc as u8
-        {
+        if hp.pred_mode() == PredMode::Isc as u8 || hq.pred_mode() == PredMode::Isc as u8 {
             continue;
         }
-        if is_bs_zero_by_cu(pic, dpb, scu_p, scu_q) {
+        if is_bs_zero_by_cu(&hp, &hq, dpb) {
             continue;
         }
 
-        let qp_p = derive_chroma_qp(pic.qp_map[scu_p] as i32, c_delta, sqh.bit_depth);
-        let qp_q = derive_chroma_qp(pic.qp_map[scu_q] as i32, c_delta, sqh.bit_depth);
+        let qp_p = derive_chroma_qp(hp.qp as i32, c_delta, sqh.bit_depth);
+        let qp_q = derive_chroma_qp(hq.qp as i32, c_delta, sqh.bit_depth);
         let qp_av = (qp_p + qp_q + 1) >> 1;
         let idx_a = clip3(0, 63, qp_av - qp_bd_off + ph.alpha_c_offset as i32) as usize;
         let idx_b = clip3(0, 63, qp_av - qp_bd_off + ph.beta_offset as i32) as usize;
@@ -627,10 +629,10 @@ mod tests {
                 let off = pic.y_offset(x as isize, y as isize);
                 pic.y_buf[off] = if x < 16 { 100 } else { 106 };
                 let scu = pic.scu_idx(x, y);
-                pic.cu_id[scu] = if x < 16 { 1 } else { 2 };
-                pic.pred_mode[scu] = PredMode::Intra as u8;
-                pic.qp_map[scu] = 36;
-                pic.cbf_y[scu] = 1;
+                pic.scu_cu_id[scu] = if x < 16 { 1 } else { 2 };
+                pic.scu_hot[scu].set_pred_mode(PredMode::Intra as u8);
+                pic.scu_hot[scu].qp = 36;
+                pic.scu_hot[scu].set_cbf_y(1);
             }
         }
 
@@ -658,11 +660,11 @@ mod tests {
                     let off = pic.y_offset(x as isize, y as isize);
                     pic.y_buf[off] = if x < 64 { 90 } else { 96 };
                     let scu = pic.scu_idx(x, y);
-                    pic.cu_id[scu] = if x < 64 { 1 } else { 2 };
-                    pic.patch_id[scu] = if x < 64 { 0 } else { 1 };
-                    pic.pred_mode[scu] = PredMode::Intra as u8;
-                    pic.qp_map[scu] = 36;
-                    pic.cbf_y[scu] = 1;
+                    pic.scu_cu_id[scu] = if x < 64 { 1 } else { 2 };
+                    pic.scu_hot[scu].patch_id = if x < 64 { 0 } else { 1 };
+                    pic.scu_hot[scu].set_pred_mode(PredMode::Intra as u8);
+                    pic.scu_hot[scu].qp = 36;
+                    pic.scu_hot[scu].set_cbf_y(1);
                 }
             }
             for y in 0..68 {
@@ -700,14 +702,14 @@ mod tests {
                 let off = pic.y_offset(x as isize, y as isize);
                 pic.y_buf[off] = if x < 16 { 100 } else { 106 };
                 let scu = pic.scu_idx(x, y);
-                pic.cu_id[scu] = if x < 16 { 1 } else { 2 };
-                pic.pred_mode[scu] = if x < 16 {
+                pic.scu_cu_id[scu] = if x < 16 { 1 } else { 2 };
+                pic.scu_hot[scu].set_pred_mode(if x < 16 {
                     PredMode::Intra as u8
                 } else {
                     PredMode::Isc as u8
-                };
-                pic.qp_map[scu] = 36;
-                pic.cbf_y[scu] = if x < 16 { 1 } else { 0 };
+                });
+                pic.scu_hot[scu].qp = 36;
+                pic.scu_hot[scu].set_cbf_y(if x < 16 { 1 } else { 0 });
             }
         }
         for y in 0..16 {
@@ -755,15 +757,15 @@ mod tests {
                     let off = pic_st.y_offset(x as isize, y as isize);
                     pic_st.y_buf[off] = step_v.min(max_v as u32) as Pel;
                     let scu = pic_st.scu_idx(x, y);
-                    pic_st.cu_id[scu] = ((by * 64 + bx) as u32) + 1;
-                    pic_st.patch_id[scu] = u16::from(x >= (w / 2));
-                    pic_st.pred_mode[scu] = if (bx + by) % 11 == 0 {
+                    pic_st.scu_cu_id[scu] = ((by * 64 + bx) as u32) + 1;
+                    pic_st.scu_hot[scu].patch_id = u16::from(x >= (w / 2));
+                    pic_st.scu_hot[scu].set_pred_mode(if (bx + by) % 11 == 0 {
                         PredMode::Isc as u8
                     } else {
                         PredMode::Intra as u8
-                    };
-                    pic_st.qp_map[scu] = (32 + 8 * (bd - 8) + ((bx ^ by) & 3) as i32) as u8;
-                    pic_st.cbf_y[scu] = 1;
+                    });
+                    pic_st.scu_hot[scu].qp = (32 + 8 * (bd - 8) + ((bx ^ by) & 3) as i32) as u8;
+                    pic_st.scu_hot[scu].set_cbf_y(1);
                 }
             }
             for y in 0..(pic_st.coded_h >> 1) {
